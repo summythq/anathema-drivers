@@ -2,7 +2,7 @@
 
 For Skylake, Kaby, Coffee, Whiskey and Comet Lake (6th to 10th generation Core). Step 1 of the plan in `docs/intel-drivers.md`.
 
-**Status (2026-12-24): a portable core that has run on a simulated chip only, never on a real one.** There is no kext yet and
+**Status (2026-12-25): a portable core that has run on a simulated chip only, never on a real one.** There is no kext yet and
 nothing links it, so no installation can load it.
 
 - `g9.h`, `g9.cpp`: chip table, wake-up, GGTT, 4 levels of page tables per client, contexts, submission through execlists, hang
@@ -21,6 +21,40 @@ Pages that were unmapped are given back only after the chip's TLB was dropped (C
 ## A job that doesn't end
 After 3 s the render engine is stopped and reset, its client is out, the others go on. A client that closes gets 0.2 s. If the chip
 doesn't answer the reset, nothing runs on it any more and no memory that it might still use is given back.
+
+## On a real chip
+`tests/g9_proof.h` has what the core must show: a word written at three addresses, two clients at one address, what a client mustn't
+do, pages taken away 200 times, 3000 jobs of five clients, a job that never ends. It needs only the operations table, so the tests run
+it on the simulated chip, and `tests/g9_vfio.cpp` runs it on a real one from Linux. **Nobody has done the second yet.**
+
+The program holds the chip through vfio, so the IOMMU keeps it to the program's own memory. Linux's graphics driver has to stay off
+the chip, and **the screen on it can go dark until the next restart**: do this over ssh, with everything saved. Nothing
+is installed and nothing outlives a restart.
+
+    cd AnathemaGen9/tests && c++ -std=gnu++17 -O2 -Wall g9_vfio.cpp ../g9.cpp -o g9_vfio
+    ./g9_vfio 0000:00:02.0                                  # only looks: is it a chip we know, is the IOMMU on
+
+VT-d has to be on in the BIOS. For one start, add this to Linux's command line (in GRUB: `e`, the line that starts with `linux`, then
+F10), so that i915 never takes the chip:
+
+    intel_iommu=on modprobe.blacklist=i915 systemd.unit=multi-user.target
+
+Then, over ssh:
+
+    sudo modprobe vfio-pci
+    echo vfio-pci | sudo tee /sys/bus/pci/devices/0000:00:02.0/driver_override
+    echo 0000:00:02.0 | sudo tee /sys/bus/pci/drivers_probe
+    sudo ./g9_vfio 0000:00:02.0 run 5 2>&1 | tee g9.txt     # stops at the first fault
+    sudo dmesg | grep -iE 'DMAR|vfio' | tail -40 | tee g9-dmesg.txt
+    sudo reboot
+
+**What such a run can't show.** A real chip doesn't say which rule was broken, only what came out. Of the 16 faults below, 7 make the
+proofs fail by themselves; the simulated chip complains about more. Above all, the proofs don't look at what the last client left in shared
+local memory and the execution units: that takes a program for the execution units, and comes with a later step. Until then nobody
+has shown on a real chip that it is cleared.
+
+Wanted: both files. After a fault the first one also has what the chip's registers say. Lines about `DMAR` faults with addresses
+below 0x100000000 are the screen, which still reads its old picture. From there up they would be ours.
 
 ## What the tests can and can't show
 The simulated chip was written from i915's source by an agent that did not see the driver, so that one misreading isn't made

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "../g9.h"
 #include "g9_sim.h"
+#include "g9_proof.h"
 #include <memory>
 
 static int failed, passed;
@@ -264,11 +265,21 @@ static void noMemory()                          // any allocation may fail
 	}
 }
 
+static void proofs()                            // what g9_vfio.cpp runs on a real chip, here on the simulated one
+{
+	for (uint16_t dev : {0x5917, 0x3e92}) {
+		G9Sim sim; g9proof::Proof p; p.o = sim.ops(); p.cfg = {dev, 0, GGTT_ENTRIES, BORDER_ENTRIES}; p.hangNs = 30000000;
+		CHECK(p.run(2) == 0); CHECK(sim.violations == 0 && sim.allocs == 0 && sim.heaps == 0); CHECK(sim.privileged >= 4 && sim.roWrites == 2);
+	}
+	// and they fail when they have to: a chip that doesn't answer its reset, one that isn't awake
+	{ G9Sim sim; g9proof::Proof p; p.o = sim.ops(); p.cfg = {0x3e92, 0, GGTT_ENTRIES, BORDER_ENTRIES}; p.hangNs = 30000000; sim.wakes = false; CHECK(p.run(1) == 1); }
+}
+
 int main(int argc, char **argv)                 // names of tests: only these. "list": the names, for run.sh, which runs them side by side
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 #define T(f) {#f, f}
-		T(startStop), T(handsOff), T(oneStore), T(apart), T(manyJobs), T(fullRing), T(hang), T(deadChip), T(rude), T(unmapped), T(noMemory),
+		T(startStop), T(handsOff), T(oneStore), T(apart), T(manyJobs), T(fullRing), T(hang), T(deadChip), T(rude), T(unmapped), T(noMemory), T(proofs),
 	};
 	const bool list = argc == 2 && !strcmp(argv[1], "list");
 	int ran = 0;
