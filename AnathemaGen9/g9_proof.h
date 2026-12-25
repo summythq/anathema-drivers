@@ -1,23 +1,29 @@
 // What g9 has to show on a chip, with nothing but its operations and its registers: the same code runs on the simulated chip (g9_test.cpp,
-// "proofs") and on a real one (g9_vfio.cpp). It stops at the first thing that fails and writes down what the chip says then, so
+// "proofs") and on a real one, from Linux (tests/g9_vfio.cpp) or in the kext's self test (AnathemaGen9.cpp). It stops at the first thing that fails and writes down what the chip says then, so
 // that one run by somebody far away is worth something.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "../g9.h"
-#include <initializer_list>
+#include "g9.h"
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#include <string.h>
+#else
 #include <stdio.h>
 #include <string.h>
+#endif
 
 namespace g9proof {
 enum : uint32_t { SDI = 0x20u << 23 | 2, BBE = 0x0au << 23, LRI1 = 0x22u << 23 | 1, SRM = 0x24u << 23 | 2, SEMA = 0x1cu << 23 | 2 | 1 << 15 | 4 << 12, GGTT = 1 << 22, GPR0 = 0x2600, IMR = 0x20a8 };
 
 struct Proof {
 	G9Ops o; G9Config cfg; uint64_t hangNs;         // how long a job may take in the test with one that never ends
-	FILE *out = stdout;
-	G9 g = {};
+	void (*line)(void *, const char *) = nullptr;   // where a line goes, without its end
+	void *lineCtx = nullptr;
+	G9 g;                                           // large: a Proof belongs on the heap
 	int failed = 0, passed = 0;
 
-	bool ok(bool c, const char *what) { if (c) passed++; else { failed++; fprintf(out, "    FAILED: %s\n", what); } return c; }
+	template <class... A> void say(const char *f, A... a) { char b[200]; snprintf(b, sizeof b, f, a...); line(lineCtx, b); }
+	bool ok(bool c, const char *what) { if (c) passed++; else { failed++; say("    FAILED: %s", what); } return c; }
 	G9Mem pages(uint32_t n) { G9Mem m = {}; if (!o.alloc(o.ctx, n, &m)) memset(&m, 0, sizeof m); return m; }
 	void drop(G9Mem &m) { if (m.cpu) o.free(o.ctx, &m); m.cpu = nullptr; }
 	static uint32_t *dw(const G9Mem &m, uint32_t page = 0) { return (uint32_t *)m.cpu + page * 1024; }
@@ -48,7 +54,8 @@ struct Proof {
 	bool simple()                                   // one word, at low, high and highest addresses
 	{
 		Client c = {}; bool r = open(c);
-		for (uint64_t va : {(uint64_t)0x100000, (uint64_t)0x7fffffffc000, (uint64_t)0xffffeffe00000000}) {
+		static const uint64_t at[] = {0x100000, 0x7fffffffc000, 0xffffeffe00000000};
+		for (uint64_t va : at) {
 			if (!r) break;
 			end(store(dw(c.m), va + 4096, 0xc0de0000 + (uint32_t)(va >> 40)));
 			r = ok(g9Map(&g, c.s, va, c.m.bus, 2, 0) == G9_OK, "a mapping") && job(c.s, va, 24) && ok(dw(c.m, 1)[0] == 0xc0de0000 + (uint32_t)(va >> 40), "the word arrived");
@@ -107,7 +114,7 @@ struct Proof {
 			more = false;
 			for (int i = 0; r && i < N; i++) if (left[i]) {
 				more = true;
-				G9Batch b[16]; const uint32_t n = 1 + (left[i] * 5 + i) % 16;
+				G9Batch b[16]; const uint32_t n = 1 + (left[i] * 5 + (uint32_t)i) % 16;
 				for (uint32_t k = 0; k < n; k++) b[k] = {VA + (uint64_t)k * 64, 64};
 				const int x = g9Submit(&g, c[i].s, b, n, nullptr);
 				if (x == G9_OK) left[i]--; else { r = ok(x == G9_EFULL, "taken, or no room yet"); g9Pump(&g); o.delay(o.ctx, 10); }
@@ -116,7 +123,7 @@ struct Proof {
 		}
 		r = r && ok(idle(), "all end");
 		for (int i = 0; r && i < N; i++) r = ok(c[i].s->good == 600, "all 600") && ok(dw(c[i].m, 1)[15] == 0x77 + 15, "the last word");
-		if (r) fprintf(out, "    3000 jobs in %llu ms\n", (unsigned long long)(o.now(o.ctx) - t) / 1000000);
+		if (r) say("    3000 jobs in %llu ms", (unsigned long long)(o.now(o.ctx) - t) / 1000000);
 		for (Client &x : c) close(x);
 		return r;
 	}
@@ -140,11 +147,9 @@ struct Proof {
 		static const struct { const char *n; uint32_t r; } regs[] = {{"tail", 0x2030}, {"head", 0x2034}, {"start", 0x2038}, {"ctl", 0x203c}, {"acthd", 0x2074}, {"acthd hi", 0x205c}, {"ipeir", 0x2064},
 			{"ipehr", 0x2068}, {"instdone", 0x206c}, {"instps", 0x2070}, {"hws", 0x2080}, {"mi_mode", 0x209c}, {"imr", 0x20a8}, {"eir", 0x20b0}, {"esr", 0x20b8}, {"execlist", 0x2234}, {"execlist hi", 0x2238},
 			{"gfx_mode", 0x229c}, {"csb ptr", 0x23a0}, {"fault", 0x4094}, {"fault va", 0x4b10}, {"fault va hi", 0x4b14}, {"fuse2", 0x9120}, {"reset", 0x941c}, {"clock", 0xa01c}, {"forcewake", 0xa278}, {"fw ack", 0xd84}};
-		fprintf(out, "  the chip:");
-		for (auto &x : regs) fprintf(out, " %s %08x,", x.n, o.rd(o.ctx, x.r));
-		fprintf(out, "\n  status entries:");
-		for (uint32_t i = 0; i < 6; i++) fprintf(out, " %08x/%08x", o.rd(o.ctx, 0x2370 + 8 * i), o.rd(o.ctx, 0x2374 + 8 * i));
-		fprintf(out, "\n  the driver: up %d lost %d stuck %d awake %d, csb %u, jobs %llu runs %llu hangs %llu resets %llu\n", g.up, g.lost, g.stuck, g.awake, g.csb, (unsigned long long)g.st.jobs,
+		for (auto &x : regs) say("  chip: %s %08x", x.n, o.rd(o.ctx, x.r));
+		for (uint32_t i = 0; i < 6; i++) say("  chip: status entry %u %08x %08x", i, o.rd(o.ctx, 0x2370 + 8 * i), o.rd(o.ctx, 0x2374 + 8 * i));
+		say("  driver: up %d lost %d stuck %d awake %d, csb %u, jobs %llu runs %llu hangs %llu resets %llu", g.up, g.lost, g.stuck, g.awake, g.csb, (unsigned long long)g.st.jobs,
 			(unsigned long long)g.st.runs, (unsigned long long)g.st.hangs, (unsigned long long)g.st.resets);
 	}
 	int run(int rounds)                             // 0: all of it holds
@@ -153,19 +158,19 @@ struct Proof {
 			{"pages taken away", &Proof::takenAway}, {"3000 jobs of five clients", &Proof::many}, {"a job that never ends", &Proof::endless}};
 		int e = 0;
 		for (int i = 0; i < rounds && !failed; i++) {
-			g = G9();
-			if (rounds > 1) fprintf(out, "round %d of %d\n", i + 1, rounds);
-			if (!ok((e = g9Start(&g, &o, &cfg)) == G9_OK, "the engine starts")) { fprintf(out, "  g9Start: %d\n", e); state(); break; }
-			if (!i) fprintf(out, "%s GT%d, revision %d: %u execution units, slices %x, subslices %x\n", g.chip->name, g.chip->gt, cfg.revision, g.eus, g.slices, g.subslices);
+			memset((void *)&g, 0, sizeof g);
+			if (rounds > 1) say("round %d of %d", i + 1, rounds);
+			if (!ok((e = g9Start(&g, &o, &cfg)) == G9_OK, "the engine starts")) { say("  g9Start: %d", e); state(); break; }
+			if (!i) say("%s GT%d, revision %d: %u execution units, slices %x, subslices %x", g.chip->name, g.chip->gt, cfg.revision, g.eus, g.slices, g.subslices);
 			for (auto &x : all) {
 				const int was = failed; const bool r = (this->*x.f)() && failed == was;
-				fprintf(out, "  %s %s\n", r ? "ok    " : "FAILED", x.n); fflush(out);
+				say("  %s %s", r ? "ok    " : "FAILED", x.n);
 				if (!r) { failed += failed == was; state(); break; }
 			}
 			if (!failed) ok(g9Leftovers(&g) == 0, "nothing left in the global table");
 			g9Stop(&g);
 		}
-		fprintf(out, "%s: %d checks, %d failed\n", failed ? "FAILED" : "ALL OF IT HOLDS", passed + failed, failed);
+		say("%s: %d checks, %d failed", failed ? "FAILED" : "ALL OF IT HOLDS", passed + failed, failed);
 		return failed != 0;
 	}
 };

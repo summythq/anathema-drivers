@@ -6,7 +6,7 @@
 //   sudo ./g9_vfio 0000:00:02.0 run [ROUNDS]
 // README.md says how the chip is handed over and back. Uses Linux's <linux/vfio.h>, its interface for programs.
 // SPDX-License-Identifier: MIT
-#include "g9_proof.h"
+#include "../g9_proof.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/vfio.h>
@@ -105,7 +105,7 @@ int main(int argc, char **argv)
 	if (bar == MAP_FAILED) die("BAR 0: %s", strerror(errno));
 	c.bar = (volatile uint8_t *)bar;
 
-	g9proof::Proof p; memset((void *)&p.o, 0, sizeof p.o); p.o.ctx = &c; p.hangNs = 300000000;
+	static g9proof::Proof p; p.line = [](void *, const char *l) { puts(l); }; memset((void *)&p.o, 0, sizeof p.o); p.o.ctx = &c; p.hangNs = 300000000;
 	p.o.rd = [](void *x, uint32_t r) { return *(volatile uint32_t *)(((Chip *)x)->bar + r); };
 	p.o.wr = [](void *x, uint32_t r, uint32_t v) { *(volatile uint32_t *)(((Chip *)x)->bar + r) = v; };
 	p.o.rdPte = [](void *x, uint32_t e) { return *(volatile uint64_t *)(((Chip *)x)->bar + (8u << 20) + (uint64_t)e * 8); };
@@ -118,7 +118,7 @@ int main(int argc, char **argv)
 	const uint16_t gmch = (uint16_t)c.cfg(0x50, 2);
 	p.cfg = {device, rev, g9GgttEntries(gmch), (uint32_t)(c.aperture >> 12)};
 	printf("global table: %u entries (GMCH_CTL %04x), ours start above %u\n", p.cfg.ggttEntries, gmch, p.cfg.border);
-	if (p.cfg.ggttEntries < 1u << 19 || p.cfg.border + 65536 > p.cfg.ggttEntries) die("the global table has no room above the aperture");
+	if (p.cfg.border + 65536 > p.cfg.ggttEntries) die("the global table has no room above the aperture");
 	const int r = p.run(rounds);
 	printf("memory not given back: %zu pieces\n", c.live.size());
 	return r;

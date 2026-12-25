@@ -2,13 +2,15 @@
 
 For Skylake, Kaby, Coffee, Whiskey and Comet Lake (6th to 10th generation Core). Step 1 of the plan in `docs/intel-drivers.md`.
 
-**Status (2026-12-25): a portable core that has run on a simulated chip only, never on a real one.** There is no kext yet and
-nothing links it, so no installation can load it.
+**Status (2026-12-25): it has run on a simulated chip only, never on a real one.** The kext has never been loaded. It isn't in
+the list of drivers that go into an installation (`OPTIONAL_KEXTS`), and it does nothing without the boot argument `anxgen9=1`.
 
 - `g9.h`, `g9.cpp`: chip table, wake-up, GGTT, 4 levels of page tables per client, contexts, submission through execlists, hang
   detection, reset of the render engine alone
+- `AnathemaGen9.cpp`: the kext. With `anxgen9=1` it runs the proofs below once, 20 s after it started, in a thread of its own, and lets go
+  of the chip. Nothing can draw with it yet. A chip that isn't in the table is left alone
 - `g9_regs.h`, `g9_state.h`: registers and commands; the 3D state from which every context starts (i915's numbers)
-- `tests/g9_sim.h`: the simulated chip; `tests/g9_test.cpp`: the tests; `tests/run.sh` runs them side by side in a few seconds
+- `tests/g9_sim.h`: the simulated chip; `tests/g9_test.cpp`: the tests; `tests/kext_test.cpp`: the kext on the simulated chip, with a stand-in for IOKit; `tests/run.sh` runs them side by side in a few seconds
 
 ## How programs are kept apart
 Each client has a context with page tables, a scratch page and a ring of its own. The chip loads them itself; nothing is swapped
@@ -23,7 +25,7 @@ After 3 s the render engine is stopped and reset, its client is out, the others 
 doesn't answer the reset, nothing runs on it any more and no memory that it might still use is given back.
 
 ## On a real chip
-`tests/g9_proof.h` has what the core must show: a word written at three addresses, two clients at one address, what a client mustn't
+`g9_proof.h` has what the core must show: a word written at three addresses, two clients at one address, what a client mustn't
 do, pages taken away 200 times, 3000 jobs of five clients, a job that never ends. It needs only the operations table, so the tests run
 it on the simulated chip, and `tests/g9_vfio.cpp` runs it on a real one from Linux. **Nobody has done the second yet.**
 
@@ -55,6 +57,10 @@ has shown on a real chip that it is cleared.
 
 Wanted: both files. After a fault the first one also has what the chip's registers say. Lines about `DMAR` faults with addresses
 below 0x100000000 are the screen, which still reads its old picture. From there up they would be ours.
+
+**In macOS, after that has worked:** no IOMMU stands between the chip and the PC's memory there, so a fault of ours can crash the PC or
+damage what is in memory. So the program above comes first. `ioreg -rw0 -c AnathemaGen9` then says `"Test" = "all of it holds"`,
+or `FAILED` with every line beside it. The PC shouldn't go to sleep in that minute.
 
 ## What the tests can and can't show
 The simulated chip was written from i915's source by an agent that did not see the driver, so that one misreading isn't made

@@ -11,3 +11,5 @@ AnathemaAMDGPIO/AnathemaAMDGPIO
 AnathemaCPPC/AnathemaCPPC
 AnathemaGen9/tests/g9_test
 AnathemaGen9/tests/g9_vfio
+AnathemaGen9/AnathemaGen9
+AnathemaGen9/tests/kext_test
