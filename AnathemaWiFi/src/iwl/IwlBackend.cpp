@@ -55,6 +55,11 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "amrr.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+extern "C" {
+#include "../crypto/obsd_compat.h"      /* first: it gives the names that the kernel has too another one */
+#include "../crypto/aes.h"
+}
+#include "../wpa/ccmp_soft.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -329,6 +334,15 @@ public:
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
 	struct anx_ccmp_replay rxGtk[4] = {};
+	/* Group frames read by ourselves (iwm(4) never gives a group key to the card): only the 8000 family with
+	 * anxwifi_swgroup=1. The keys are under pnLock, rxSoft belongs to the RX path like rxEth */
+	bool swGroup = false;
+	struct { AES_CTX ctx; bool valid; } softGtk[4] = {};
+	uint8_t rxSoft[2400];
+	/* who decrypted the group frames since the join: the card, nobody (left encrypted), ourselves, and what we couldn't read */
+	struct { uint32_t card, left, soft, unread; } groupRx = {};
+	uint64_t groupToldAt = 0;       /* when the sum of them was logged for this link, 30 s after it came up */
+	uint64_t linkUpMs = 0;
 
 	WiFiStats stats{};
 
@@ -391,6 +405,7 @@ public:
 	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
 	void deliverMpdu(const uint8_t *f, uint32_t len, uint32_t status, int8_t rssi, uint8_t channel);
+	uint32_t groupFrame(const uint8_t *f, uint32_t len, uint32_t hl, uint32_t status);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
 	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
 	virtual void handleTxResp(const uint8_t *p, uint32_t len);
@@ -1621,6 +1636,42 @@ void IwlBackend::announceSwitch(const anx_bss_params &p)
 	}
 }
 
+/* A group frame under WPA2 on the 8000 family, where it isn't known whether the card decrypts them. Says who did, once per
+ * join for each answer, and reads the frame itself if that was asked for. Returns the length to go on with: len for the frame
+ * as it is, less for the plain one in rxSoft, 0 for neither */
+uint32_t IwlBackend::groupFrame(const uint8_t *f, uint32_t len, uint32_t hl, uint32_t status)
+{
+	if ((status & IWL_RX_MPDU_STATUS_DECRYPTED) && (status & IWL_RX_MPDU_STATUS_MIC_OK)) {
+		if (!groupRx.card++)
+			LOG("broadcasts under WPA2: decrypted by the card (status 0x%08x)", status);
+		return len;
+	}
+	if (!swGroup) {
+		if (!groupRx.left++ && !groupRx.card)           /* else it is that frame's fault, not the card's way */
+			LOG("broadcasts under WPA2: the card left one encrypted (status 0x%08x); anxwifi_swgroup=1 has the driver "
+			    "read them", status);
+		return len;                                     /* counted and dropped by the caller, as before */
+	}
+	uint32_t n = 0;
+	if (len >= hl + 16 && len <= sizeof rxSoft) {
+		AES_CTX ctx;
+		uint8_t idx = f[hl + 3] >> 6;
+		IOSimpleLockLock(pnLock);
+		bool have = softGtk[idx].valid;
+		if (have)
+			memcpy(&ctx, &softGtk[idx].ctx, sizeof ctx);
+		IOSimpleLockUnlock(pnLock);
+		if (have)
+			n = anx_ccmp_soft_open(&ctx, f, len, hl, rxSoft);
+	}
+	if (n && !groupRx.soft++)
+		LOG("broadcasts under WPA2: decrypted by the driver (status 0x%08x)", status);
+	else if (!n && !groupRx.unread++)
+		LOG("broadcasts under WPA2: the driver couldn't read one (status 0x%08x, %u bytes, key %u)", status, len,
+		    len > hl + 3 ? f[hl + 3] >> 6 : 0);
+	return n;
+}
+
 /* a data frame from the AP: 802.11 header (+ CCMP header) + LLC/SNAP -> Ethernet II */
 void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 {
@@ -1657,6 +1708,18 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		stats.rxDropped++;
 		stats.dropTwice++;
 		return;
+	}
+	if ((fc & 0x4000) && (f[4] & 1) && pre9000()) {
+		uint32_t n = groupFrame(f, len, hl, status);
+		if (!n) {
+			stats.rxErrors++;
+			return;
+		}
+		if (n != len) {
+			f = rxSoft;
+			len = n;
+			status |= IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK;     /* by us */
+		}
 	}
 	if (fc & 0x4000) {
 		/* protected: the firmware decrypted it and left the CCMP header (MIC stripped) */
@@ -2715,7 +2778,7 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
 	if (state == kLinkUp)
-		lastBeaconMs = nowMs();
+		lastBeaconMs = linkUpMs = nowMs();
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	client->wifiLinkChanged(state, reason);
@@ -2772,7 +2835,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	anx_ccmp_replay_reset(&rxPtk, 0);
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
+	bzero(softGtk, sizeof softGtk);
 	IOSimpleLockUnlock(pnLock);
+	bzero(&groupRx, sizeof groupRx);
+	groupToldAt = 0;
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
 		if (p.hasPMK) {
@@ -3187,6 +3253,12 @@ void IwlBackend::periodic()
 {
 	if (dataQueue >= 0 && txPending() && !txQuiet && nowMs() - txProgressMs > kTxStuckMs)
 		fwFailed("no TX response for 10 s");
+	/* silence is an answer too: a card that drops them says nothing at all */
+	if (pre9000() && linkState == kLinkUp && keysSet && !groupToldAt && nowMs() - linkUpMs >= 30000) {
+		groupToldAt = nowMs();
+		LOG("broadcasts under WPA2 in the first 30 s: %u decrypted by the card, %u left encrypted, %u decrypted by the "
+		    "driver, %u unreadable", groupRx.card, groupRx.left, groupRx.soft, groupRx.unread);
+	}
 }
 
 void IwlBackend::ctlLoop()

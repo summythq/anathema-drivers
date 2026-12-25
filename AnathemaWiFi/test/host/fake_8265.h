@@ -111,6 +111,7 @@ struct Fake8265 {
 	uint32_t hwRev = 0x230, auxMisc = 0;
 	uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 	std::map<uint16_t, std::vector<uint8_t>> nvm;
+	bool groupInCard = true;                /* GUESS: the card uses a group key that was given to it (iwm never gives it one) */
 	bool badMicPlain = false;               /* GUESS: a frame whose MIC is wrong comes decrypted all the same, DEC_DONE without MIC_OK */
 	bool rxKeepMic = true;                  /* GUESS: after decryption the MIC stays (iwm: some firmware strips it) */
 
@@ -893,7 +894,7 @@ private:
 		bool group = f[4] & 1;
 		if (!group && memcmp(f + 4, mac, 6)) return false;
 		const Key *k = findKey(s, group, f[h + 3] >> 6);
-		if (!k) return false;
+		if (!k || (group && !groupInCard)) return false;
 		status |= 1 << 3 | 1 << 4;                          /* KEY_VALID, KEY_PARAM_OK */
 		if (!fw2::ccmpOpen(k->k, f, len, out)) {
 			if (!badMicPlain) return false;             /* GUESS: a bad MIC has neither DEC_DONE nor MIC_OK */

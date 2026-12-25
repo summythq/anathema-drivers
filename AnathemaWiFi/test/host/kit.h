@@ -27,6 +27,7 @@ inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
+inline void (*kitOnLog)(const char *) = nullptr;
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline long kitDmaLive = 0, kitMallocLive = 0;  /* what is not given back */
 inline uint8_t *kitRegs = nullptr; inline size_t kitRegsLen = 0;
@@ -51,6 +52,7 @@ static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 
 static inline void IOLog(const char *fmt, ...)
 {
 	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a);
+	if (kitOnLog) kitOnLog(kitLastLog);
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
 static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }

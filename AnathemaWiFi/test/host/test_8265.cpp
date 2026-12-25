@@ -57,9 +57,9 @@ static void makeFile()
 }
 
 struct Client : WiFiBackendClient {
-	std::vector<WiFiScanResult> seen; std::vector<std::vector<uint8_t>> rx; unsigned fatal = 0; uint32_t state = 0;
+	std::vector<WiFiScanResult> seen; std::vector<std::vector<uint8_t>> rx; unsigned fatal = 0; uint32_t state = 0; int scans = 0;
 	void wifiScanResult(const WiFiScanResult &r) override { seen.push_back(r); }
-	void wifiScanDone(int) override {}
+	void wifiScanDone(int) override { scans++; }
 	void wifiLinkChanged(uint32_t s, int) override { state = s; }
 	void wifiRxPacket(const uint8_t *f, size_t n) override { rx.emplace_back(f, f + n); }
 	void wifiFatalError(int) override { fatal++; }
@@ -209,16 +209,19 @@ static void noMemory()
 /* ---- WPA2: the access point and the card's CCMP are fake_wpa2.h's and fake_8265.h's ---- */
 
 struct Locked : Card {
+	std::string log; uint64_t bcnAt = 0;            /* what the driver said; the access point's next beacon */
 	int eapol = 0;                                  /* handshake frames under the pairwise key */
 	std::vector<std::vector<uint8_t>> plain, air;   /* data frames as the access point read them, and as they were sent */
 	Locked()
 	{
 		for (auto &a : hw.aps) a.passphrase = "correct horse battery";
+		kitOnLog = [](const char *l) { static_cast<Locked *>(it())->log += l; };
 		hw.onPlain = [this](const uint8_t *f, uint32_t n) {    /* the handshake's own frames apart */
 			size_t h = fw2::dataHdrLen(f);
 			if (n >= h + 8 && f[h + 6] == 0x88 && f[h + 7] == 0x8e) eapol++; else plain.emplace_back(f, f + n); };
 		hw.onFrame = [this](const uint8_t *f, uint32_t n) { if ((f[0] & 0x0c) == 8) air.emplace_back(f, f + n); };
 	}
+	~Locked() { kitOnLog = nullptr; }
 	bool on() { return b && !b->powerOn() && !scan(); }
 	int join2(const char *pass = "correct horse battery")
 	{
@@ -226,14 +229,19 @@ struct Locked : Card {
 		memcpy(p.ssid, "anathema", 8); p.ssidLen = 8; p.security = kWiFiSecWPA2PSK; strcpy(p.passphrase, pass);
 		return b->doJoin(p);
 	}
-	/* what the driver's control thread does while the link is up */
+	/* the driver's own control loop, for so long, and then it is told to stop; what it gave to the firmware or answered in
+	 * that time is its own doing */
+	static uint64_t &until() { static uint64_t t; return t; }
 	void serve(int ms)
 	{
-		for (int i = 0; i < ms; i++) {
-			IOSleep(1);
-			if (b->events & EV_EAPOL) { b->waitEvents(EV_EAPOL, 0); if (b->linkState == kLinkUp && b->keysSet) b->groupRekey(); }
-			if (b->events & EV_DEAUTH) { b->waitEvents(EV_DEAUTH, 0); b->doDisconnect(b->deauthReason, false); }
-		}
+		static void (*was)(); was = kitOnSleep; until() = kitNs + ms * 1000000ull;
+		kitOnSleep = [] {
+			auto *c = static_cast<Locked *>(it());
+			if (c->hw.wpaAp && kitNs >= c->bcnAt) { c->bcnAt = kitNs + 102400000; c->hw.beacon(*c->hw.wpaAp, false); }
+			was(); if (kitNs >= until()) { auto *b = it()->b; b->quitting = true; b->events |= EV_QUIT; }
+		};
+		b->ctlLoop();
+		kitOnSleep = was; b->quitting = false; b->events &= ~EV_QUIT;
 	}
 	/* one frame to the access point: true if it read exactly what was sent */
 	bool out(uint8_t mark)
@@ -318,6 +326,93 @@ static void locked(const char *name, bool keepMic)
 	c.b->powerOff();
 	c.rules();
 }
+/* everything through the front door: the requests, the loop that takes them, and what it tells the front end */
+static void theLoop()
+{
+	what = "the control loop";
+	Locked c; if (!c.b || c.b->powerOn()) { T(false, "no start"); return; }
+	WiFiScanRequest q; memset(&q, 0, sizeof q);
+	T(c.b->startScan(q) == kWiFiOK, "scan refused"); c.serve(8000);
+	T(c.cl.seen.size() >= 2 && c.cl.scans == 1, "%zu results, %d scans done", c.cl.seen.size(), c.cl.scans);
+	WiFiJoinParams p; memset(&p, 0, sizeof p);
+	memcpy(p.ssid, "anathema", 8); p.ssidLen = 8; p.security = kWiFiSecWPA2PSK; strcpy(p.passphrase, "correct horse battery");
+	T(c.b->join(p) == kWiFiOK, "join refused"); c.serve(3000);
+	T(c.cl.state == kLinkUp && c.b->linkState == kLinkUp, "link %u", c.cl.state);
+	T(c.hw.rekeyGroup(), "no rekey"); c.serve(200);
+	T(c.hw.wpa.group2Seen == 1 && !c.hw.wpa.groupPending, "the new group key isn't answered");
+	c.bothWays(0x15);
+	T(c.b->disconnect(8) == kWiFiOK, "disconnect refused"); c.serve(200);
+	T(c.cl.state == kLinkDown && c.hw.apDeauthsHeard == 1, "link %u, %d deauthentications heard", c.cl.state, c.hw.apDeauthsHeard);
+	T(c.b->join(p) == kWiFiOK, "join refused"); c.serve(3000);
+	T(c.cl.state == kLinkUp, "link %u the second time", c.cl.state); if (c.cl.state == kLinkUp) c.bothWays(0x16);
+	c.hw.wpa.deauth(7); c.serve(100);
+	T(c.cl.state == kLinkDown, "sent away, link %u", c.cl.state);
+	c.b->powerOff(); c.rules();
+}
+
+/* ccmp_soft.h against fake_wpa2.h's CCMP, which knows nothing of it: with and without QoS, every length up to six blocks */
+static void softCcmp()
+{
+	what = "CCMP in software";
+	const uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+	AES_CTX ctx; AES_Setkey(&ctx, key, 16);
+	int wrong = 0, believed = 0;
+	for (int qos = 0; qos < 2; qos++) for (uint32_t n = 0; n < 97; n++) {
+		uint32_t hl = qos ? 26 : 24;
+		std::vector<uint8_t> f(hl + 8 + n), o(hl + 8 + n + 8);
+		for (size_t i = 0; i < f.size(); i++) f[i] = (uint8_t)(i * 31 + n);
+		f[0] = qos ? 0x88 : 0x08; f[1] = 0x42 | (n & 1 ? 0x08 : 0) | (n & 2 ? 0x20 : 0);        /* sent again, more to come: not authenticated */
+		if (qos) { f[24] = n & 7; f[25] = 0; }
+		fw2::ccmpHeader(&f[hl], 0x010203040506ull + n, 2);
+		auto e = fw2::ccmpSeal(key, f.data(), f.size());
+		wrong += anx_ccmp_soft_open(&ctx, e.data(), (uint32_t)e.size(), hl, o.data()) != f.size() || memcmp(o.data(), f.data(), f.size());
+		if (n % 16 == 5) for (size_t i = 0; i < e.size(); i++) {
+			if (i == 1 || i == 2 || i == 3 || i == 22 || i == 23 || i == hl + 2 || i == hl + 3 || (qos && (i == 24 || i == 25))) continue;   /* masked, or not covered */
+			auto x = e; x[i] ^= i ? 1 : 0x04;
+			believed += anx_ccmp_soft_open(&ctx, x.data(), (uint32_t)x.size(), hl, o.data()) != 0;
+		}
+		for (uint32_t cut = 0; cut < hl + 16; cut += 5) believed += anx_ccmp_soft_open(&ctx, e.data(), cut, hl, o.data()) != 0;
+	}
+	T(!wrong, "%d frames read wrong", wrong); T(!believed, "%d changed frames believed", believed);
+}
+
+/* who reads the broadcasts: the card, nobody, or the driver. The log has to say it in one start, whichever way it goes */
+static void broadcasts(const char *name, bool card, bool soft, const char *line, const char *sum)
+{
+	what = name;
+	const char *args = kitBootArgs;
+	if (soft) kitBootArgs = "anxwifi_8000=1 anxwifi_swgroup=1";
+	{
+		Locked c; c.hw.groupInCard = card;
+		const bool in = card || soft;
+		if (!c.on() || c.join2()) { T(false, "no link"); kitBootArgs = args; return; }
+		T(c.hw.keyInstalls == (soft ? 1 : 2), "%d keys in the card", c.hw.keyInstalls);
+		T(c.in(0x31, true) == in, "broadcast");
+		T((strstr(c.log.c_str(), "left one encrypted") != nullptr) == !in, "says who it wasn't");
+		T(strstr(c.log.c_str(), line), "doesn't say \"%s\"", line);
+		T(c.in(0x32, true, Fake8265::BadMic) == 0, "a wrong MIC got in");
+		T(c.in(0x33, true) == in, "the one after it");
+		T(c.in(0x34, true, Fake8265::Replay) == 0, "a packet number twice got in");
+		T(c.in(0x35, true, Fake8265::Plain) == 0, "one in the clear got in");
+		T(c.in(0x36, true, Fake8265::NoKey) == 0, "one under a key nobody has got in");
+		T(c.in(0x37) == 1 && c.out(0x38), "to this computer and from it");
+		for (int i = 0; i < 2; i++) { T(c.hw.rekeyGroup(), "no rekey"); c.serve(100); T(c.in((uint8_t)(0x41 + i), true) == in, "after new key %d", i); }
+		c.serve(31000);
+		const char *said = strstr(c.log.c_str(), "in the first 30 s: ");
+		T(said && strstr(said, sum), "the sum is \"%.120s\"", said ? said : "missing");
+		if (soft) {                             /* gone with the link: nothing of the old network is read in the next */
+			c.b->doDisconnect(3, true);
+			T(c.join2() == kWiFiOK && c.in(0x51, true) == 1, "the next link");
+			T(!c.b->softGtk[2].valid, "a key of the last link is still there");
+		}
+		c.b->powerOff(); c.rules();
+	}
+	kitBootArgs = args;
+}
+static void groupCard() { broadcasts("broadcasts, read by the card", true, false, "broadcasts under WPA2: decrypted by the card", " 2 left encrypted, 0 decrypted by the driver, 0 unreadable"); }
+static void groupLeft() { broadcasts("broadcasts, left encrypted", false, false, "broadcasts under WPA2: the card left one encrypted", " 0 decrypted by the card, "); }
+static void groupSoft() { broadcasts("broadcasts, read by the driver", true, true, "broadcasts under WPA2: decrypted by the driver", " 0 decrypted by the card, 0 left encrypted, "); }
+
 static void wpa2() { locked("WPA2", true); }
 static void wpa2Stripped() { locked("WPA2, firmware that takes the MIC off", false); }
 
@@ -360,6 +455,7 @@ int main(int argc, char **argv)
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "wholeWay", wholeWay }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
 		{ "fwError", fwError }, { "radioSwitch", radioSwitch }, { "longFrame", longFrame }, { "noMemory", noMemory },
+		{ "softCcmp", softCcmp }, { "theLoop", theLoop }, { "groupCard", groupCard }, { "groupLeft", groupLeft }, { "groupSoft", groupSoft },
 		{ "wpa2", wpa2 }, { "wpa2Stripped", wpa2Stripped }, { "wrongPassword", wrongPassword }, { "msg1Twice", msg1Twice },
 		{ "msg4Lost", msg4Lost }, { "msg3Again", msg3Again }, { "msg3Clear", msg3Clear },
 	};

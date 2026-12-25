@@ -246,12 +246,13 @@ bool IwlGen1Backend::parseInit(const uint8_t *d, uint32_t n)
 bool IwlGen1Backend::attach()
 {
 	/* before anything touches the card: code that no real one has run stays off unless it is asked for */
-	uint32_t on = 0;
+	uint32_t on = 0, sw = 0;
 	if (f8000 && (!PE_parse_boot_argn("anxwifi_8000", &on, sizeof on) || !on)) {
 		LOG("8086:%04x: the Intel 8260/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1",
 		    dev->device);
 		return false;
 	}
+	swGroup = f8000 && PE_parse_boot_argn("anxwifi_swgroup", &sw, sizeof sw) && sw;
 	if (!IwlBackend::attach())
 		return false;
 	for (unsigned i = 0; i < anx_iwl_fw_count; i++)
@@ -1497,7 +1498,22 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 		anx_ccmp_replay_reset(&rxPtk, 0);
 	else
 		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
+	if (!pairwise && swGroup)
+		softGtk[idx & 3].valid = false;
 	IOSimpleLockUnlock(pnLock);
+	if (!pairwise && swGroup) {                     /* as iwm(4): the card never gets it, and leaves the frames as they are */
+		AES_CTX ctx;
+		bool ok = len >= 16 && !AES_Setkey(&ctx, key, 16);
+		IOSimpleLockLock(pnLock);
+		if (ok) {
+			memcpy(&softGtk[idx & 3].ctx, &ctx, sizeof ctx);
+			softGtk[idx & 3].valid = true;
+		}
+		IOSimpleLockUnlock(pnLock);
+		LOG("group key %u kept in the driver (%s)", idx, ok ? "ok" : "failed");
+		keyTaken(pairwise, idx, key, len, ok);
+		return ok ? kWiFiOK : kWiFiErrIO;
+	}
 	int r = sendCmd(ADD_STA_KEY, 0, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	keyTaken(pairwise, idx, key, len, !r);
