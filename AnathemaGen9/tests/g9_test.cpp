@@ -454,7 +454,7 @@ void out_of_memory_everywhere() {
 				CHECK(x->c != nullptr);
 				if (!x->c) return;
 				// far apart: every level of the tables is needed
-				for (uint64_t va : { BATCH, DATA, 0x40000000ull, 0x8000000000ull }) {
+				for (uint64_t va : std::initializer_list<uint64_t>{ BATCH, DATA, 0x40000000, 0x8000000000 }) {
 					Buf b = e.chip.page();
 					int r = x->mapBuf(va, b);
 					if (r == G9_ENOMEM) r = x->mapBuf(va, b);      // all or nothing: once more works

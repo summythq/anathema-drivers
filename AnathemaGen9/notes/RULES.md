@@ -34,3 +34,5 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
   client can name, an aborted turn always costs its client, a run of our own after every reset. Tests: chips that keep translations or
   save late, odd states at start. The coordinator added two tests (close_across_sleep, batch_ranges) and corrected two waits without a hardware fact,
   and one check of B118h that repeats FACTS L15.
+- 2026-12-25 writer of the real-chip program: g9_proof.h, g9_vfio.cpp, kit-real/, tests/proof_test.cpp, tests/test_kit.sh. Tool log checked:
+  our files, the notes and Intel's manuals only; Linux's documented vfio interface is used as an operating system interface.

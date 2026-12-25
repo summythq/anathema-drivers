@@ -19,6 +19,8 @@ Whoever works on this: please keep it that way. If you have read i915 or Mesa, d
 - `g9.h` the interface, `g9.cpp` the core, `g9_regs.h` registers and commands, each with its page in the manual
 - `DESIGN.md` how it works, when memory is given back, what it doesn't do yet
 - `tests/run.sh` builds and runs everything in a few seconds: the simulated chip checks itself, then the core runs on three kinds of it
+- `g9_proof.h` checks that need only the core, `g9_vfio.cpp` runs them on a real chip from a Linux live system (the IOMMU keeps the chip to the
+  program's own memory), `kit-real/` the script and the page for a tester. **Not run on a real chip yet**
 - `notes/` specification, hardware notes with pages, open questions, sources
 
 ## Not done

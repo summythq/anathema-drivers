@@ -50,7 +50,7 @@ uint16_t stepping(uint8_t family, uint8_t revision) {
 		return revision == 6 ? ST_G : revision == 7 ? ST_H : revision == 9 ? ST_J : revision == 10 ? ST_I : NEWEST;
 	if (family == G9_KBL) {				// FACTS L15
 		constexpr uint16_t kbl[] = {NEWEST, ST_B, ST_C, ST_D, ST_F, ST_C, ST_D, ST_G};
-		return revision < 8 ? kbl[revision] : NEWEST;
+		return revision < 8 ? kbl[revision] : uint16_t(NEWEST);
 	}
 	return NEWEST;					// CFL, CML: no stepping rules (FACTS L15)
 }
