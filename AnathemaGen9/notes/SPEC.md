@@ -40,3 +40,20 @@ Where FACTS.md marks something as only what another driver does ([D]), the manua
 
 - D1, turns: while another client has a job waiting, a turn is one job. A client alone may put several jobs into a turn. So nobody's
   second job starts before every client that was already waiting has had its first.
+
+## The macOS side, part 1: accel_g9 and the kext as a service
+
+- D2: Gen9 uses the project's shared GPU user client (`NVClean/src/kext/gpuclient.cpp` and its companions, as they are on main) through
+  `NVClean/src/accel.h`. No fork of these files. What it lacks for a second driver is listed, not worked around in a copy.
+- D3: off by default. `anxgen9=1` runs the proofs only, `anxgen9=2` also publishes the service, for root's programs alone at first.
+  Any other value or none: the chip isn't touched. A core that is lost, or proofs that fail, means no service: macOS then draws on the
+  processor as today.
+- D4: a call from a program never holds the core's lock while it waits, and never waits without a limit or without noticing that the
+  program is being killed.
+- D5: the core's pump runs on a thread of its own by polling: slow when idle, quick while work is out. g9Pump may take a second after a
+  hang (the run after a reset), so nothing that must answer quickly (interrupt filters, power callbacks with short limits) waits for it.
+- D6, a start without a picture: before the window server may use the chip, a note "trying" is on the disk. When a picture has been shown and
+  has stayed for a while, the note becomes "good". A start that finds "trying" from the time before takes it as failed: that start and, after
+  two failures in a row, every later one of the same build leave drawing to the processor. If the window server has asked for the chip and
+  no picture appears within a limit of a few minutes, the chip is taken away from it and the window server starts again on the processor, without
+  a restart of the PC. A note that can't be read or written means: processor. Anybody can turn the chip off with a boot argument. (Part 2.)

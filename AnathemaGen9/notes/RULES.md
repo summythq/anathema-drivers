@@ -36,3 +36,12 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
   and one check of B118h that repeats FACTS L15.
 - 2026-12-25 writer of the real-chip program: g9_proof.h, g9_vfio.cpp, kit-real/, tests/proof_test.cpp, tests/test_kit.sh. Tool log checked:
   our files, the notes and Intel's manuals only; Linux's documented vfio interface is used as an operating system interface.
+
+## Origin of what the macOS side builds on (decided 2026-12-25 by the project's coordinator)
+
+- `NVClean/src/uapi/AnathemaGPU.h`, the shared interface, is used as it is on main. Its layout follows nouveau's MIT header, as the file
+  itself says. It is existing code; the clean room rule is about new driver code. (The coordinator's
+  reading; aiyan is told and may see it differently.)
+- The Haswell driver isn't a source: no code from it, and no writer reads it. How a start is watched is described to a writer as a
+  requirement in the coordinator's own words.
+- Mesa is used as a program of others, with its notices. Of the project's Haswell patches for it only 0011 and 0018 may be used for now.

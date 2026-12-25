@@ -132,6 +132,7 @@ echo "Leave the PC alone and leave the USB drives in. It restarts by itself afte
 echo "Only if it has not restarted after 5 minutes: hold the power button until it turns off."
 echo "Save and close anything you have open on this live system first."
 echo
+trap 'rm -f "$report"; no "stopped before the test"' INT
 echo "Press Enter to start the test, or Ctrl+C to stop here."
 read -r _ || { rm -f "$report"; no "no keyboard input"; }
 
