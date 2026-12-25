@@ -22,6 +22,17 @@ drive() {
     esp=$(diskutil list "$d" | awk '$2 == "EFI" {print $NF; exit}')
     [ -n "$esp" ] || die "no boot partition on the USB drive; nothing was changed"
 }
+# volumes inside this PC that macOS opened by itself and can write to (exFAT, FAT, HFS+, APFS; Windows' NTFS is only read). It does
+# so at every start, before anything of ours runs: closing them now is good, but the next start would open them again
+inner() {
+    n=0
+    for v in $(mount | awk '$1 ~ /^\/dev\/disk[0-9]+s/ && !/read-only/ {print $1}'); do
+        v=${v#/dev/}; k=${v#disk}; k=disk${k%%s*}
+        diskutil info "$k" | grep -Eq 'Protocol: +USB' && continue
+        n=$((n + 1)); diskutil unmount "$v" >/dev/null 2>&1 || true
+    done
+    [ $n = 0 ] || die "macOS opened $n partition(s) on the drive inside this PC that it can write to (exFAT, FAT32 or a Mac format). They are closed again. Please stop here and tell us: every start from the USB drive would open them again. The test isn't set up"
+}
 openesp() {
     diskutil unmount "$esp" >/dev/null 2>&1; mkdir -p "$w/boot"
     mount -t msdos "/dev/$esp" "$w/boot" || die "the USB drive's boot partition can't be opened; nothing was changed"
@@ -37,7 +48,7 @@ case ${1:-} in
 go)
     [ "$(sw_vers -buildVersion)" = 26C62 ] || die "this kit is for macOS 27.3 (26C62); nothing was changed"
     card || die "no Intel 8265 or 8260 card found in this PC; nothing was changed"
-    drive
+    drive; inner
     say "making the driver set. This takes 2 to 10 minutes and shows nothing meanwhile"
     sh "$here/try-driver.sh" || exit 1
     openesp
@@ -45,7 +56,7 @@ go)
     args "anxwifi_8000=1"; closeesp
     echo; say "READY. Restart now and start from the same USB drive. Then: sudo sh \"$here/wifi-8265.sh\" test" ;;
 soft)
-    drive; openesp
+    drive; inner; openesp
     [ -s "$a/xkc-tried.bin" ] || [ -s "$a/xkc-try.bin" ] || die "do 'go' and one start with it first; nothing was changed"
     [ -s "$a/xkc-try.bin" ] || mv -f "$a/xkc-tried.bin" "$a/xkc-try.bin" || die "the boot partition can't be written to; nothing was changed"
     args "anxwifi_8000=1 anxwifi_swgroup=1"; closeesp

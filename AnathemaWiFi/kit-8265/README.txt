@@ -11,6 +11,10 @@ BEFORE YOU START
 
 - If Windows on the laptop uses BitLocker, save its recovery key first. Windows can ask for it after a
   change in the BIOS.
+- Does the drive inside the laptop have a partition in exFAT or FAT32, for example one for data that
+  Windows and Linux share? Then please tell us and wait, before the first start from the USB drive.
+  macOS opens such partitions by itself and can write to them. Windows' own partitions (NTFS) are only
+  read, and the small EFI partition that every laptop has isn't opened.
 - In the BIOS (F1 at start): Secure Boot off.
 - Anathema has to be on the USB drive already, and this folder on a drive that macOS can read.
 - Apple's Kernel Debug Kit (1.2 GB) belongs in this folder or in the one above it. Any computer can

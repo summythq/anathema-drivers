@@ -11,9 +11,10 @@ echo "$BUILD"
 X
 stub diskutil <<'X'
 echo "diskutil $*" >>$T/did
-case "$1 $2" in "info /") echo "   APFS Physical Store:       disk4s2";; "info disk4") echo "   Protocol:                  $BUS";; "list disk4") printf '   0: GUID_partition_scheme *64.0 GB disk4\n   1: EFI ESP 209.7 MB disk4s1\n   2: Apple_APFS Container disk5 63.8 GB disk4s2\n';; esac
+case "$1 $2" in "info disk5") echo "   Protocol:                  $BUS";; "info disk0") echo "   Protocol:                  PCI-Express";; "info /") echo "   APFS Physical Store:       disk4s2";; "info disk4") echo "   Protocol:                  $BUS";; "list disk4") printf '   0: GUID_partition_scheme *64.0 GB disk4\n   1: EFI ESP 209.7 MB disk4s1\n   2: Apple_APFS Container disk5 63.8 GB disk4s2\n';; esac
 X
 stub mount <<'X'
+[ $# -gt 0 ] || { printf '/dev/disk5s1 on / (apfs, local, journaled)\n/dev/disk0s3 on /Volumes/Windows (ntfs, local, read-only, noowners)\ndevfs on /dev (devfs, local)\n'; [ -z "$INNER" ] || echo "/dev/disk0s5 on /Volumes/Daten 1 (exfat, local, nodev, nosuid)"; exit; }
 echo "mount $*" >>$T/did; [ "$3" = /dev/disk4s1 ] && rmdir "$4" && ln -s $T/esp "$4"
 X
 stub umount <<'X'
@@ -47,12 +48,13 @@ printf '#!/bin/sh\necho new >"$T/esp/anathema/xkc-try.bin"\n' >"$t/kit/try-drive
 run() { PATH="$t/bin:$PATH" ${SHELL_UNDER_TEST:-sh} "$t/kit/wifi-8265.sh" "$@" >"$t/out" 2>&1; }
 ok() { if "$@"; then echo "ok   $what"; else echo "FAIL $what"; cat "$t/out"; f=1; fi; }
 says() { grep -qF -- "$1" "$t/out"; }; untouched() { [ "$(ls "$t/esp/anathema" | tr '\n' ' ')" = "xargs.txt xkc.bin " ]; }
-export BUILD=26C62 BUS=PCI-Express CARD=fd240000 DRIVER=yes LINK=up LOG=
+export BUILD=26C62 BUS=PCI-Express CARD=fd240000 DRIVER=yes LINK=up LOG= INNER=
 what="a drive inside the PC is refused"; run go; ok says "nothing was changed"; what="and not touched"; ok untouched
 what="nor by soft"; run soft; ok untouched
 BUS=USB CARD=26270000; what="another card is refused"; run go; ok says "no Intel 8265"; what="nothing written"; ok untouched
 CARD=fd240000 BUILD=26C60; what="another macOS is refused"; run go; ok says "nothing was changed"
 BUILD=26C62; what="soft before go"; run soft; ok says "do 'go'"; what="nothing written"; ok untouched
+INNER=1; what="a writable partition inside the PC"; run go; ok says "Please stop here"; what="nothing written"; ok untouched; what="closed again, and only that one"; ok [ "$(grep -c 'unmount disk0' "$t/did")" = 1 ]; ok grep -qx 'diskutil unmount disk0s5' "$t/did"; INNER=
 what="go"; run go; ok says READY; what="the arguments for one start"; ok [ "$(cat "$t/esp/anathema/xargs-try.txt")" = "cpus=1 debug=0x100 anxwifi_8000=1" ]
 what="the usual ones stay"; ok [ "$(tr -d '\r' <"$t/esp/anathema/xargs.txt")" = "cpus=1 debug=0x100" ]; what="the usual drivers stay"; ok [ "$(cat "$t/esp/anathema/xkc.bin")" = old ]
 mv "$t/esp/anathema/xkc-try.bin" "$t/esp/anathema/xkc-tried.bin"; mv "$t/esp/anathema/xargs-try.txt" "$t/esp/anathema/xargs-tried.txt"        # what the loader does
