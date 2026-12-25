@@ -1,0 +1,29 @@
+# AnathemaGen9: Intel graphics from Skylake to Comet Lake
+
+The part of a graphics driver that talks to the render engine of Intel's 9th generation graphics (6th to 10th generation Core with
+UHD/HD/Iris 5xx and 6xx). **So far it is a portable core with tests on a simulated chip. It has never run on a real one, there is no kext
+yet, and nothing draws with it.**
+
+## Written clean room
+
+No Linux code is in here, neither copied nor translated. The core is written from Intel's public manuals. What they leave open was
+looked up in Linux by a separate reader, who wrote down facts in their own words (`notes/FACTS.md`, with file and lines); the driver's
+writer and the writer of the simulated chip saw only the manuals and the notes, and not each other's work. `notes/RULES.md` has the rules
+and a log of who read what.
+
+Whoever works on this: please keep it that way. If you have read i915 or Mesa, don't write hardware code here; ask a question in
+`notes/GAPS.md` instead.
+
+## What is here
+
+- `g9.h` the interface, `g9.cpp` the core, `g9_regs.h` registers and commands, each with its page in the manual
+- `DESIGN.md` how it works, when memory is given back, what it doesn't do yet
+- `tests/run.sh` builds and runs everything in a few seconds: the simulated chip checks itself, then the core runs on three kinds of it
+- `notes/` specification, hardware notes with pages, open questions, sources
+
+## Not done
+
+- **Registers of the execution units, shared local memory and the URB aren't wiped between programs.** One program could see leftovers of
+  another. This has to be solved before anybody gets the driver (`notes/SCRUB.md` has what the manuals say about it).
+- Caches and the order of writes to memory aren't simulated. Only a real chip shows whether those are right.
+- `notes/DRIVER-QUESTIONS.md` and `notes/MODEL-QUESTIONS.md`: what the two writers had to assume.

@@ -1,0 +1,1124 @@
+// The core against the strict model, through g9.h only: every item of SPEC.md stage 1.
+// Each test also fails on any complaint of the model, on memory left behind and on a touched display entry.
+// SPDX-License-Identifier: MIT
+#include "g9_sim.h"
+#include <memory>
+#include <random>
+
+using namespace g9sim;
+
+namespace {
+
+int checks, bad, failedTests;
+bool tlbRegOnly, slowSave;              // this run's kind of chip
+#define CHECK(x) do { checks++; if (!(x)) { bad++; if (bad < 8) printf("  line %d: %s\n", __LINE__, #x); } } while (0)
+
+// H.1, F.L16: the ids the notes have
+struct Id { uint16_t id; uint8_t family, gt; };
+const Id ids[] = {
+#define S(i, g) { i, G9_SKL, g },
+#define K(i, g) { i, G9_KBL, g },
+#define F(i, g) { i, G9_CFL, g },
+#define C(i, g) { i, G9_CML, g },
+	S(0x1902, 1) S(0x1906, 1) S(0x190b, 1) S(0x1912, 2) S(0x1916, 2) S(0x191b, 2) S(0x191d, 2) S(0x191e, 2) S(0x1923, 3) S(0x1926, 3) S(0x1927, 3)
+	S(0x192d, 3) S(0x193b, 4) S(0x193d, 4)
+	K(0x5902, 1) K(0x5906, 1) K(0x5912, 2) K(0x5916, 2) K(0x591a, 2) K(0x591b, 2) K(0x591d, 2) K(0x591e, 2) K(0x5926, 3) K(0x5927, 3) K(0x591c, 2) K(0x87c0, 2)
+	F(0x3e9c, 1) F(0x3e93, 1) F(0x3e90, 1) F(0x3e99, 1) F(0x3e91, 2) F(0x3e92, 2) F(0x3e94, 2) F(0x3e96, 2) F(0x3e98, 2) F(0x3e9a, 2) F(0x3e9b, 2)
+	F(0x3ea5, 3) F(0x3ea6, 3) F(0x3ea8, 3) F(0x3ea9, 2) F(0x87ca, 2) F(0x3ea1, 1) F(0x3ea4, 1) F(0x3ea0, 2) F(0x3ea3, 2) F(0x3ea2, 3)
+	C(0x9b41, 2) C(0x9b21, 1) C(0x9bca, 2) C(0x9bcc, 2) C(0x9bc4, 2) C(0x9bc5, 2) C(0x9bc6, 2) C(0x9bc8, 2) C(0x9be6, 2) C(0x9bf6, 2)
+	C(0x9baa, 1) C(0x9bac, 1) C(0x9ba4, 1) C(0x9ba8, 1)
+#undef S
+#undef K
+#undef F
+#undef C
+};
+
+struct Env {
+	Chip chip;
+	G9Config cfg;
+	G9 *h = nullptr;
+	bool lost = false;                  // the test makes the chip stop answering: memory stays
+	explicit Env(const Config &c = Config()) : chip(c), cfg(chip.g9cfg()) { chip.tlbRegOnly = tlbRegOnly; chip.slowSave = slowSave; }
+	bool start() {
+		int err = 0;
+		chip.call();
+		h = g9Start(&chip.ops, &cfg, &err);
+		CHECK(h != nullptr);
+		if (!h) printf("  g9Start: %d (%s)\n", err, chip.lastLog.c_str());
+		return h;
+	}
+	void pump(uint32_t us = 20) { chip.call(); g9Pump(h); chip.idle(us); }
+	int stop() { chip.call(); int r = g9Stop(h); h = nullptr; return r; }
+	~Env() {
+		if (h) {
+			int r = stop();
+			CHECK(r == (lost ? G9_ELOST : G9_OK));
+		}
+		if (!lost) {
+			CHECK(chip.liveDma() == 0);
+			CHECK(chip.liveHeap() == 0);
+			CHECK(chip.engineIdle());
+		}
+		CHECK(chip.displayIntact());
+		for (size_t i = 0; i < chip.violations.size() && i < 6; i++) printf("  chip: %s\n", chip.violations[i].c_str());
+		CHECK(chip.violations.empty());
+	}
+};
+
+constexpr uint64_t BATCH = 0x100000, DATA = 0x200000;
+constexpr int SLOTS = 64;
+
+// A client with 64 batch buffers of 64 bytes... one page each to keep it simple, made when first used
+struct Cl {
+	Env &e;
+	G9Client *c = nullptr;
+	std::map<uint64_t, Buf> pages;
+	int slot = 0;
+	uint64_t last = 0;
+	Cl(Env &env, bool open = true) : e(env) {
+		if (!open) return;
+		int err = 0;
+		e.chip.call();
+		c = g9Open(e.h, &err);
+		CHECK(c != nullptr);
+	}
+	int mapBuf(uint64_t va, const Buf &b, uint32_t flags = 0) {
+		e.chip.call();
+		return g9Map(e.h, c, va, &b.bus, 1, flags);
+	}
+	Buf map(uint64_t va, uint32_t flags = 0) {
+		Buf b = e.chip.page();
+		int r = mapBuf(va, b, flags);
+		CHECK(r == G9_OK);
+		pages[va] = b;
+		return b;
+	}
+	G9Batch make(const Cmds &k) {
+		uint64_t va = BATCH + (uint64_t)(slot++ % SLOTS) * PAGE;
+		if (!pages.count(va)) map(va);
+		memcpy(pages[va].cpu, k.d.data(), k.d.size() * 4);
+		return { va, (uint32_t)k.d.size() * 4 };
+	}
+	G9Batch loop() {                    // a batch that never ends
+		uint64_t va = BATCH + (uint64_t)(slot % SLOTS) * PAGE;
+		Cmds k;
+		k.start(va).noop();
+		return make(k);
+	}
+	int submit(const std::vector<G9Batch> &b) {
+		uint64_t seq = 0;
+		e.chip.call();
+		int r = g9Submit(e.h, c, b.data(), (uint32_t)b.size(), &seq);
+		if (r == G9_OK) { CHECK(seq == last + 1); last = seq; }
+		return r;
+	}
+	bool run(const Cmds &k) { return submit({ make(k) }) == G9_OK; }
+	bool store(uint64_t va, uint32_t v) { Cmds k; k.store(va, v).end(); return run(k); }
+	uint64_t finished() const { return g9Finished(c); }
+	uint64_t ended() const { return g9Ended(c); }
+	// pumps until every job sent has finished
+	bool wait(uint32_t ms = 500) {
+		uint64_t end = e.chip.time() + ms * 1000000ull;
+		while (finished() < last && !g9Dead(c) && !g9Lost(e.h) && e.chip.time() < end) e.pump();
+		return finished() == last;
+	}
+	int unmap(uint64_t va, uint64_t n = 1) {
+		int r = G9_EAGAIN;
+		for (int i = 0; i < 20000 && r == G9_EAGAIN; i++) {
+			e.chip.call();
+			r = g9TryUnmap(e.h, c, va, n);
+			if (r == G9_EAGAIN) e.pump(50);
+		}
+		if (r == G9_OK)
+			for (uint64_t p = 0; p < n; p++) {
+				auto i = pages.find(va + p * PAGE);
+				if (i != pages.end()) { e.chip.release(i->second.bus); pages.erase(i); }
+			}
+		return r;
+	}
+	int close() {
+		int r = G9_EAGAIN;
+		for (int i = 0; i < 20000 && r == G9_EAGAIN; i++) {
+			e.chip.call();
+			r = g9TryClose(e.h, c);
+			if (r == G9_EAGAIN) e.pump(50);
+		}
+		if (r == G9_OK) {
+			for (auto &p : pages) e.chip.release(p.second.bus);
+			pages.clear();
+			c = nullptr;
+		}
+		return r;
+	}
+};
+
+bool pumpUntilDead(Cl &a, uint32_t ms = 3000) {
+	uint64_t end = a.e.chip.time() + ms * 1000000ull;
+	while (!g9Dead(a.c) && !g9Lost(a.e.h) && a.e.chip.time() < end) a.e.pump(200);
+	return g9Dead(a.c);
+}
+void limit(Env &e, uint64_t ms) { e.chip.call(); g9SetLimit(e.h, ms * 1000000); }
+
+// ---- the tests ----
+void probe_table() {
+	for (auto &i : ids) {
+		const G9Chip *c = g9Probe(i.id);
+		CHECK(c && c->device == i.id && c->family == i.family && c->gt == i.gt && c->name);
+	}
+	for (uint32_t d = 0; d < 0x10000; d++) {
+		if (!g9Probe((uint16_t)d)) continue;
+		bool listed = false;
+		for (auto &i : ids) listed |= i.id == d;
+		CHECK(listed);
+	}
+	CHECK(g9Entries(0) == 0);                       // H.5: bits 7:6
+	CHECK(g9Entries(1 << 6) == 262144);
+	CHECK(g9Entries(2 << 6) == 524288);
+	CHECK(g9Entries(3 << 6 | 0xff05) == 1048576);
+}
+
+void unknown_chip_untouched() {
+	for (uint16_t d : { 0x0000, 0x0162, 0x0a16, 0x1616, 0x3185, 0x8a52, 0xffff }) {
+		Env e;
+		e.cfg.device = d;
+		int err = 0;
+		e.chip.call();
+		G9 *h = g9Start(&e.chip.ops, &e.cfg, &err);
+		CHECK(!h && err != 0);
+		CHECK(e.chip.regReads + e.chip.regWrites + e.chip.pteWrites == 0);
+	}
+	Env e;
+	e.cfg.entries = 0;
+	int err = 0;
+	e.chip.call();
+	CHECK(!g9Start(&e.chip.ops, &e.cfg, &err) && err != 0);
+	e.cfg = e.chip.g9cfg();
+	e.cfg.border = e.cfg.entries;                   // the display has it all
+	e.chip.call();
+	CHECK(!g9Start(&e.chip.ops, &e.cfg, &err) && err != 0);
+	CHECK(e.chip.pteWrites == 0);
+}
+
+void start_stop_nothing_left() {
+	Env e;
+	for (int round = 0; round < 3; round++) {
+		if (!e.start()) return;
+		CHECK(g9Idle(e.h) && !g9Lost(e.h));
+		CHECK(e.stop() == G9_OK);
+		CHECK(e.chip.liveDma() == 0 && e.chip.liveHeap() == 0 && e.chip.engineIdle());
+	}
+}
+
+void one_job() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	Buf d = a.map(DATA);
+	CHECK(a.ended() == 0 && a.finished() == 0 && !g9Dead(a.c));
+	CHECK(a.store(DATA, 11) && a.wait());
+	CHECK(d.cpu[0] == 11 && a.ended() == 1);
+	CHECK(a.store(DATA + 4, 12) && a.wait());
+	CHECK(d.cpu[1] == 12);
+	Cmds k;
+	k.store(DATA + 8, 13).end();
+	G9Batch b = a.make(k);
+	CHECK(a.submit(std::vector<G9Batch>(16, b)) == G9_OK && a.wait());
+	CHECK(a.submit(std::vector<G9Batch>(17, b)) == G9_EINVAL);
+	CHECK(a.submit(std::vector<G9Batch>()) == G9_EINVAL);
+	for (int i = 0; i < 1000 && !g9Idle(e.h); i++) e.pump(20);      // the job is done before its context is saved
+	CHECK(g9Idle(e.h));
+	G9Stats s{};
+	g9GetStats(e.h, &s);
+	CHECK(s.jobs == 3 && s.hangs == 0 && s.statusEntries > 0);
+	CHECK(a.close() == G9_OK);
+}
+
+void room_514_batches() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	a.map(DATA);
+	CHECK(g9Room(a.c) >= G9_IDLE_ROOM);
+	Cmds k;
+	k.store(DATA, 1).end();
+	G9Batch b = a.make(k);
+	uint32_t left = G9_IDLE_ROOM;
+	while (left) {
+		uint32_t n = left < 16 ? left : 16;
+		CHECK(a.submit(std::vector<G9Batch>(n, b)) == G9_OK);
+		left -= n;
+	}
+	CHECK(a.wait(2000));
+	CHECK(g9Room(a.c) >= G9_IDLE_ROOM);
+	CHECK(e.chip.count("client-batch") == G9_IDLE_ROOM);
+}
+
+void ring_wraps() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	Buf d = a.map(DATA);
+	Cmds k;
+	k.store(DATA, 7).end();
+	G9Batch b = a.make(k);
+	for (int i = 0; i < 2500; i++) {
+		int r;
+		while ((r = a.submit(std::vector<G9Batch>(1 + i % 16, b))) == G9_EAGAIN) e.pump();
+		if (r != G9_OK) { CHECK(r == G9_OK); return; }
+		if (i % 7 == 0) e.pump(5);
+	}
+	CHECK(a.wait(5000));
+	CHECK(e.chip.count("ring-wrap") >= 2);
+	CHECK(d.cpu[0] == 7);
+}
+
+void clients_127_take_turns() {
+	Env e;
+	if (!e.start()) return;
+	Cl gate(e);
+	Buf g = gate.map(DATA);
+	std::vector<std::unique_ptr<Cl>> cl;
+	std::vector<Buf> d;
+	for (int i = 0; i < 126; i++) {
+		cl.emplace_back(new Cl(e));
+		if (!cl.back()->c) return;
+		d.push_back(cl.back()->map(DATA));
+	}
+	Cmds w;
+	w.waitFor(DATA, 1).end();
+	CHECK(gate.run(w));
+	for (int j = 1; j <= 4; j++)
+		for (int i = 0; i < 126; i++) CHECK(cl[i]->store(DATA + 4 * j, 1000 * j + i));
+	g.cpu[0] = 1;
+	bool fair = true, all = false;
+	for (int step = 0; step < (slowSave ? 4000000 : 100000) && !all; step++) {   // 504 turns, each with a slow save
+		e.pump(2);
+		uint64_t least = 4, most = 0;
+		for (auto &c : cl) { least = std::min(least, c->finished()); most = std::max(most, c->finished()); }
+		if (most >= 2 && least == 0) fair = false;      // SPEC D1: no second job before every waiting client had its first
+		all = least == 4;
+	}
+	CHECK(all);
+	CHECK(fair);
+	for (int i = 0; i < 126; i++)
+		for (int j = 1; j <= 4; j++) CHECK(d[i].cpu[j] == 1000u * j + i);
+	for (int i = 0; i < 126; i += 2) CHECK(cl[i]->close() == G9_OK);
+}
+
+void a_flood_does_not_starve() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e), b(e);
+	a.map(DATA);
+	b.map(DATA);
+	Cmds k;
+	k.store(DATA, 1).end();
+	G9Batch x = a.make(k);
+	for (int i = 0; i < 32; i++) CHECK(a.submit(std::vector<G9Batch>(16, x)) == G9_OK);
+	CHECK(b.store(DATA, 2));
+	for (int i = 0; i < 100000 && b.finished() < 1; i++) e.pump(1);
+	CHECK(b.finished() == 1);
+	CHECK(a.finished() < a.last);
+	CHECK(a.wait(2000));
+}
+
+void isolation_between_clients() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	Cl a(e);
+	Buf secret = a.map(DATA + 0x10000);
+	secret.cpu[0] = 0x5ec2e7;
+	CHECK(a.store(DATA + 0x10004, 1) && a.wait());
+	{                                                   // writes the other's address
+		Cl b(e);
+		b.map(DATA);
+		CHECK(b.store(DATA + 0x10000, 0xbad));
+		for (int i = 0; i < 500; i++) e.pump(200);
+		CHECK(secret.cpu[0] == 0x5ec2e7);
+		CHECK(b.close() == G9_OK);
+	}
+	{                                                   // reads it: goes on only if it saw the secret
+		Cl b(e);
+		Buf d = b.map(DATA);
+		Cmds k;
+		k.waitFor(DATA + 0x10000, 0x5ec2e7).store(DATA, 1).end();
+		CHECK(b.run(k));
+		for (int i = 0; i < 500; i++) e.pump(200);
+		CHECK(d.cpu[0] == 0);
+		CHECK(b.close() == G9_OK);
+	}
+	CHECK(a.store(DATA + 0x10004, 2) && a.wait());
+	CHECK(secret.cpu[1] == 2 && !g9Dead(a.c));
+}
+
+void isolation_from_global_space_and_privilege() {
+	Env e;
+	if (!e.start()) return;
+	Cl b(e);
+	Buf d = b.map(DATA);
+	Cmds k;
+	k.store(0x1000, 0xbad, true)                        // the display's memory
+	 .store((uint64_t)e.cfg.border * PAGE, 0xbad, true)
+	 .lri(R_HWS_PGA, 0).lri(R_GDRST, 1).lri(R_GFX_MODE, 0x80000000).lri(R_NONPRIV, R_GDRST).lri(R_ELSP, 0).lri(R_FAULT, 0)
+	 .arb(false).pipe(1u << 24 | 1u << 14 | 1u << 20, 0x1000, 0xbad).store(DATA, 5).end();
+	uint64_t before = e.chip.count("dropped-privileged");
+	CHECK(b.run(k) && b.wait());
+	CHECK(d.cpu[0] == 5);
+	CHECK(e.chip.count("dropped-privileged") >= before + 8);
+	// a chained batch can't leave the client's space
+	Cmds child;
+	child.store(DATA + 4, 6).end();
+	G9Batch c = b.make(child);
+	Cmds chain;
+	chain.start(c.va, false).noop();
+	CHECK(b.run(chain) && b.wait());
+	CHECK(d.cpu[1] == 6);
+	Cl a(e);
+	Buf x = a.map(DATA);
+	CHECK(a.store(DATA, 9) && a.wait() && x.cpu[0] == 9);
+}
+
+void read_only_and_uncached() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	Cl a(e);
+	Buf ro = a.map(DATA, G9_MAP_READONLY), uc = a.map(DATA + PAGE, G9_MAP_UNCACHED), wb = a.map(DATA + 2 * PAGE);
+	ro.cpu[0] = 77;
+	Cmds k;
+	k.waitFor(DATA, 77).store(DATA + PAGE, 1).store(DATA + 2 * PAGE, 2).end();
+	CHECK(a.run(k) && a.wait());
+	CHECK(uc.cpu[0] == 1 && wb.cpu[0] == 2);
+	CHECK(e.chip.typeOf(uc.bus) == 0);                  // F.L10
+	CHECK(e.chip.typeOf(wb.bus) == 3);
+	CHECK(a.store(DATA, 0xbad));
+	for (int i = 0; i < 500; i++) e.pump(200);
+	CHECK(ro.cpu[0] == 77);
+}
+
+void map_errors() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	Buf p[3] = { e.chip.page(), e.chip.page(), e.chip.page() };
+	uint64_t bus[3] = { p[0].bus, p[1].bus, p[2].bus };
+	auto map = [&](uint64_t va, uint64_t n, uint32_t f = 0) { e.chip.call(); return g9Map(e.h, a.c, va, bus, n, f); };
+	const uint64_t top = 1ull << 48;
+	CHECK(map(0x1001, 1) == G9_EINVAL);
+	CHECK(map(0x1800, 1) == G9_EINVAL);
+	CHECK(map(top, 1) == G9_EINVAL);
+	CHECK(map(top - PAGE, 2) == G9_EINVAL);
+	CHECK(map(0xfffffffffffff000ull, 1) == G9_EINVAL);
+	CHECK(map(0xfffffffffffff000ull, 2) == G9_EINVAL);
+	CHECK(map(PAGE, 1ull << 52) == G9_EINVAL);           // the length in bytes wraps; bus must not be read past its end
+	CHECK(map(PAGE, UINT64_MAX) == G9_EINVAL);
+	CHECK(map(PAGE, 1, 4) == G9_EINVAL);
+	CHECK(map(0x40000000 + PAGE, 1) == G9_OK);
+	CHECK(map(0x40000000 + PAGE, 1) < 0);                // double
+	CHECK(map(0x40000000, 2) < 0);                       // overlaps at its end: nothing of it stays
+	CHECK(map(0x40000000, 1) == G9_OK);
+	CHECK(map(0x40000000 + PAGE, 3) < 0);                // at its start
+	bus[0] = p[2].bus;
+	CHECK(map(0x40000000 + 2 * PAGE, 1) == G9_OK);
+	CHECK(a.unmap(0x40000000, 3) == G9_OK);
+	CHECK(map(0x40000000, 3) == G9_OK);
+	// the last page there is
+	Buf last = a.map(top - PAGE);
+	CHECK(a.store(top - PAGE, 0x70b) && a.wait());
+	CHECK(last.cpu[0] == 0x70b);
+}
+
+void out_of_memory_everywhere() {
+	uint64_t n = 0;
+	for (; n < 3000; n++) {
+		Env e;
+		e.chip.failAt = n;
+		int err = 0;
+		e.chip.call();
+		e.h = g9Start(&e.chip.ops, &e.cfg, &err);
+		if (!e.h) {
+			CHECK(err == G9_ENOMEM);
+			CHECK(e.chip.liveDma() == 0 && e.chip.liveHeap() == 0);
+		} else {
+			std::unique_ptr<Cl> c[2];
+			for (auto &x : c) {
+				x.reset(new Cl(e, false));
+				e.chip.call();
+				x->c = g9Open(e.h, &err);
+				if (!x->c) {
+					CHECK(err == G9_ENOMEM);
+					e.chip.call();
+					x->c = g9Open(e.h, &err);
+				}
+				CHECK(x->c != nullptr);
+				if (!x->c) return;
+				// far apart: every level of the tables is needed
+				for (uint64_t va : { BATCH, DATA, 0x40000000ull, 0x8000000000ull }) {
+					Buf b = e.chip.page();
+					int r = x->mapBuf(va, b);
+					if (r == G9_ENOMEM) r = x->mapBuf(va, b);      // all or nothing: once more works
+					CHECK(r == G9_OK);
+					x->pages[va] = b;
+				}
+				Cmds k;
+				k.store(DATA, 3).end();
+				G9Batch bt = x->make(k);
+				int r = x->submit({ bt });
+				if (r == G9_ENOMEM) r = x->submit({ bt });
+				CHECK(r == G9_OK && x->wait());
+				CHECK(x->pages[DATA].cpu[0] == 3);
+				CHECK(x->unmap(0x8000000000ull) == G9_OK);
+			}
+			int r = c[0]->close();
+			if (r == G9_ENOMEM) r = c[0]->close();
+			CHECK(r == G9_OK);
+		}
+		if (!e.chip.failed) break;
+		if (bad) { printf("  at allocation %llu\n", (unsigned long long)n); break; }
+	}
+	CHECK(n < 3000);
+	CHECK(n > 5);
+}
+
+void unmap_while_jobs_run() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 500);
+	Cl a(e);
+	Buf x = a.map(DATA), g = a.map(DATA + PAGE);
+	CHECK(a.store(DATA, 1) && a.wait());                // the TLB has the page now
+	Cmds k;
+	k.waitFor(DATA + PAGE, 1).store(DATA, 2).end();
+	CHECK(a.run(k));
+	for (int i = 0; i < 20; i++) e.pump();
+	e.chip.call();
+	CHECK(g9TryUnmap(e.h, a.c, DATA, 1) == G9_EAGAIN);
+	g.cpu[0] = 1;
+	CHECK(a.unmap(DATA) == G9_OK);                      // releases the page: any later access is caught
+	CHECK(x.cpu[0] == 2 && a.wait());
+	CHECK(a.store(DATA, 3));                            // the address is gone
+	for (int i = 0; i < 100; i++) e.pump(10000);
+	CHECK(x.cpu[0] == 2);
+}
+
+void unmap_with_an_idle_engine_and_others_running() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 500);
+	Cl a(e), b(e);
+	Buf x = a.map(DATA);
+	CHECK(a.store(DATA, 1) && a.wait());
+	CHECK(a.unmap(DATA) == G9_OK);
+	Buf y = a.map(DATA);                                // the same address, another page
+	CHECK(a.store(DATA, 2) && a.wait());
+	CHECK(x.cpu[0] == 1 && y.cpu[0] == 2);
+	Buf g = b.map(DATA);
+	Cmds k;
+	k.waitFor(DATA, 1).end();
+	CHECK(b.run(k));
+	for (int i = 0; i < 10; i++) e.pump();
+	int r = G9_EAGAIN;
+	for (int i = 0; i < 100 && r == G9_EAGAIN; i++) { e.chip.call(); r = g9TryUnmap(e.h, a.c, DATA, 1); e.pump(); }
+	g.cpu[0] = 1;
+	if (r == G9_EAGAIN) r = a.unmap(DATA);
+	else if (r == G9_OK) { e.chip.release(y.bus); a.pages.erase(DATA); }
+	CHECK(r == G9_OK && b.wait());
+}
+
+// Registers a client's batch may write: nobody else sees what it left (SPEC 9; H.7, H.10)
+void nothing_leaks_in_registers() {
+	Env e;
+	if (!e.start()) return;
+	const uint32_t regs[] = { 0x2600, 0x2604, 0x2678, 0x7000, 0x7004, 0x7008, 0x7034, 0xe400, 0x2400, 0x2500, 0x5280, 0x2300, 0x2310,
+	                          0x20c0, 0xb118, 0x2b00, 0x91b8, 0x91c4 };
+	const int n = sizeof regs / sizeof *regs;
+	auto look = [&](Cl &c) {
+		Cmds k;
+		for (int i = 0; i < n; i++) k.srm(regs[i], DATA + 4 * i);
+		k.end();
+		CHECK(c.run(k) && c.wait());
+		return std::vector<uint32_t>(c.pages[DATA].cpu, c.pages[DATA].cpu + n);
+	};
+	Cl first(e), old(e);
+	first.map(DATA);
+	old.map(DATA);
+	std::vector<uint32_t> fresh = look(first), mine = look(old);
+	Cl w(e);
+	w.map(DATA);
+	Cmds k;
+	for (int i = 0; i < n; i++) k.lri(regs[i], regs[i] >= 0x7000 && regs[i] <= 0x7008 ? 0xffff5a5a : regs[i] == 0x20c0 ? 0x00200020 : 0x5a5a5a5a);
+	k.end();
+	CHECK(w.run(k) && w.wait());
+	Cl late(e);
+	late.map(DATA);
+	std::vector<uint32_t> a = look(late), b = look(old);
+	for (int i = 0; i < n; i++) {
+		CHECK(a[i] == fresh[i]);
+		CHECK(b[i] == mine[i]);
+		if (a[i] != fresh[i] || b[i] != mine[i]) printf("  register %x leaks\n", regs[i]);
+	}
+	// its own stay
+	Cmds own;
+	own.lri(0x2600, 0x1234).end();
+	CHECK(w.run(own) && w.wait());
+	CHECK(look(old)[0] == mine[0]);
+	CHECK(look(w)[0] == 0x1234);
+}
+
+void a_hang_among_innocents() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	Cl b(e), c(e);
+	Buf bd = b.map(DATA), cd = c.map(DATA);
+	Cmds set;
+	set.lri(0x2600, 0xb0b).end();
+	CHECK(b.run(set) && b.wait());
+	for (int round = 0; round < 2; round++) {
+		Cl a(e);
+		Buf ad = a.map(DATA);
+		CHECK(a.submit({ a.loop() }) == G9_OK);
+		CHECK(a.store(DATA, 1));
+		CHECK(a.store(DATA, 2));
+		CHECK(b.store(DATA + 4, 10 + round));
+		CHECK(c.store(DATA + 4, 20 + round));
+		CHECK(pumpUntilDead(a));
+		CHECK(b.wait() && c.wait());
+		CHECK(!g9Dead(b.c) && !g9Dead(c.c) && !g9Lost(e.h));
+		CHECK(bd.cpu[1] == 10u + round && cd.cpu[1] == 20u + round);
+		CHECK(ad.cpu[0] == 0 && a.finished() == 0 && a.ended() >= 1);
+		CHECK(a.store(DATA, 3) == false);
+		e.chip.call();
+		uint64_t seq;
+		G9Batch x{ BATCH, 8 };
+		CHECK(g9Submit(e.h, a.c, &x, 1, &seq) == G9_EDEAD);
+		CHECK(a.close() == G9_OK);
+	}
+	Cmds get;
+	get.srm(0x2600, DATA + 8).end();
+	CHECK(b.run(get) && b.wait());
+	CHECK(bd.cpu[2] == 0xb0b);                          // its state survived the resets
+	G9Stats s{};
+	g9GetStats(e.h, &s);
+	CHECK(s.hangs == 2 && s.resets >= 2);
+}
+
+void long_jobs_under_the_limit() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 50);
+	Cl a(e);
+	Buf g = a.map(DATA);
+	Cmds k;
+	k.waitFor(DATA, 1).end();
+	CHECK(a.run(k));
+	for (int i = 0; i < 100; i++) e.pump(300);          // 30 ms
+	g.cpu[0] = 1;
+	CHECK(a.wait() && !g9Dead(a.c));
+	g.cpu[0] = 0;
+	CHECK(a.run(k));
+	CHECK(pumpUntilDead(a, 500));
+}
+
+void hang_while_closing_and_leaving() {
+	for (int leave = 0; leave < 2; leave++) {
+		Env e;
+		if (!e.start()) return;                         // the limit stays 2 s: leaving ends it sooner
+		Cl a(e), b(e);
+		Buf ad = a.map(DATA), bd = b.map(DATA);
+		CHECK(a.submit({ a.loop() }) == G9_OK);
+		CHECK(a.store(DATA, 1));
+		for (int i = 0; i < 10; i++) e.pump();
+		CHECK(b.store(DATA, 2));
+		uint64_t at = e.chip.time();
+		e.chip.call();
+		if (leave) {
+			g9Leave(e.h, a.c);
+			CHECK(e.chip.time() - at < 5000000);
+			CHECK(b.wait(600));
+		} else {
+			int r = g9TryClose(e.h, a.c);
+			CHECK(r == G9_EAGAIN);
+			CHECK(e.chip.time() - at < 5000000);
+			CHECK(a.close() == G9_OK);
+			CHECK(b.wait(600));
+		}
+		CHECK(e.chip.time() - at < 600000000);
+		CHECK(bd.cpu[0] == 2 && ad.cpu[0] == 0);
+	}
+}
+
+void stop_with_work_under_way() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e), b(e);
+	a.map(DATA);
+	b.map(DATA);
+	CHECK(a.submit({ a.loop() }) == G9_OK);
+	CHECK(b.store(DATA, 1));
+	for (int i = 0; i < 10; i++) e.pump();
+	CHECK(e.stop() == G9_OK);
+}
+
+void a_chip_that_is_not_there() {
+	Env e;
+	e.chip.allOnes = true;
+	int err = 0;
+	e.chip.call();
+	CHECK(!g9Start(&e.chip.ops, &e.cfg, &err) && err != 0);
+	CHECK(e.chip.liveDma() == 0 && e.chip.liveHeap() == 0);
+}
+
+// 0: never ready for reset, 1: the reset never completes, 2: all ones from now on
+void chip_stops_answering(int how) {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	e.lost = true;
+	Cl a(e), b(e);
+	a.map(DATA);
+	b.map(DATA);
+	CHECK(a.submit({ a.loop() }) == G9_OK);
+	CHECK(b.store(DATA, 1));
+	for (int i = 0; i < 10; i++) e.pump();
+	if (how == 0) e.chip.neverReady = true;
+	else if (how == 1) e.chip.resetStuck = true;
+	else e.chip.allOnes = true;
+	for (int i = 0; i < 5000 && !g9Lost(e.h); i++) e.pump(1000);
+	CHECK(g9Lost(e.h));
+	e.chip.call();
+	CHECK(g9TryUnmap(e.h, a.c, DATA, 1) == G9_ELOST);
+	uint64_t seq;
+	G9Batch x{ BATCH, 8 };
+	e.chip.call();
+	int r = g9Submit(e.h, b.c, &x, 1, &seq);
+	CHECK(r == G9_ELOST || r == G9_EDEAD);
+	e.chip.call();
+	g9TryClose(e.h, a.c);                               // whatever it says, the model watches what gets freed
+}
+void never_ready_for_reset() { chip_stops_answering(0); }
+void reset_never_completes() { chip_stops_answering(1); }
+void chip_vanishes() { chip_stops_answering(2); }
+
+void sleep_and_wake() {
+	Env e;
+	if (!e.start()) return;
+	std::vector<std::unique_ptr<Cl>> cl;
+	std::vector<Buf> d;
+	for (int i = 0; i < 4; i++) {
+		cl.emplace_back(new Cl(e));
+		d.push_back(cl.back()->map(DATA));
+	}
+	for (int round = 0; round < 4; round++) {
+		if (round)
+			for (int j = 0; j < 8; j++)
+				for (auto &c : cl) CHECK(c->store(DATA + 4 * j, round * 100 + j));
+		e.chip.call();
+		uint64_t at = e.chip.time();
+		bool ok = g9Sleep(e.h);
+		CHECK(ok);
+		CHECK(e.chip.time() - at < 1500000000ull);
+		if (!ok) return;
+		e.chip.powerLoss();
+		e.chip.idle(1000);
+		CHECK(g9Wake(e.h));
+		for (int i = 0; i < 4; i++) {
+			CHECK(cl[i]->wait(2000));
+			if (round)
+				for (int j = 0; j < 8; j++) CHECK(d[i].cpu[j] == (uint32_t)(round * 100 + j));
+		}
+	}
+	for (auto &c : cl) CHECK(c->store(DATA, 9) && c->wait());
+}
+
+void status_buffer_wraps() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e), b(e);
+	Buf x = a.map(DATA), y = b.map(DATA);
+	for (uint32_t i = 1; i <= 40; i++) {
+		CHECK(a.store(DATA, i));
+		if (i % 3) CHECK(b.store(DATA, i));
+		if (i % 2) CHECK(a.wait() && b.wait());
+	}
+	CHECK(a.wait() && b.wait());
+	CHECK(x.cpu[0] == 40 && y.cpu[0] == 40);
+	G9Stats s{};
+	g9GetStats(e.h, &s);
+	CHECK(s.statusEntries > 30);
+}
+
+void one_chip(const Id &i, uint8_t revision) {
+	Config c;
+	c.device = i.id;
+	c.revision = revision;
+	c.slices = i.gt == 3 ? 3 : i.gt == 4 ? 7 : 1;       // F.L14 fuses
+	c.subslicesOff = i.gt == 1 ? 0xc : 8;
+	for (auto &x : c.euOff) x = i.gt == 1 ? 0xc0 : 0;
+	Env e(c);
+	int before = bad;
+	if (e.start()) {
+		Cl a(e), b(e);
+		Buf x = a.map(DATA), y = b.map(DATA);
+		CHECK(a.store(DATA, 1) && b.store(DATA, 2) && a.wait() && b.wait());
+		CHECK(x.cpu[0] == 1 && y.cpu[0] == 2);
+	}
+	if (bad != before) printf("  chip %04x revision %u\n", i.id, revision);
+}
+void every_chip_and_stepping() {
+	for (auto &i : ids) {
+		one_chip(i, i.family == G9_SKL ? 7 : i.family == G9_KBL ? 4 : i.family == G9_CFL ? 0 : 2);
+		if (bad) return;
+	}
+	for (uint8_t r : { 6, 9, 0xa }) one_chip({ 0x1912, G9_SKL, 2 }, r);        // H.1 steppings
+	for (uint8_t r : { 2, 6 }) one_chip({ 0x5916, G9_KBL, 2 }, r);
+	for (uint8_t r : { 1, 2 }) one_chip({ 0x3e92, G9_CFL, 2 }, r);
+	for (uint8_t r : { 4, 5 }) one_chip({ 0x9bc4, G9_CML, 2 }, r);
+}
+
+// SPEC 11: what the manuals list, as far as registers show it while a client's batch runs
+void workarounds_in_force() {
+	for (int kbl = 0; kbl < 2; kbl++) {
+		Config c;
+		if (kbl) { c.device = 0x5916; c.revision = 2; }
+		Env e(c);
+		if (!e.start()) return;
+		Cl a(e), b(e);
+		a.map(DATA);
+		b.map(DATA);
+		for (int i = 0; i < 3; i++) CHECK(a.store(DATA, 1) && b.store(DATA, 1) && a.wait() && b.wait());
+		e.chip.atBatch.clear();
+		CHECK(a.store(DATA, 1) && a.wait());
+		auto &r = e.chip.atBatch;
+		CHECK(r[0x7004] & 1u << 6);                     // 0556, skl16 p.16
+		CHECK((r[0x0d00] & 0xe) == 0xe);                // 0838, skl16 p.38
+		CHECK(r[0x7300] & 1u << (kbl ? 4 : 5));         // 0550 kbl16 p.5, 0540 skl16 p.16
+		CHECK(e.chip.count("wa-0572") >= 2);            // skl16 p.17: indirect context batch
+	}
+}
+
+// A client that is closed while another one runs, with the PC's sleep in between: nothing may point to its memory after it is gone
+void close_across_sleep() {
+	Env e;
+	if (!e.start()) return;
+	Cl gate(e), a(e);
+	Buf g = gate.map(DATA);
+	a.map(DATA);
+	CHECK(a.store(DATA, 1) && a.wait());
+	Cmds w;
+	w.waitFor(DATA, 1).end();
+	CHECK(gate.run(w));
+	e.pump(20);
+	e.chip.call();
+	CHECK(g9TryClose(e.h, a.c) == G9_EAGAIN);       // the engine is taken
+	g.cpu[0] = 1;
+	e.chip.call();
+	CHECK(g9Sleep(e.h));
+	e.chip.powerLoss();
+	e.chip.idle(1000);
+	CHECK(g9Wake(e.h));
+	CHECK(a.close() == G9_OK);
+	CHECK(gate.wait() && gate.store(DATA + 4, 5) && gate.wait() && g.cpu[1] == 5);
+}
+
+// g9.h: 8 byte aligned, inside 48 bits
+void batch_ranges() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	a.map(DATA);
+	const uint64_t top = 1ull << 48;
+	const G9Batch wrong[] = { { top, 8 }, { top + PAGE, 8 }, { 1ull << 63, 64 }, { ~7ull, 8 }, { top - 8, 16 }, { DATA + 4, 8 }, { DATA, 0 } };
+	for (const G9Batch &b : wrong) CHECK(a.submit({ b }) == G9_EINVAL);
+	CHECK(a.store(DATA, 1) && a.wait());
+}
+
+void random_run() {
+	std::mt19937 rnd(20261225);
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	struct R { std::unique_ptr<Cl> c; std::map<uint64_t, uint32_t> want; };
+	std::vector<R> cl;
+	auto drain = [&](R &r) {
+		CHECK(r.c->wait(3000));
+		for (auto &w : r.want) CHECK(r.c->pages[w.first].cpu[0] == w.second);
+	};
+	for (int step = 0; step < 1500 && !bad; step++) {
+		uint32_t op = rnd() % 100;
+		if (cl.size() < 2 || (op < 6 && cl.size() < 6)) {
+			cl.push_back({ std::unique_ptr<Cl>(new Cl(e)), {} });
+			if (!cl.back().c->c) return;
+			continue;
+		}
+		size_t k = rnd() % cl.size();
+		R &r = cl[k];
+		uint64_t va = DATA + (uint64_t)(rnd() % 8) * (rnd() % 2 ? PAGE : 0x40000000ull);
+		if (op < 25) {
+			if (!r.want.count(va) && !r.c->pages.count(va)) { r.c->map(va); r.want[va] = 0; }
+		} else if (op < 65) {
+			if (r.want.empty()) continue;
+			auto i = std::next(r.want.begin(), rnd() % r.want.size());
+			if (r.c->last - r.c->finished() > 12) drain(r);
+			uint32_t v = rnd();
+			CHECK(r.c->store(i->first, v));
+			i->second = v;
+		} else if (op < 76) {
+			if (!r.want.count(va)) continue;
+			drain(r);
+			CHECK(r.c->unmap(va) == G9_OK);
+			r.want.erase(va);
+		} else if (op < 82) {
+			if (rnd() % 2) drain(r);
+			CHECK(r.c->close() == G9_OK);
+			cl.erase(cl.begin() + k);
+		} else if (op < 84) {
+			e.chip.call();
+			CHECK(g9Sleep(e.h));
+			e.chip.powerLoss();
+			CHECK(g9Wake(e.h));
+		} else if (op < 87) {
+			drain(r);
+			CHECK(r.c->submit({ r.c->loop() }) == G9_OK);
+			CHECK(pumpUntilDead(*r.c));
+			CHECK(r.c->close() == G9_OK);
+			cl.erase(cl.begin() + k);
+		} else
+			e.pump(rnd() % 100);
+		if (bad) printf("  random step %d, op %u\n", step, op);
+	}
+	for (auto &r : cl) drain(r);
+}
+
+// Start and wake on a chip left in odd states: every value of both status pointers
+void odd_states_at_start_and_wake() {
+	Env e;
+	for (uint32_t p = 0; p < 8; p++) {
+		e.chip.leaveOdd(p, 7 - p);
+		if (!e.start()) return;
+		{
+			Cl a(e), b(e);
+			Buf x = a.map(DATA), y = b.map(DATA);
+			auto work = [&](uint32_t base) {
+				for (uint32_t i = 1; i <= 8; i++) CHECK(a.store(DATA, base + i) && b.store(DATA, base + i) && a.wait() && b.wait());
+				CHECK(x.cpu[0] == base + 8 && y.cpu[0] == base + 8);
+			};
+			work(100);
+			e.chip.call();
+			CHECK(g9Sleep(e.h));
+			e.chip.powerLoss();
+			e.chip.leaveOdd((p + 3) & 7, p);
+			e.chip.call();
+			CHECK(g9Wake(e.h));
+			work(200);
+			CHECK(a.close() == G9_OK && b.close() == G9_OK);
+		}
+		CHECK(e.stop() == G9_OK);
+		if (bad) { printf("  write pointer %u\n", p); return; }
+	}
+}
+
+// What a client can write outside its image (B118h above all) or through a FORCE_TO_NONPRIV slot: the model checks the slots at
+// every client batch; here the registers are compared after a normal job, after a hang and after sleep
+void nothing_left_after_hang_or_wake() {
+	Env e;
+	e.chip.leaveOdd(0, 0);
+	if (!e.start()) return;
+	limit(e, 20);
+	const uint32_t regs[] = { 0xb118, 0x2b00, 0x91b8, 0x91bc, 0x91c0, 0x91c4, 0x2600, 0x7034 };
+	const int n = sizeof regs / sizeof *regs;
+	Cl r(e);
+	Buf d = r.map(DATA);
+	auto look = [&] {
+		Cmds k;
+		for (int i = 0; i < n; i++) k.srm(regs[i], DATA + 4 * i);
+		k.end();
+		CHECK(r.run(k) && r.wait());
+		return std::vector<uint32_t>(d.cpu, d.cpu + n);
+	};
+	std::vector<uint32_t> before = look();
+	for (int round = 0; round < 3; round++) {
+		Cl w(e);
+		w.map(DATA);
+		Cmds k;
+		for (int i = 0; i < n; i++) k.lri(regs[i], 0x5a5a5a5a);
+		if (round == 1) k.start(0);                                 // loops on itself, address patched below
+		else k.end();
+		if (round == 1) {
+			uint64_t va = BATCH + (uint64_t)(w.slot % SLOTS) * PAGE, self = va + (k.d.size() - 3) * 4;
+			k.d[k.d.size() - 2] = (uint32_t)self;
+			k.d[k.d.size() - 1] = (uint32_t)(self >> 32);
+			k.noop();
+			CHECK(w.run(k));
+			CHECK(pumpUntilDead(w));
+		} else
+			CHECK(w.run(k) && w.wait());
+		CHECK(w.close() == G9_OK);
+		if (round == 2) {
+			e.chip.call();
+			CHECK(g9Sleep(e.h));
+			e.chip.powerLoss();
+			e.chip.call();
+			CHECK(g9Wake(e.h));
+		}
+		std::vector<uint32_t> after = look();
+		for (int i = 0; i < n; i++)
+			if (after[i] != before[i]) { CHECK(after[i] == before[i]); printf("  register %x, round %d\n", regs[i], round); }
+		CHECK(after == before);
+	}
+}
+
+// One client after another with nobody in between: the engine may still hold the last one's state (skl02d p.132)
+void a_successor_gets_nothing() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	std::vector<uint32_t> first;
+	const uint32_t regs[] = { 0x2600, 0x2604, 0x7034, 0x2400, 0x5280, 0x2310 };
+	for (int i = 0; i < 6; i++) {
+		Cl a(e);
+		Buf d = a.map(DATA);
+		Cmds k;
+		for (int j = 0; j < 6; j++) k.srm(regs[j], DATA + 4 * j);
+		for (uint32_t r : regs) k.lri(r, 0x5a5a5a5a);
+		k.end();
+		CHECK(a.run(k) && a.wait());
+		std::vector<uint32_t> got(d.cpu, d.cpu + 6);
+		if (first.empty()) first = got;
+		CHECK(got == first);
+		if (i == 3) { CHECK(a.submit({ a.loop() }) == G9_OK); CHECK(pumpUntilDead(a)); }
+		CHECK(a.close() == G9_OK);
+	}
+}
+
+// Out of memory inside a map that needs new tables: what it had taken is given back at once
+void a_failed_map_keeps_nothing() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	a.map(DATA);
+	Buf p = e.chip.page();
+	std::vector<uint64_t> bus(1500, p.bus);
+	const uint64_t va = 0x8000000000ull - 600 * PAGE;      // over a 512 GB line: two new branches
+	int failures = 0;
+	for (uint64_t k = 0; k < 100; k++) {
+		size_t dma = e.chip.liveDma(), heap = e.chip.liveHeap();
+		uint64_t failed = e.chip.failed;
+		e.chip.failAt = e.chip.allocCalls + k;
+		e.chip.call();
+		int r = g9Map(e.h, a.c, va, bus.data(), bus.size(), 0);
+		e.chip.failAt = UINT64_MAX;
+		if (e.chip.failed == failed) { CHECK(r == G9_OK); break; }
+		failures++;
+		CHECK(r == G9_ENOMEM);
+		CHECK(e.chip.liveDma() == dma && e.chip.liveHeap() == heap);
+		if (r != G9_ENOMEM) break;
+	}
+	CHECK(failures > 0);
+	CHECK(a.store(va, 7) && a.wait() && p.cpu[0] == 7);
+}
+
+// SPEC: an unknown revision counts as the newest known one (H.1, F.L15), so nothing meant for early steppings
+void unknown_revisions() {
+	const struct { uint16_t id; uint8_t newest, unknown[3]; } f[] = {
+		{ 0x1912, 0x0a, { 0x0b, 0x20, 0xff } }, { 0x5916, 7, { 8, 0x20, 0xff } },
+		{ 0x3e92, 2, { 3, 0x20, 0xff } }, { 0x9bc4, 5, { 6, 0x20, 0xff } },
+	};
+	for (auto &x : f) {
+		std::map<uint32_t, uint32_t> want;
+		for (int i = 0; i < 4; i++) {
+			Config c;
+			c.device = x.id;
+			c.revision = i ? x.unknown[i - 1] : x.newest;
+			Env e(c);
+			if (!e.start()) return;
+			Cl a(e);
+			a.map(DATA);
+			CHECK(a.store(DATA, 1) && a.wait());
+			if (!i) want = e.chip.atBatch;
+			CHECK(e.chip.atBatch == want);
+			auto &r = e.chip.atBatch;
+			if (x.id == 0x1912) CHECK(!(r[0x4ab0] & 1u << 18));                 // SKL until H0, F.L15
+			if (x.id == 0x5916) {
+				CHECK(!(r[0x4ab8] & 1u << 28));                                  // 0865, kbl16 p.14
+				CHECK(!(r[0x9400] & 1u << 22));                                  // 0860, 0864, kbl16 p.13-14
+				CHECK(!(r[0x9430] & 1u << 14));                                  // 0574, kbl16 p.7
+				CHECK(r[0x83a4] != 0xffff0020);                                  // 0581, kbl16 p.7
+			}
+			if (bad) { printf("  chip %04x revision %u\n", x.id, c.revision); return; }
+		}
+	}
+}
+
+// Clients that write whatever they can reach, wherever they can reach it, and then hang. Status pages are global memory: by skl06
+// p.48 no chosen value of a batch gets there. MI_REPORT_HEAD isn't privileged and writes the ring head (skl02a p.985)
+void a_hostile_client_cannot_forge_status() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	Cl good(e);
+	Buf gd = good.map(DATA);
+	const uint32_t values[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 0x7fffffff, 0x80000000, 0xffffffff };
+	for (uint32_t round = 1; round <= 10; round++) {
+		Cl a(e);
+		a.map(DATA);
+		CHECK(a.store(DATA, 1) && a.wait());
+		std::vector<uint64_t> reach = e.chip.writable(e.chip.lastClientRoot);
+		for (uint32_t v : values) {
+			Cmds k;
+			for (size_t i = 0; i < reach.size() && i < 8; i++)
+				if (reach[i] < BATCH || reach[i] >= BATCH + SLOTS * PAGE)
+					for (uint32_t o = 0; o < 0x100; o += 16) k.store(reach[i] + o, v);
+			for (uint32_t o = 0x40; o < 0x140; o += 8) {
+				k.dw({ 0x10800001, o, v });                                // MI_STORE_DATA_INDEX, per process page
+				k.dw({ 0x10a00001, o, v });
+				k.pipe(1u << 21 | 1u << 14 | 1u << 20, o, v);              // store data index
+				k.pipe(1u << 24 | 1u << 21 | 1u << 14 | 1u << 20, o, v);
+			}
+			k.dw({ 0x03800000 }).lri(0x2600, v).lri(0xb118, v).noop();      // MI_REPORT_HEAD
+			k.end();
+			if (k.d.size() * 4 > PAGE) { k.d.resize(PAGE / 4 - 2); k.d.push_back(0x05000000); k.d.push_back(0); }
+			CHECK(a.run(k));
+		}
+		CHECK(a.wait());
+		CHECK(a.submit({ a.loop() }) == G9_OK);
+		uint64_t stuckAt = a.last;
+		CHECK(good.store(DATA, round));
+		CHECK(pumpUntilDead(a));
+		CHECK(a.finished() < stuckAt);
+		CHECK(good.wait() && gd.cpu[0] == round);
+		CHECK(!g9Dead(good.c) && !g9Lost(e.h));
+		CHECK(a.close() == G9_OK);
+		if (bad) { printf("  round %u\n", round); return; }
+	}
+}
+
+#define T(f) { #f, f }
+const struct { const char *name; void (*fn)(); } tests[] = {
+	T(probe_table), T(unknown_chip_untouched), T(start_stop_nothing_left), T(one_job), T(room_514_batches), T(ring_wraps),
+	T(clients_127_take_turns), T(a_flood_does_not_starve), T(isolation_between_clients), T(isolation_from_global_space_and_privilege),
+	T(read_only_and_uncached), T(map_errors), T(out_of_memory_everywhere), T(unmap_while_jobs_run),
+	T(unmap_with_an_idle_engine_and_others_running), T(nothing_leaks_in_registers), T(a_hang_among_innocents), T(long_jobs_under_the_limit),
+	T(hang_while_closing_and_leaving), T(stop_with_work_under_way), T(a_chip_that_is_not_there), T(never_ready_for_reset),
+	T(reset_never_completes), T(chip_vanishes), T(sleep_and_wake), T(status_buffer_wraps), T(every_chip_and_stepping),
+	T(workarounds_in_force), T(random_run), T(close_across_sleep), T(batch_ranges), T(odd_states_at_start_and_wake), T(nothing_left_after_hang_or_wake),
+	T(a_successor_gets_nothing), T(a_failed_map_keeps_nothing), T(unknown_revisions), T(a_hostile_client_cannot_forge_status),
+};
+
+}  // namespace
+
+int main(int argc, char **argv) {
+	setvbuf(stdout, nullptr, _IOLBF, 0);
+	const char *kind = getenv("G9_CHIP");           // "tlb": only 4260h drops translations; "slow": contexts are saved late
+	tlbRegOnly = kind && !strcmp(kind, "tlb");
+	slowSave = kind && !strcmp(kind, "slow");
+	for (auto &t : tests) {
+		if (argc > 1 && !strstr(t.name, argv[1])) continue;
+		checks = bad = 0;
+		t.fn();
+		printf("%s  %s  %d checks, %d failed\n", bad ? "FAIL" : "ok", t.name, checks, bad);
+		if (bad) failedTests++;
+	}
+	return failedTests != 0;
+}

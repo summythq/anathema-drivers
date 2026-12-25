@@ -1,0 +1,74 @@
+# Gen9 render core, stage 1
+
+## How it works
+One submission is one turn: element 0 is a client's context with one job if any other client has a job waiting (SPEC D1), else
+with up to 16 batches' worth of its jobs (whole jobs only); element 1 is our kernel context. A client alone at the start of a turn
+keeps that turn if company arrives, so a newcomer waits at most for those jobs. Nothing is submitted while a turn is out, so there
+is no preemption and no lite restore. Each job ends with a flush and TLB invalidation and a fence written through the global table
+into its context's status page. The kernel context then writes the turn's number into its own status page. Clients take turns
+round robin. Jobs wait in a queue in memory (1024 batches per client) and reach the ring only when their turn starts, so a ring is
+never edited while its context is in the engine.
+
+A turn has ended when: the client's last fence is there, the kernel fence is there, and the engine reports idle (an active-to-idle
+status entry, or EXECLIST_STATUS with nothing valid or active). Each context's fence is in a page of its own in the global table,
+written by our ring only; no command of a client's batch can name it. The kernel fence is the proof that the client's context was saved
+and left (FACTS L4). The context bit "no switch on a wait" keeps a waiting batch from letting the kernel context run early.
+
+Every restore is forced, and the fields of the image that the driver owns (ring, page directory, control, restore batch) are written
+again before every submission, so nothing the chip or a reset left there is relied on.
+
+## States
+Client: open -> (dead: hung the engine) -> leaving -> closing (waits for a TLB invalidation) -> gone. Dead and leaving take no jobs.
+Engine: idle, turn out, asleep, lost. `lost` is final.
+
+## When memory is given back
+- Data pages: g9TryUnmap answers OK only when the client has no job queued or running and is not in the engine, its entries are cleared
+  and flushed, and a TLB invalidation (4260h) has finished after that. The invalidation is done only between turns, as its page asks.
+  Under load the answer is EAGAIN once, and the next gap does it.
+- Emptied page tables wait in a list and are freed after that invalidation.
+- A client's image, ring and tables: after it is out of the engine, its global entries point to the scratch page, and an invalidation.
+- Everything: g9Stop, after a last engine reset; our global entries are cleared first. If lost, no DMA memory is returned, ever.
+
+## Reset and hangs
+A job has `limit` (2 s) from the moment the one before it finished. Over it, or 200 ms after its client left: parser stop, reset request,
+GDRST bit 1 twice. **The client on the engine is finished with, whatever any fence says**; others only had queued jobs and saved images.
+No number of hangs gives the engine up. Only a chip that doesn't answer, or doesn't come back from its reset, does.
+
+The next client starts clean: all registers outside the images are written again (also B118h, 2B00h, 91B8h-91C4h, which a client can
+change and no image holds), the kernel context is copied anew, the TLB is invalidated, then the kernel context runs alone and drops the
+read-only caches (skl-vol07 p.749). Only then is a client's context loaded, by a forced restore from its own image. If that run does
+not finish, the chip did not come back. EU registers, shared local memory and URB are not covered (stage 2).
+
+## What is read back from memory
+| Value | Who can write it | Worst case |
+|---|---|---|
+| Fences (own page per context) | chip, on our ring's commands | only a number in (finished, launched] counts |
+| Status page: DW31, entries | chip | "idle" believed early; both fences are needed anyway |
+| MI_MODE in a saved image, changed and written back | chip saving that context; no client path | its own stop bit |
+| First context's image, copied to all others | chip, before any client exists | every client starts wrong; no client path |
+| Client's saved registers (not read by us) | the client, its own values | hurts itself; our fields are rewritten each time |
+| Per-process status page (never read) | chip; a client's MI_REPORT_HEAD (dword 4); our PIPE_CONTROL at D0h | none |
+| Page table entries | CPU only (no accessed/dirty writes in legacy mode) | wrong use counts |
+| Ring | CPU only, never read | - |
+
+## Sleep
+g9Sleep runs the current turn out (1 s at most, then it is reset and its client is dead), resets, releases force wake. g9Wake writes all
+global entries again, wakes, resets, programs the registers. Queued jobs stay. Unmap and close answer EAGAIN while asleep.
+
+## Isolation
+Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. No FORCE_TO_NONPRIV
+register is opened. A missing page faults and ends in a reset (no scratch page inside a client's space). Around jobs: write caches
+flushed, read caches and TLBs invalidated. At each context restore: coherent L3 lines flushed, L3SQCREG4, 2B00h and 91B8h-91C4h put
+back. New contexts copy a first context that started from reset. Global entries from the border on only, 64 pages behind it, a scratch
+page behind every object of ours.
+
+## Every wait
+Force wake 50 ms per step (plus at most ten recovery passes); parser idle 100 ms; reset ready, GDRST, TLB invalidation 10 ms; first
+context 1 s; sleep 1 s; client job 2 s; leaving 200 ms. Register waits count steps, not the clock. Job and leave limits need g9Pump.
+
+## Not met
+- SPEC 9: EU registers, shared local memory and URB are **not** wiped between clients (stage 2, marked in startTurn). Sampler and other
+  internal buffers: nothing documented. A batch can read any register with MI_STORE_REGISTER_MEM (the chip allows it).
+- SPEC 11: not applied: 0703 (L3CNTLREG bit 9), 0803 (full reset after a GAM fault), 0875 (no lite restore happens), the display-matched
+  hashing bits (7014h bit 13, E194h bit 8, 4DDCh, 7008h), and the batch-writer's rules (HARDWARE 13b). MOCS tables stay at reset values.
+- No interrupts; the caller polls with g9Pump.

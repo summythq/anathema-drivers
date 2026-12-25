@@ -1,0 +1,42 @@
+# What we need from the Gen9 core
+
+A portable C++17 core that runs the **render engine** of Intel's Gen9 graphics (Skylake, Kaby Lake, Coffee Lake, Whiskey Lake,
+Amber Lake, Comet Lake) for several mutually distrusting clients. No operating system calls in it: the caller supplies an operations
+table (32-bit register read and write, read and write of a global page table entry, time in ns, a short delay, DMA memory with the bus
+address of each 4 KB page, ordinary memory, a log line). DMA memory is write-back cached. The caller holds one lock around every call.
+A macOS kext, a simulated chip and a Linux vfio program will use the same core.
+
+1. **Probe** by PCI device id. A chip that isn't in our table is never touched.
+2. **Start and stop.** After stop the engine is off and the chip reaches no memory of ours. The first part of the global address space
+   belongs to the display (the caller says up to where): never change it, and leave some room behind it.
+3. **Clients**, at least 127. Each has an address space of its own (48 bits, 4 KB pages) and a context of its own. It can't read or
+   write another client's memory or the global address space, nor run privileged commands.
+4. **Map and unmap** lists of 4 KB pages, optionally read only or uncached. When an unmap is reported as finished, the chip can't reach
+   the pages any more, not even through a TLB, so they can be given back. Provide a call that doesn't wait but says "ask again".
+5. **Submit** 1 to 16 batches as one job; get a sequence number; learn when it has completed. An idle client can take jobs with 514
+   batches in total. Clients take turns.
+6. **Hangs.** A job that runs longer than a limit ends with a reset of the render engine alone. The guilty client is dead, all others go
+   on with their work intact. If the chip doesn't answer its reset: the core says so, stops for good, and never gives back memory that
+   the chip might still use.
+7. **Leaving** at any time, also with work under way, without making others wait.
+8. **Sleep and wake.** The PC's sleep takes the power away: all registers and the global page table are lost, system memory stays.
+9. **Between clients nothing leaks**: registers, shared local memory, caches (CVE-2019-14615, CVE-2022-0330). No other engine is
+   offered.
+10. **Polling is enough**; interrupts are optional. Every wait has an end.
+11. Workarounds that Intel's manuals list for these chips and that concern the render engine, by chip and stepping.
+
+Later, not now: display, more engines, power saving beyond the hardware's defaults, preemption.
+
+## Stages
+
+`g9.h` is the interface; it stays as it is, a wish for a change goes into the report. Stage 1 is everything above except wiping EU
+registers, shared local memory and URB between clients with a kernel of our own (notes/SCRUB.md). That is stage 2: until it exists, the
+driver says so in a comment at the place where it belongs, and item 9 counts as **not met**. What the notes give without a kernel
+(flushes, invalidations, the steps at a context switch, register state that a client could leave behind) belongs to stage 1.
+
+Where FACTS.md marks something as only what another driver does ([D]), the manuals come first. Choose our own way of organising the work.
+
+## Decisions (coordinator)
+
+- D1, turns: while another client has a job waiting, a turn is one job. A client alone may put several jobs into a turn. So nobody's
+  second job starts before every client that was already waiting has had its first.
