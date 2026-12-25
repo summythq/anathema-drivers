@@ -8,7 +8,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); say() { echo "wifi-8265: $*"; }; die() { say "$*"; exit 1; }
 [ "$(id -u)" = 0 ] || die "start it with sudo"
-m=; w=$(mktemp -d /private/tmp/anathema-wifi.XXXXXX) || exit 1
+m=; w=/private/tmp; [ -d $w ] || w=/tmp       # the second: only for the test on Linux
+w=$(mktemp -d $w/anathema-wifi.XXXXXX) || exit 1
 closeesp() { [ -z "$m" ] || { sync; umount "$m" 2>/dev/null || diskutil unmount force "$m" >/dev/null; m=; }; }
 trap 'closeesp; rmdir "$w/boot" "$w" 2>/dev/null; stty echo 2>/dev/null' EXIT
 trap 'exit 1' INT TERM

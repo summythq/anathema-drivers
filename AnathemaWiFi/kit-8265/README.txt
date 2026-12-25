@@ -4,18 +4,19 @@ You are the first person to run this driver on a real card. Everything so far wa
 "it doesn't work" is a useful answer too.
 
 About ten minutes of your time, plus waiting. macOS runs from the USB drive. The kit writes to that USB
-drive and to its own folder, not to the laptop's drive.
+drive and to its own folder, not to the laptop's drive. macOS saved nothing in the firmware (BIOS) either
+when we compared it before and after in a virtual machine.
 
 
 BEFORE YOU START
 
 - If Windows on the laptop uses BitLocker, save its recovery key first. Windows can ask for it after a
   change in the BIOS.
+- In the BIOS (F1 at start): Secure Boot off.
 - Does the drive inside the laptop have a partition in exFAT or FAT32, for example one for data that
   Windows and Linux share? Then please tell us and wait, before the first start from the USB drive.
   macOS opens such partitions by itself and can write to them. Windows' own partitions (NTFS) are only
   read, and the small EFI partition that every laptop has isn't opened.
-- In the BIOS (F1 at start): Secure Boot off.
 - Anathema has to be on the USB drive already, and this folder on a drive that macOS can read.
 - Apple's Kernel Debug Kit (1.2 GB) belongs in this folder or in the one above it. Any computer can
   download it:
