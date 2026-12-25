@@ -20,6 +20,18 @@ memory and what the last one left in the execution units (CVE-2019-14615). Every
 after a harmless first job, never from what is in the registers. The copy engine isn't offered (CVE-2019-0155).
 Pages that were unmapped are given back only after the chip's TLB was dropped (CVE-2022-0330).
 
+## What the shared user client needs
+Programs are to reach the core through NVClean's user client, as with NVIDIA's cards (`NVClean/src/accel.h`), and that has its own ways:
+- it waits until its whole job fits, up to 512 batches and two more: an idle client has room for them (`g9Room`)
+- it gives pages back as soon as an unmap returns: `g9TryUnmap` lets the jobs sent before it end first, then empties the entries and
+  has the chip forget them
+- it takes programs away in the middle of their work: `g9Leave` drops what waits at once, what runs gets 200 ms, and `g9TryClose`
+  never makes the caller wait inside
+- 127 clients at once
+
+Around the PC's sleep `g9Sleep` and `g9Wake` keep everything of the clients in memory, set the chip up again and go on with the jobs
+that waited. The glue to the user client isn't written yet.
+
 ## A job that doesn't end
 After 3 s the render engine is stopped and reset, its client is out, the others go on. A client that closes gets 0.2 s. If the chip
 doesn't answer the reset, nothing runs on it any more and no memory that it might still use is given back.
@@ -78,7 +90,7 @@ difference on the model: a status entry read from the wrong start (that entry is
 dropped, as the other is enough there. Both stay, because i915 needs both on real chips.
 
 ## Not there yet
-- interrupts (the caller looks), system sleep, more than one client on the chip at a time, interrupting a client for a more urgent one
+- interrupts (the caller looks), the kext's part of system sleep, more than one client on the chip at a time, interrupting a client for a more urgent one
 - shares of the engine: whoever had it longest ago is next, up to four of its jobs at once. A program can take 3 s at a time
 - the engine's clock: it stays where the firmware left it, probably the lowest step, and the engine is kept awake while the driver runs
 - limits for what one user's programs may take; they belong to the shared user client

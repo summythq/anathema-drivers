@@ -243,6 +243,118 @@ static void unmapped()                          // pages go back only when the c
 	CHECK(r.g->st.tlb >= 60);
 	g9Close(r.g.get(), s); r.drop(code); r.end();
 }
+static uint32_t *endless(G9Mem &m) { uint32_t *p = dw(m); *p++ = SEMA; *p++ = 1; *p++ = 0x11000; *p++ = 0; *p++ = BBE; *p++ = 0; return p; }
+static void room()                              // what g9Room promises is kept, and an idle client has room for the largest job of the shared user client
+{
+	for (uint16_t dev : {0x5912, 0x3e92}) {         // the first needs the most commands for a job
+		Rig r(dev, 0); int e; uint32_t least = ~0u, x = 1;
+		G9Space *s = g9Open(r.g.get(), &e); G9Mem m = r.pages(2); g9Map(r.g.get(), s, 0x10000, m.bus, 2, 0);
+		uint32_t *p = dw(m); store(p, 0x11000, 9); *p++ = BBE; *p++ = 0;
+		G9Batch b[16]; for (G9Batch &y : b) y = {0x10000, 24};
+		for (int i = 0; i < 700; i++) {
+			x = x * 1103515245 + 12345;
+			for (uint32_t n = x >> 16 & 15; n--;) { r.ops.delay(r.ops.ctx, i % 100 ? 3 : 200); g9Pump(r.g.get()); }     // mostly nearly full, sometimes empty
+			if (g9Idle(r.g.get())) { const uint32_t n = g9Room(s); if (n < least) least = n; }
+			if (x >> 26 & 1) g9Submit(r.g.get(), s, b, 1 + (x >> 27 & 7), nullptr);         // a smaller one between them, so that the ring's end falls into every place of a job
+			uint32_t n = g9Room(s);
+			if (x >> 20 & 1) n = n * (x >> 21 & 7) / 8;     // sometimes only a part of it, so that the ring's end comes at every place
+			for (; n; ) { const uint32_t k = n > 16 ? 16 : n; CHECK(g9Submit(r.g.get(), s, b, k, nullptr) == G9_OK); n -= k; }
+		}
+		CHECK(least >= 512 + 2 && least != ~0u); CHECK(r.run()); CHECK(s->good == s->submitted);
+		while (g9Submit(r.g.get(), s, b, 1, nullptr) == G9_OK)      // many small ones: the list of jobs is full before the ring is
+			for (uint32_t n = g9Room(s) / 16, k = 0; k < n && n < 3; k++) CHECK(g9Submit(r.g.get(), s, b, 1, nullptr) == G9_OK);
+		CHECK(s->submitted - s->completed == G9_JOBS - 1 && g9Room(s) == 0); CHECK(r.run());
+		s->dead = true; CHECK(g9Room(s) == 0); s->dead = false;
+		g9Close(r.g.get(), s); r.drop(m); r.end();
+	}
+}
+static void leave()                             // a client goes in the middle of its work: at once, and nobody waits for it
+{
+	Rig r; int e, asked = 0; r.impatient(); r.g->limitNs = 3000000000ull;
+	G9Space *s = g9Open(r.g.get(), &e), *o = g9Open(r.g.get(), &e); G9Mem m = r.pages(2), n = r.pages(2), l = r.pages(1);
+	g9Map(r.g.get(), s, 0x10000, m.bus, 2, 0); g9Map(r.g.get(), s, 0x20000, l.bus, 1, 0); g9Map(r.g.get(), o, 0x10000, n.bus, 2, 0);
+	endless(m); uint32_t *p = dw(m) + 64; store(p, 0x20000, 5); *p++ = BBE; p = dw(n); store(p, 0x11000, 42); *p++ = BBE; *p++ = 0;
+	G9Batch bad = {0x10000, 32}, later = {0x10100, 32}, good = {0x10000, 32}; uint64_t q = 0;
+	CHECK(g9Submit(r.g.get(), s, &bad, 1, nullptr) == G9_OK); CHECK(r.g->run == s);
+	for (int i = 0; i < 10; i++) CHECK(g9Submit(r.g.get(), s, &later, 1, nullptr) == G9_OK);
+	CHECK(g9Submit(r.g.get(), o, &good, 1, &q) == G9_OK);
+	const uint64_t t = r.ops.now(r.ops.ctx); g9Leave(r.g.get(), s);
+	CHECK(r.ops.now(r.ops.ctx) - t < 1000000); CHECK(s->dead && s->good == 0); CHECK(g9Submit(r.g.get(), s, &later, 1, nullptr) == G9_EDEAD);
+	while (g9TryClose(r.g.get(), s) == G9_EFULL) { asked++; r.ops.delay(r.ops.ctx, 1000); }
+	const uint64_t took = r.ops.now(r.ops.ctx) - t;
+	CHECK(asked > 10 && took >= 200000000 && took < 260000000); CHECK(!s->open && dw(l)[0] == 0); CHECK(r.g->st.hangs == 0);
+	CHECK(r.run()); CHECK(o->good == q && dw(n, 1)[0] == 42);
+	// one that hasn't had its turn yet: over at once, nobody has to wait for its jobs
+	G9Space *w = g9Open(r.g.get(), &e); g9Map(r.g.get(), w, 0x10000, n.bus, 2, 0); g9Submit(r.g.get(), o, &good, 1, &q); g9Submit(r.g.get(), w, &good, 1, nullptr);
+	CHECK(r.g->run == o && w->completed == 0); g9Leave(r.g.get(), w); CHECK(w->completed == w->submitted && w->good == 0); CHECK(g9TryClose(r.g.get(), w) == G9_OK); CHECK(r.g->run == o); CHECK(r.run()); CHECK(o->good == q);
+	// one whose work ends by itself in that time: no reset, and what waited still doesn't run
+	s = g9Open(r.g.get(), &e); g9Map(r.g.get(), s, 0x10000, m.bus, 2, 0); g9Map(r.g.get(), s, 0x20000, l.bus, 1, 0);
+	p = dw(m); store(p, 0x11000, 1); *p++ = BBE; *p++ = 0;
+	for (int i = 0; i < 4; i++) g9Submit(r.g.get(), s, &bad, 1, nullptr);
+	for (int i = 0; i < 10; i++) g9Submit(r.g.get(), s, &later, 1, nullptr);
+	const uint64_t resets = r.g->st.resets, issued = s->issued; CHECK(r.g->run == s && issued < s->submitted);
+	g9Leave(r.g.get(), s); CHECK(r.run()); CHECK(s->good == issued && s->completed == s->submitted); CHECK(r.g->st.resets == resets);
+	CHECK(dw(l)[0] == (issued > 4 ? 5u : 0u)); CHECK(g9TryClose(r.g.get(), s) == G9_OK); CHECK(g9TryClose(r.g.get(), s) == G9_OK);
+	g9Close(r.g.get(), o); r.drop(m); r.drop(n); r.drop(l); r.end();
+}
+static void unmapBusy()                         // unmapped while jobs that use the page still wait: they see it to the end
+{
+	Rig r; int e, asked = 0;
+	G9Space *s = g9Open(r.g.get(), &e), *o = g9Open(r.g.get(), &e); G9Mem m = r.pages(1), t = r.pages(1), n = r.pages(2);
+	g9Map(r.g.get(), s, 0x10000, m.bus, 1, 0); g9Map(r.g.get(), s, 0x20000, t.bus, 1, 0); g9Map(r.g.get(), o, 0x10000, n.bus, 2, 0);
+	for (uint32_t i = 0; i < 30; i++) { uint32_t *p = dw(m) + i * 8; store(p, 0x20000 + 4 * i, 70 + i); *p++ = BBE; }
+	uint32_t *p = dw(n); store(p, 0x11000, 42); *p++ = BBE; *p++ = 0;
+	for (uint32_t i = 0; i < 30; i++) { G9Batch b = {0x10000 + (uint64_t)i * 32, 32}, c = {0x10000, 24}; CHECK(g9Submit(r.g.get(), s, &b, 1, nullptr) == G9_OK); CHECK(g9Submit(r.g.get(), o, &c, 1, nullptr) == G9_OK); }
+	int x; while ((x = g9TryUnmap(r.g.get(), s, 0x20000, 1)) == G9_EFULL) { asked++; r.ops.delay(r.ops.ctx, 5); }
+	CHECK(x == G9_OK && asked > 0 && s->good == 30); CHECK(r.sim->tlb.empty());
+	for (uint32_t i = 0; i < 30; i++) CHECK(dw(t)[i] == 70 + i);
+	r.drop(t);                                      // the simulated chip complains if it still reaches it
+	CHECK(g9TryUnmap(r.g.get(), s, 0x20001, 1) == G9_EINVAL); CHECK(g9TryUnmap(r.g.get(), s, 0x20000, 1) == G9_OK);
+	G9Batch b = {0x10000, 32}; CHECK(g9Submit(r.g.get(), s, &b, 1, nullptr) == G9_OK); CHECK(r.run()); CHECK(s->good == 31 && !s->dead);      // writes into its own scratch page
+	const uint64_t told = r.g->st.tlb; CHECK(g9TryUnmap(r.g.get(), s, 0x10000, 1) == G9_OK); CHECK(r.g->st.tlb == told + 1);       // the chip is told each time (this simulated one would forget by itself after a job)
+	g9Close(r.g.get(), s); g9Close(r.g.get(), o); r.drop(m); r.drop(n); r.end();
+}
+static void sleeps()                            // the PC sleeps and wakes up; the clients notice nothing
+{
+	Rig r(0x5917, 7); int e;
+	G9Space *s[3]; G9Mem m[3], late = r.pages(1);
+	for (int i = 0; i < 3; i++) {
+		s[i] = g9Open(r.g.get(), &e); m[i] = r.pages(2); g9Map(r.g.get(), s[i], 0x10000, m[i].bus, 2, 0);
+		uint32_t *p = dw(m[i]); *p++ = LRI1; *p++ = 0x2600; *p++ = 0x500u + i; *p++ = BBE; *p++ = 0;
+		p = dw(m[i]) + 64; *p++ = SRM; *p++ = 0x2600; *p++ = 0x11000; *p++ = 0; *p++ = BBE; *p++ = 0;
+		G9Batch b = {0x10000, 24}; CHECK(g9Submit(r.g.get(), s[i], &b, 1, nullptr) == G9_OK);
+	}
+	CHECK(r.run());
+	for (int round = 0; round < 3; round++) {
+		uint64_t q[3];
+		for (int i = 0; i < 3; i++) { dw(m[i], 1)[0] = 0; G9Batch b = {0x10100, 32}; for (int k = 0; k < 8; k++) CHECK(g9Submit(r.g.get(), s[i], &b, 1, &q[i]) == G9_OK); }
+		CHECK(g9Sleep(r.g.get())); CHECK(g9Sleep(r.g.get())); CHECK(g9Idle(r.g.get()));
+		r.sim->powerLoss();
+		// meanwhile: a job that waits, a new page, one taken away, a client that goes, one that would like to come
+		G9Batch b = {0x10100, 32}; CHECK(g9Submit(r.g.get(), s[0], &b, 1, &q[0]) == G9_OK); g9Pump(r.g.get());
+		CHECK(!g9Open(r.g.get(), &e) && e == G9_EFULL);
+		CHECK(g9Map(r.g.get(), s[1], 0x30000, late.bus, 1, 0) == G9_OK); CHECK(g9Unmap(r.g.get(), s[1], 0x30000, 1) == G9_OK); CHECK(g9TryQuiesce(r.g.get(), s[1]) == G9_OK);
+		r.sim->noPower = false;
+		CHECK(g9Wake(r.g.get())); CHECK(r.run());
+		for (int i = 0; i < 3; i++) { CHECK(s[i]->good == q[i] && !s[i]->dead); CHECK(dw(m[i], 1)[0] == 0x500u + i); }      // the register came through in the saved context
+	}
+	CHECK(g9Wake(r.g.get()));                       // awake already
+	// asleep in the middle of a job that never ends, and a client that goes meanwhile
+	endless(m[0]); dw(m[0], 1)[0] = 0; G9Batch b = {0x10000, 32}; CHECK(g9Submit(r.g.get(), s[0], &b, 1, nullptr) == G9_OK); CHECK(r.g->run == s[0]);
+	CHECK(g9Sleep(r.g.get())); CHECK(s[0]->dead && !s[1]->dead); r.sim->powerLoss();
+	CHECK(g9TryClose(r.g.get(), s[2]) == G9_OK); r.drop(m[2]);
+	r.sim->noPower = false; CHECK(g9Wake(r.g.get())); CHECK(g9Leftovers(r.g.get()) == 0);
+	b.va = 0x10100; dw(m[1], 1)[0] = 0; CHECK(g9Submit(r.g.get(), s[1], &b, 1, nullptr) == G9_OK); CHECK(r.run()); CHECK(dw(m[1], 1)[0] == 0x501);
+	G9Space *again = g9Open(r.g.get(), &e); CHECK(again); g9Close(r.g.get(), again);
+	// stopped while asleep
+	CHECK(g9Sleep(r.g.get())); r.sim->powerLoss(); r.sim->noPower = false;
+	r.drop(m[0]); r.drop(m[1]); r.drop(late); r.end();
+	// and one that doesn't come back
+	{
+		Rig d; CHECK(g9Sleep(d.g.get())); d.sim->powerLoss(); d.sim->noPower = false; d.sim->wakes = false;
+		CHECK(!g9Wake(d.g.get())); CHECK(d.g->lost); CHECK(!g9Open(d.g.get(), &e) && e == G9_ELOST); CHECK(!g9Sleep(d.g.get())); g9Stop(d.g.get()); CHECK(d.sim->violations == 0);
+	}
+}
 static void noMemory()                          // any allocation may fail
 {
 	for (int left = 0; left < 60; left++) {
@@ -279,7 +391,7 @@ int main(int argc, char **argv)                 // names of tests: only these. "
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 #define T(f) {#f, f}
-		T(startStop), T(handsOff), T(oneStore), T(apart), T(manyJobs), T(fullRing), T(hang), T(deadChip), T(rude), T(unmapped), T(noMemory), T(proofs),
+		T(startStop), T(handsOff), T(oneStore), T(apart), T(manyJobs), T(fullRing), T(hang), T(deadChip), T(rude), T(unmapped), T(room), T(leave), T(unmapBusy), T(sleeps), T(noMemory), T(proofs),
 	};
 	const bool list = argc == 2 && !strcmp(argv[1], "list");
 	int ran = 0;

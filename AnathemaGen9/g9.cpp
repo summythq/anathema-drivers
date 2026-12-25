@@ -74,12 +74,13 @@ uint32_t g9GgttEntries(uint16_t gmchCtl) { const uint32_t s = gmchCtl >> 6 & 3; 
 // ---- where things are in the GGTT: the fixed pages, then for each client its context and its ring, each with a page behind it that
 // shows the chip's scratch page, because it reads ahead
 enum { P_HWSP, P_CRUMBS, P_WA, P_SCRATCH, P_STATE, FIXED_PAGES, FIXED_ENTRIES = 8,
-       SPACE_ENTRIES = G9_CTX_PAGES + 1 + G9_RING_PAGES + 1, RING_BYTES = G9_RING_PAGES * 4096, CRUMB_STRIDE = 64, RUN_JOBS = 4 };
+       SPACE_ENTRIES = G9_CTX_PAGES + 1 + G9_RING_PAGES + 1, RING_BYTES = G9_RING_PAGES * 4096, CRUMB_STRIDE = 32, RUN_JOBS = 4,
+       JOB_DWORDS = 64, BATCH_DWORDS = 6 };         // the most that a job takes in the ring, without and for each batch
 static_assert(G9_SPACES * CRUMB_STRIDE <= 4096, "one page of breadcrumbs");
 static uint32_t fixedAddr(const G9 *h, uint32_t page) { return (h->base + page) << 12; }
 static uint32_t *fixedCpu(G9 *h, uint32_t page) { return (uint32_t *)h->fixed.cpu + page * 1024; }
 static uint32_t entries() { return FIXED_ENTRIES + G9_SPACES * SPACE_ENTRIES; }
-static void pte(G9 *h, uint32_t e, uint64_t bus) { h->ops.wrPte(h->ops.ctx, e, bus | PTE_PRESENT); }
+static void pte(G9 *h, uint32_t e, uint64_t bus) { if (!h->asleep) h->ops.wrPte(h->ops.ctx, e, bus | PTE_PRESENT); }
 static uint64_t scratchBus(const G9 *h) { return h->fixed.bus[P_SCRATCH]; }
 static void ggttFlush(G9 *h) { barrier(); wr(h, FLSH_CNTL, FLSH_CNTL_EN); rd(h, FLSH_CNTL); }
 static volatile uint32_t *hwsp(G9 *h) { return fixedCpu(h, P_HWSP); }
@@ -436,13 +437,14 @@ static void kill(G9 *h, const char *why)                // stops what runs; its 
 }
 static void pump(G9 *h, bool next)
 {
-	if (!h->up || h->lost) return;
+	if (!h->up || h->lost || h->asleep) return;
 	if (G9Space *s = h->run) {
 		const bool done = chipDone(h);
 		barrier();
 		retire(h, s);
-		if (done && s->completed == s->issued) h->run = nullptr;
+		if (done && s->completed == s->issued) { h->run = nullptr; if (s->leaving) s->completed = s->issued = s->submitted; }
 		else if (done) { h->st.hangs++; kill(h, "a client's ring ended before its work"); }
+		else if (s->leaving && now(h) - s->leftAt > 200 * MS) kill(h, "the client is gone");
 		else if (now(h) - h->runSince > h->limitNs) { h->st.hangs++; kill(h, "a job doesn't end"); }
 	}
 	if (h->run || h->lost || !next) return;
@@ -454,6 +456,7 @@ void g9Pump(G9 *h) { pump(h, true); }
 bool g9Idle(const G9 *h)
 {
 	if (h->run) return false;
+	if (h->asleep) return true;
 	for (const G9Space &s : h->space) if (waiting(&s)) return false;
 	return true;
 }
@@ -470,10 +473,21 @@ static uint32_t *ringRoom(G9Space *s, uint32_t bytes)
 	if (skip) { memset(r + s->put / 4, 0, skip); s->put = 0; }
 	return r + s->put / 4;
 }
+uint32_t g9Room(const G9Space *s)
+{
+	if (!s->open || s->dead) return 0;
+	const uint32_t one = (JOB_DWORDS + BATCH_DWORDS * G9_JOB_BATCHES) * 4, jobs = G9_JOBS - 1 - (uint32_t)(s->submitted - s->completed);
+	const bool empty = s->completed == s->submitted;
+	const uint32_t head = s->completed ? s->tail[s->completed % G9_JOBS] : 0, gap = (head - s->put) & (RING_BYTES - 1);
+	if (!empty && gap <= 64) return 0;
+	const uint32_t free = empty ? RING_BYTES - 64 : gap - 64, end = RING_BYTES - s->put;
+	const uint32_t fit = free <= end ? free / one : end / one + (free - end) / one;    // no job lies across the ring's end
+	return (fit < jobs ? fit : jobs) * G9_JOB_BATCHES;
+}
 static int submit(G9 *h, G9Space *s, const G9Batch *b, uint32_t n, uint64_t *seq, uint32_t extra, void (*more)(G9 *, Out &))
 {
 	if (s->submitted - s->completed >= G9_JOBS - 1) return G9_EFULL;
-	Out o = {ringRoom(s, (64 + 6 * n + extra) * 4), 0};
+	Out o = {ringRoom(s, (JOB_DWORDS + BATCH_DWORDS * n + extra) * 4), 0};
 	if (!o.p) return G9_EFULL;
 	const uint64_t no = s->submitted + 1;
 	invalidate(h, o);
@@ -509,7 +523,7 @@ int g9TryQuiesce(G9 *h, G9Space *s)
 {
 	if (h->stuck) return G9_ELOST;
 	if (!s->flush && !s->prune) return G9_OK;
-	if (h->up && !h->lost) {
+	if (h->up && !h->lost && !h->asleep) {              // asleep: nothing runs, and the chip wakes up with an empty TLB
 		s->hold = true;
 		pump(h, true);                                  // others may go on meanwhile
 		if (h->run == s) return G9_EFULL;
@@ -535,6 +549,20 @@ bool g9Quiesce(G9 *h, G9Space *s)
 	return e == G9_OK;
 }
 
+int g9TryUnmap(G9 *h, G9Space *s, uint64_t va, uint64_t pages)
+{
+	uint64_t a = va;
+	if (pages > 1ull << 36 || va & 4095 || !rangeOk(&a, pages << 12)) return G9_EINVAL;
+	if (h->stuck) return G9_ELOST;
+	if (h->up && !h->lost && s->completed < s->submitted) {
+		g9Pump(h);
+		if (h->stuck) return G9_ELOST;
+		if (!h->lost && s->completed < s->submitted) return G9_EFULL;
+	}
+	g9Unmap(h, s, va, pages);                           // a second time finds nothing left to do
+	return g9TryQuiesce(h, s);
+}
+
 // ---- clients
 static void forget(G9 *h, G9Space *s)                   // its memory goes back, unless the chip may still use it
 {
@@ -546,6 +574,11 @@ static void forget(G9 *h, G9Space *s)                   // its memory goes back,
 	for (G9Mem *m : all) if (m->cpu) h->ops.free(h->ops.ctx, m);
 	*s = G9Space();
 }
+static void entriesOf(G9 *h, const G9Space *s)          // its context and its ring in the GGTT
+{
+	for (uint32_t i = 0; i < G9_CTX_PAGES; i++) pte(h, s->ggtt + i, s->ctx.bus[i]);
+	for (uint32_t i = 0; i < G9_RING_PAGES; i++) pte(h, s->ggtt + G9_CTX_PAGES + 1 + i, s->ring.bus[i]);
+}
 static int setUp(G9 *h, G9Space *s)
 {
 	const uint32_t idx = (uint32_t)(s - h->space);
@@ -556,8 +589,7 @@ static int setUp(G9 *h, G9Space *s)
 		((uint64_t *)s->scratch.cpu)[l * 512 + i] = scratchEntry(s, l - 1);
 	if (!(s->top = newTable(h, s, 3))) return G9_ENOMEM;
 	s->ggtt = h->base + FIXED_ENTRIES + idx * SPACE_ENTRIES;
-	for (uint32_t i = 0; i < G9_CTX_PAGES; i++) pte(h, s->ggtt + i, s->ctx.bus[i]);
-	for (uint32_t i = 0; i < G9_RING_PAGES; i++) pte(h, s->ggtt + G9_CTX_PAGES + 1 + i, s->ring.bus[i]);
+	entriesOf(h, s);
 	ggttFlush(h);
 	if (h->golden.cpu) memcpy((char *)s->ctx.cpu + 4096, h->golden.cpu, (G9_CTX_PAGES - 1) * 4096);
 	image(h, s, !h->golden.cpu);
@@ -570,6 +602,7 @@ G9Space *g9Open(G9 *h, int *err)
 	*err = G9_ELOST;
 	if (!h->up || h->lost) return nullptr;
 	*err = G9_EFULL;
+	if (h->asleep) return nullptr;
 	for (uint32_t i = 1; i < G9_SPACES; i++) {          // 0 is the kernel's
 		G9Space *s = &h->space[i];
 		if (s->open) continue;
@@ -579,18 +612,25 @@ G9Space *g9Open(G9 *h, int *err)
 	}
 	return nullptr;
 }
-void g9Close(G9 *h, G9Space *s)
+void g9Leave(G9 *h, G9Space *s)
 {
-	if (!s->open) return;
-	s->hold = true;
-	const uint64_t since = now(h);
-	while (h->up && !h->lost && h->run == s) {
+	if (!s->open || s->leaving) return;
+	s->leaving = s->dead = true;
+	s->leftAt = now(h);
+	if (h->run != s) s->completed = s->issued = s->submitted;       // else when that is off the chip
+}
+int g9TryClose(G9 *h, G9Space *s)
+{
+	if (!s->open) return G9_OK;
+	g9Leave(h, s);
+	if (h->up && !h->lost && h->run == s) {
 		pump(h, true);
-		if (h->run == s && now(h) - since > 200 * MS) { kill(h, "the client is gone"); break; }
-		udelay(h, 20);
+		if (h->run == s) return G9_EFULL;
 	}
 	forget(h, s);
+	return G9_OK;
 }
+void g9Close(G9 *h, G9Space *s) { while (g9TryClose(h, s) == G9_EFULL) udelay(h, 20); }
 
 // ---- start and stop
 static void contextWorkarounds(G9 *h, Out &o)           // gen9_ctx_workarounds_init and its family's: they live in the context
@@ -677,8 +717,45 @@ int g9Start(G9 *h, const G9Ops *ops, const G9Config *cfg)
 	if (e) { LOG("g9: not started: %d", e); g9Stop(h); return e; }
 	return G9_OK;
 }
+bool g9Sleep(G9 *h)
+{
+	if (!h->up || h->lost) return false;
+	if (h->asleep) return true;
+	for (const uint64_t end = now(h) + 1000 * MS; h->run && !h->lost; udelay(h, 20)) {
+		pump(h, false);
+		if (h->run && !h->lost && now(h) > end) kill(h, "the PC goes to sleep");
+	}
+	if (h->lost) return false;
+	if (!reset(h)) { h->stuck = true; lose(h); return false; }
+	wr(h, RING_HWS_PGA, 0);
+	wr(h, RING_MODE, off(RUN_LIST_ENABLE));
+	forcewake(h, false);
+	h->asleep = true;
+	return true;
+}
+bool g9Wake(G9 *h)
+{
+	if (!h->asleep) return h->up && !h->lost;
+	h->asleep = false;
+	if (!forcewake(h, true)) {
+		LOG("g9: the chip doesn't wake up after the PC's sleep");
+		forcewake(h, false);
+		h->stuck = true;                                // nobody knows what it does with the memory it had
+		lose(h);
+		return false;
+	}
+	for (uint32_t i = 0; i < entries(); i++) pte(h, h->base + i, i < FIXED_PAGES ? h->fixed.bus[i] : scratchBus(h));
+	for (G9Space &s : h->space) if (s.open) entriesOf(h, &s);
+	if (!reset(h)) { h->stuck = true; lose(h); return false; }
+	ggttFlush(h);
+	engineOn(h);
+	wr(h, RTCR, 1);
+	if (!waitReg(h, RTCR, 1, 0, 4000)) LOG("g9: the TLB isn't dropped after the PC's sleep");      // the reset has dropped it as well
+	return true;
+}
 void g9Stop(G9 *h)
 {
+	if (h->asleep) g9Wake(h);                           // its table has to be cleared, and that needs the chip
 	if (h->up && !h->stuck) {
 		if (h->run) for (const uint64_t end = now(h) + 200 * MS; h->run && !h->lost && now(h) < end;) { pump(h, false); udelay(h, 20); }
 		if (!reset(h)) h->stuck = true;

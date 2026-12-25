@@ -52,7 +52,7 @@ enum { TOKEN_MAGIC = 0x39c0de00, TOKEN_GOLDEN = 1 };
 
 struct G9Sim {
 	// knobs
-	bool verbose = false, resetWorks = true, readyWorks = true, wakes = true;
+	bool verbose = false, resetWorks = true, readyWorks = true, wakes = true, noPower = false;
 	uint64_t slowNs = 0, csbDelayNs = 0;
 	uint32_t border = 65536, ggttEntries = 1u << 20;    // the first border + G9_GUARD entries are the display's
 	uint16_t device = 0x1912;                       // for config()
@@ -185,6 +185,7 @@ struct G9Sim {
 	bool engineIdle() { return !dead && (!cur.valid || (reg[simreg::MI_MODE] & simreg::STOP_RING)); }
 	uint32_t rd(uint32_t r)
 	{
+		if (noPower) { bad("register read from a chip without power"); return ~0u; }
 		using namespace simreg;
 		if (r >= 0x200000) { bad("read beyond the register BAR"); return ~0u; }
 		for (int i = 0; i < 4; i++) step();
@@ -199,6 +200,7 @@ struct G9Sim {
 	}
 	void wr(uint32_t r, uint32_t v)
 	{
+		if (noPower) { bad("register written of a chip without power"); return; }
 		using namespace simreg;
 		say("wr %#x = %#x", r, v);
 		if (r >= 0x200000) { bad("write beyond the register BAR"); return; }
@@ -251,6 +253,21 @@ struct G9Sim {
 		reg[CSB_PTR] = 0x0707;                          // the next entry written is 0
 		cur = next = Elem(); havePend = false; dead = false; elspN = 0; events.clear(); tlb.clear(); busyUntil = 0; rtcrAt = 0;
 		src = RING; arbOn = true; golden = false; inhibit = false; pristine = true;
+	}
+
+	// The PC sleeps: no power, so no registers, no table and nothing in any cache. What the firmware sets up again at waking is in the constructor
+	void powerLoss()
+	{
+		using namespace simreg;
+		if (cur.valid || havePend) bad("the power goes while the engine has work");
+		if (reg[MODE] & RUN_LIST) bad("the power goes while the engine still takes lists");
+		for (uint32_t r : {FW_GT, FW_RENDER, FW_MEDIA}) if (reg[r] & 1) { bad("the power goes while somebody keeps the chip awake"); break; }
+		const uint32_t f = reg[FUSE2], e[3] = {reg[EU_DISABLE], reg[EU_DISABLE + 4], reg[EU_DISABLE + 8]};
+		reg.clear(); reg[FUSE2] = f; for (uint32_t i = 0; i < 3; i++) reg[EU_DISABLE + 4 * i] = e[i];
+		reg[GT_IMR] = 0xffffffff; reg[CSB_PTR] = 0x0707;
+		for (uint32_t i = border + G9_GUARD; i < ggttEntries; i++) gtt[i] = 0;
+		gtlb.clear(); tlb.clear(); events.clear(); ackAt.clear(); cur = next = Elem(); havePend = dead = golden = inhibit = pristine = false; elspN = 0; busyUntil = rtcrAt = 0; src = RING; arbOn = true;
+		noPower = true;                                 // until the test gives it back
 	}
 
 	// ---- execlists ----
@@ -624,6 +641,7 @@ struct G9Sim {
 		};
 		o.wrPte = [](void *c, uint32_t e, uint64_t v) {
 			G9Sim *s = (G9Sim *)c;
+			if (s->noPower) { s->bad("GGTT entry written without power"); return; }
 			if (e >= s->ggttEntries) { s->bad("GGTT entry out of range written"); return; }
 			if (e < s->border + G9_GUARD) { s->bad("wrote a GGTT entry of the display"); return; }
 			if (v & 1 && v & ~(0x7ffffff000ull | 1)) s->bad("reserved bits in a GGTT entry");

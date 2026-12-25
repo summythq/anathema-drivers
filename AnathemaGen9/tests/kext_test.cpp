@@ -7,6 +7,9 @@
 #include <memory>
 #include <string>
 #include <strings.h>
+#ifdef __linux__
+#include <sanitizer/lsan_interface.h>
+#endif
 
 static int failed, passed;
 #define CHECK(x) do { if (x) passed++; else { failed++; printf("  FAILED %s:%d: %s\n", __func__, __LINE__, #x); } } while (0)
@@ -130,7 +133,12 @@ static void stopped()                           // taken away while it still wai
 static void badChips()
 {
 	{ Pc p; p.s->wakes = false; CHECK(p.k->start(p.pci)); runThread(); CHECK(props["Test"] == "FAILED"); p.k->stop(p.pci); p.s->violations = 0; p.end(); }
-	{ Pc p; p.s->resetWorks = false; CHECK(p.k->start(p.pci)); runThread(); CHECK(props["Test"] == "FAILED"); p.k->stop(p.pci); CHECK(p.s->allocs > 0); p.end(false); }     // it may still write there: kept for good
+	{
+#ifdef __linux__
+		__lsan::ScopedDisabler kept;            // it keeps memory on purpose, the chip may still write to it
+#endif
+		Pc p; p.s->resetWorks = false; CHECK(p.k->start(p.pci)); runThread(); CHECK(props["Test"] == "FAILED"); p.k->stop(p.pci); CHECK(p.s->allocs > 0); p.end(false);	// it may still write there: kept for good
+	}
 	{ Pc p; oddPages = 1; CHECK(p.k->start(p.pci)); runThread(); CHECK(props["Test"] == "FAILED"); CHECK(logged.find("memory in 0 of") != std::string::npos); p.k->stop(p.pci); p.s->violations = 0; p.end(); }
 }
 static void noMemory()

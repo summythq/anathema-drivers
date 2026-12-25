@@ -49,10 +49,11 @@ uint32_t g9GgttEntries(uint16_t gmchCtl);               // PCI config 0x50; 0: n
 
 enum {
 	G9_GUARD = 128,                     // entries above the display's range that we leave alone: it reads ahead
-	G9_SPACES = 64,                     // clients at once
+	G9_SPACES = 128,                    // clients at once, one of them the driver's own
 	G9_CTX_PAGES = 22,                  // GEN9_LR_CONTEXT_RENDER_SIZE
-	G9_RING_PAGES = 4,
-	G9_JOBS = 32,                       // jobs of one client waiting or running
+	G9_RING_PAGES = 8,
+	G9_JOBS = 64,                       // jobs of one client waiting or running. This and the ring: an idle client has room for 514 batches,
+	                                    // the most that the shared user client (NVClean's gpuclient) waits for before it sends its largest job
 	G9_JOB_BATCHES = 16,
 };
 enum { G9_OK = 0, G9_EINVAL = -1, G9_ENOMEM = -2, G9_EFULL = -3, G9_EDEAD = -4, G9_ELOST = -5 };
@@ -71,6 +72,8 @@ struct G9Space {
 	uint32_t put;                       // bytes, where we write next in the ring
 	bool flush;                         // something was unmapped: the chip's TLB has to go before its pages do
 	bool prune;                         // a page table has become empty
+	bool leaving;                       // it goes away: what waits is dropped, what runs gets a moment
+	uint64_t leftAt;
 	bool hold;                          // someone waits for its end: nothing more of it goes to the chip
 	uint64_t submitted, issued, completed, good;        // its own job numbers. issued: given to the chip. completed: nothing of it runs any more, also after a hang; good: the last that the chip finished
 	uint64_t usedAt;                    // when it last had the engine
@@ -85,6 +88,7 @@ struct G9 {
 	const G9Chip *chip;
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next g9Start
 	bool awake;                         // the chip has acknowledged forcewake
+	bool asleep;                        // between g9Sleep and g9Wake: the chip isn't touched, jobs wait
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint8_t slices, subslices;          // masks, from the fuses
 	uint32_t eus;
@@ -105,12 +109,23 @@ void g9Pump(G9 *h);                                     // retires, detects hang
 bool g9Idle(const G9 *h);
 
 G9Space *g9Open(G9 *h, int *err);
-void g9Close(G9 *h, G9Space *s);                        // drops what waits, waits for what runs (or resets the engine)
+// The client goes: nothing more is taken from it (G9_EDEAD), what waits never runs, what runs is stopped after 200 ms. At once, no waiting
+void g9Leave(G9 *h, G9Space *s);
+int g9TryClose(G9 *h, G9Space *s);                      // leaves, and gives everything back once nothing of it runs. G9_EFULL: ask again soon
+void g9Close(G9 *h, G9Space *s);                        // the same, waiting
 int g9Map(G9 *h, G9Space *s, uint64_t va, const uint64_t *bus, uint64_t pages, uint32_t flags);
 int g9Unmap(G9 *h, G9Space *s, uint64_t va, uint64_t pages);
 // After G9_OK the chip can't reach pages unmapped before: only then may they be given back. G9_EFULL: not yet, ask again soon; until
 // then nothing more of s starts. G9_ELOST: the chip doesn't answer, keep the pages for good
 int g9TryQuiesce(G9 *h, G9Space *s);
 bool g9Quiesce(G9 *h, G9Space *s);                      // the same, waiting. False: keep the pages for good
+// Unmaps when every job sent so far has ended, and then waits as g9TryQuiesce does. G9_EFULL: not yet, ask again soon; the caller sends no
+// jobs of s meanwhile. After G9_OK the pages may be given back. For callers whose clients unmap while their jobs still run
+int g9TryUnmap(G9 *h, G9Space *s, uint64_t va, uint64_t pages);
+uint32_t g9Room(const G9Space *s);                      // so many batches surely fit into g9Submit calls of G9_JOB_BATCHES each
 int g9Submit(G9 *h, G9Space *s, const G9Batch *b, uint32_t n, uint64_t *seq);
+// Around the PC's sleep, when the chip loses power and with it the GGTT and every register. g9Sleep lets what runs end, a second at most;
+// after it the chip isn't touched. Clients, their page tables and the jobs that wait stay, in memory. False: the engine is lost
+bool g9Sleep(G9 *h);
+bool g9Wake(G9 *h);                                     // the next g9Pump goes on with the jobs
 uint32_t g9Leftovers(G9 *h);                            // GGTT entries that are in use without a client: 0
