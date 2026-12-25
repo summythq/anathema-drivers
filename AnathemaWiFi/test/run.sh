@@ -56,5 +56,7 @@ clang++ -std=gnu++17 $CF test/host/test_fake_wpa2.cpp -o "$t/test_fake_wpa2"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_8265.cpp $O -o "$t/test_8265"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_8265"
+# the kit for the first real 8265
+sh test/test_kit.sh
 # the tester report: no names, no addresses
 sh test/test_report.sh

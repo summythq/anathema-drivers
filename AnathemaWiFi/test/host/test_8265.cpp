@@ -387,6 +387,13 @@ static void broadcasts(const char *name, bool card, bool soft, const char *line,
 		const bool in = card || soft;
 		if (!c.on() || c.join2()) { T(false, "no link"); kitBootArgs = args; return; }
 		T(c.hw.keyInstalls == (soft ? 1 : 2), "%d keys in the card", c.hw.keyInstalls);
+		{       /* our own broadcast comes back from the access point: not for the front end, but it says who decrypts */
+			auto e = c.hw.mgmt(*c.hw.wpaAp, 0x08, (const uint8_t *)"\377\377\377\377\377\377"); e[1] = 0x42;
+			memcpy(&e[16], c.b->mac, 6); size_t h = e.size(); e.resize(h + 8 + 40, 0x55); fw2::ccmpHeader(&e[h], ++c.hw.wpa.gtkTxPn, c.hw.wpa.gtkId);
+			memcpy(&e[h + 8], "\xaa\xaa\3\0\0\0\x08\6", 8); e = fw2::ccmpSeal(c.hw.wpa.gtk, e.data(), e.size());
+			c.hw.deliver(e.data(), (uint32_t)e.size(), -45, c.b->cur.r.channel); size_t was = c.cl.rx.size(); c.serve(10);
+			T(c.cl.rx.size() == was && strstr(c.log.c_str(), line), "our own broadcast");
+		}
 		T(c.in(0x31, true) == in, "broadcast");
 		T((strstr(c.log.c_str(), "left one encrypted") != nullptr) == !in, "says who it wasn't");
 		T(strstr(c.log.c_str(), line), "doesn't say \"%s\"", line);

@@ -1700,15 +1700,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		return;
 	if (f[0] & 0x40)
 		return;                                         /* null data: no payload */
-	/* our own broadcast, which the AP sends to its whole network, us too: IPv6 would take its own probe for somebody
-	 * else's and give its address up (net80211 ieee80211_inputm, is_rx_mcastecho) */
-	if ((f[4] & 1) && !memcmp(f + 16, mac, 6))
-		return;
-	if (anx_rx_duplicate(lastSeq, f)) {     /* sent again because our acknowledgement was lost */
-		stats.rxDropped++;
-		stats.dropTwice++;
-		return;
-	}
+	/* before our own ones are dropped: they come back under the group key too, and answer who decrypts in any network */
 	if ((fc & 0x4000) && (f[4] & 1) && pre9000()) {
 		uint32_t n = groupFrame(f, len, hl, status);
 		if (!n) {
@@ -1720,6 +1712,15 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			len = n;
 			status |= IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK;     /* by us */
 		}
+	}
+	/* our own broadcast, which the AP sends to its whole network, us too: IPv6 would take its own probe for somebody
+	 * else's and give its address up (net80211 ieee80211_inputm, is_rx_mcastecho) */
+	if ((f[4] & 1) && !memcmp(f + 16, mac, 6))
+		return;
+	if (anx_rx_duplicate(lastSeq, f)) {     /* sent again because our acknowledgement was lost */
+		stats.rxDropped++;
+		stats.dropTwice++;
+		return;
 	}
 	if (fc & 0x4000) {
 		/* protected: the firmware decrypted it and left the CCMP header (MIC stripped) */
