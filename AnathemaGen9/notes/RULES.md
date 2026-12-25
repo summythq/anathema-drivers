@@ -32,5 +32,5 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
 - 2026-12-25 first run together: one cause behind nearly all failures (reset twice, FACTS L6 steps 7 and 8), and fairness (now SPEC D1).
 - 2026-12-25 coordinator read the driver and planted 45 faults in it. Reported to both writers as behaviour only. Driver: fences moved to a page no
   client can name, an aborted turn always costs its client, a run of our own after every reset. Tests: chips that keep translations or
-  save late, odd states at start. The coordinator added two tests (close_across_sleep, batch_ranges) and corrected two waits; none of
-  them states a hardware fact.
+  save late, odd states at start. The coordinator added two tests (close_across_sleep, batch_ranges) and corrected two waits without a hardware fact,
+  and one check of B118h that repeats FACTS L15.

@@ -794,6 +794,7 @@ void workarounds_in_force() {
 		CHECK(r[0x7004] & 1u << 6);                     // 0556, skl16 p.16
 		CHECK((r[0x0d00] & 0xe) == 0xe);                // 0838, skl16 p.38
 		CHECK(r[0x7300] & 1u << (kbl ? 4 : 5));         // 0550 kbl16 p.5, 0540 skl16 p.16
+		CHECK((r[0xb118] >> 21 & 3) == 1);              // F.L15: bit 21 set, 22 clear; the switch batch (F.L12) sets both only for its flush
 		CHECK(e.chip.count("wa-0572") >= 2);            // skl16 p.17: indirect context batch
 	}
 }
