@@ -50,6 +50,12 @@ Then, over ssh:
     sudo dmesg | grep -iE 'DMAR|vfio' | tail -40 | tee g9-dmesg.txt
     sudo reboot
 
+**For a tester who has only the laptop:** `kit-real/` has a script and a page. They need Debian's live system on one USB drive and the
+folder on another: no ssh, nothing typed on a dark screen, every line saved as it comes, and the PC restarts by itself. Before it is
+handed out, put the program into the folder, built so that it needs nothing of the live system
+(`c++ -std=gnu++17 -O2 -static tests/g9_vfio.cpp g9.cpp -o kit-real/g9_vfio`), and try the whole way once in a VM with that live
+system. **Not done yet.**
+
 **What such a run can't show.** A real chip doesn't say which rule was broken, only what came out. Of the 16 faults below, 7 make the
 proofs fail by themselves; the simulated chip complains about more. Above all, the proofs don't look at what the last client left in shared
 local memory and the execution units: that takes a program for the execution units, and comes with a later step. Until then nobody
