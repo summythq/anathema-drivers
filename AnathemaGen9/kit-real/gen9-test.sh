@@ -27,6 +27,7 @@ if [ "${1:-}" = --worker ]; then
 	echo "Anathema Gen9 graphics test"
 	echo "kernel: $(uname -r)"
 	echo "chip: $(lspci -n -s 00:02.0)"
+	echo "lockdown (Secure Boot): $(cat "$R/sys/kernel/security/lockdown" 2>/dev/null)"
 	echo "---- kernel lines before the test"
 	kernel_lines
 	echo "---- giving the chip to vfio-pci"
@@ -49,6 +50,7 @@ if [ "${1:-}" = --worker ]; then
 		rc=$?
 		echo "program ended with status $rc"
 		[ "$rc" = 0 ] && result=PASSED
+		[ "$rc" = 2 ] && result="NOT RUN, the program found something it doesn't expect (the report says what)"
 	fi
 	echo "---- kernel lines after the test"
 	kernel_lines

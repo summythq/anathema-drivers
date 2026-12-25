@@ -1,0 +1,27 @@
+ANATHEMA GRAPHICS TEST: THE STEPS
+=================================
+About 10 minutes. Everything runs from this USB drive. It installs nothing and doesn't open the drives in the PC.
+
+1. If the PC has Windows with BitLocker, have the BitLocker recovery key ready.
+2. Shut Windows down (hold Shift while clicking Shut down). Plug this USB drive in. Unplug other USB drives.
+3. Turn the PC on and press the BIOS key over and over (on an Acer: Del or F2).
+   Find VT-d and set it to Enabled. Secure Boot can stay on. Save and exit.
+   If the PC forgets its settings when it loses power, don't unplug it between this step and the test.
+4. While the PC restarts, press the boot menu key over and over (on an Acer: F12) and choose the USB drive.
+5. A black menu with three lines appears and waits. Press Enter on "Anathema graphics test".
+6. White text runs past or the screen stays black for up to 2 minutes. Then it says ANATHEMA GRAPHICS TEST.
+     - "All checks passed": press Enter once. The test starts.
+     - "NOT RUN": it did nothing. Take a photo of the screen, press Enter to restart, and send us the photo.
+7. DON'T TOUCH THE PC NOW. The screen may go black, freeze or show coloured noise. That's expected.
+   The test itself takes about a minute. The PC restarts by itself after 2 to 3 minutes.
+8. Pull the USB drive out when the PC restarts. It then starts as usual.
+9. Plug the USB drive into any computer, open the folder "gen9" and send us the file "gen9-report-...txt".
+   Send it even if the test failed or the PC froze.
+
+HOW TO GET OUT
+  - in the black menu: choose "Restart the PC". Nothing has been changed.
+  - before you press Enter in step 6: press Ctrl+C, then Enter.
+  - if the PC hasn't restarted 5 minutes after step 6: hold the power button until it turns off, pull the USB drive out,
+    turn the PC on again.
+
+This is the first time this code meets a real chip. The worst we expect is a frozen PC, which the power button fixes.
