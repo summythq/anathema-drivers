@@ -206,12 +206,162 @@ static void noMemory()
 	}
 }
 
+/* ---- WPA2: the access point and the card's CCMP are fake_wpa2.h's and fake_8265.h's ---- */
+
+struct Locked : Card {
+	int eapol = 0;                                  /* handshake frames under the pairwise key */
+	std::vector<std::vector<uint8_t>> plain, air;   /* data frames as the access point read them, and as they were sent */
+	Locked()
+	{
+		for (auto &a : hw.aps) a.passphrase = "correct horse battery";
+		hw.onPlain = [this](const uint8_t *f, uint32_t n) {    /* the handshake's own frames apart */
+			size_t h = fw2::dataHdrLen(f);
+			if (n >= h + 8 && f[h + 6] == 0x88 && f[h + 7] == 0x8e) eapol++; else plain.emplace_back(f, f + n); };
+		hw.onFrame = [this](const uint8_t *f, uint32_t n) { if ((f[0] & 0x0c) == 8) air.emplace_back(f, f + n); };
+	}
+	bool on() { return b && !b->powerOn() && !scan(); }
+	int join2(const char *pass = "correct horse battery")
+	{
+		WiFiJoinParams p; memset(&p, 0, sizeof p);
+		memcpy(p.ssid, "anathema", 8); p.ssidLen = 8; p.security = kWiFiSecWPA2PSK; strcpy(p.passphrase, pass);
+		return b->doJoin(p);
+	}
+	/* what the driver's control thread does while the link is up */
+	void serve(int ms)
+	{
+		for (int i = 0; i < ms; i++) {
+			IOSleep(1);
+			if (b->events & EV_EAPOL) { b->waitEvents(EV_EAPOL, 0); if (b->linkState == kLinkUp && b->keysSet) b->groupRekey(); }
+			if (b->events & EV_DEAUTH) { b->waitEvents(EV_DEAUTH, 0); b->doDisconnect(b->deauthReason, false); }
+		}
+	}
+	/* one frame to the access point: true if it read exactly what was sent */
+	bool out(uint8_t mark)
+	{
+		uint8_t e[114]; memset(e, mark, sizeof e); memset(e, 0xff, 6); memcpy(e + 6, b->mac, 6); e[12] = 8; e[13] = 0;
+		size_t was = plain.size();
+		if (b->tx(e, sizeof e)) return false;
+		serve(20);
+		if (plain.size() != was + 1) return false;
+		auto &f = plain.back();
+		return f.size() > 100 && !memcmp(f.data() + f.size() - 100, e + 14, 100);
+	}
+	/* one frame from it: how many the front end got, each looked at */
+	int in(uint8_t mark, bool group = false, Fake8265::ApTx how = Fake8265::Good)
+	{
+		uint8_t d[60]; memset(d, mark, sizeof d);
+		size_t was = cl.rx.size();
+		T(hw.apSend(0x0800, d, sizeof d, group, how), "the access point has no key");
+		serve(10);
+		for (size_t i = was; i < cl.rx.size(); i++) {
+			auto &f = cl.rx[i]; size_t mic = hw.rxKeepMic ? 8 : 0;  /* the MIC stays behind the packet, which names its own length */
+			T((f.size() == 74 || f.size() == 74 + mic) && f[12] == 8 && f[13] == 0 && !memcmp(f.data() + 14, d, 60) && !memcmp(f.data(), group ? (const uint8_t *)"\377\377\377\377\377\377" : b->mac, 6),
+				"frame 0x%x came as %zu other bytes", mark, f.size());
+		}
+		return (int)(cl.rx.size() - was);
+	}
+	void bothWays(uint8_t m) { T(out(m), "0x%x: not out", m); T(in(m) == 1, "0x%x: not in", m); T(in(m, true) == 1, "0x%x: broadcast not in", m); }
+};
+
+static void locked(const char *name, bool keepMic)
+{
+	what = name;
+	Locked c; c.hw.rxKeepMic = keepMic;
+	if (!c.on()) { T(false, "no start"); return; }
+	bool seen = false;
+	for (auto &s : c.cl.seen) if (s.ssidLen == 8 && !memcmp(s.ssid, "anathema", 8)) seen |= s.security == kWiFiSecWPA2PSK;
+	T(seen, "the scan doesn't say WPA2");
+	int r = c.join2();
+	T(r == kWiFiOK && c.b->linkState == kLinkUp, "join %d, link %u, %s%s", r, c.b->linkState, c.hw.wpa.why.c_str(), c.hw.assocRefusal.c_str());
+	if (r) { c.rules(); return; }
+	T(c.hw.wpa.state == fw2::Authenticator::Done && c.hw.wpa.handshakes == 1 && c.hw.wpa.micFailures == 0, "the access point isn't content: %s", c.hw.wpa.why.c_str());
+	T(c.hw.keyInstalls == 2, "%d keys in the card", c.hw.keyInstalls);
+	c.bothWays(0x11);
+
+	/* more than the ring has places, in order, all encrypted by the card, numbers rising (the model looks at those) */
+	c.plain.clear(); c.air.clear();
+	int before = c.hw.hwEncrypted;
+	uint8_t e[114]; memset(e, 0x42, sizeof e); memset(e, 0xff, 6); memcpy(e + 6, c.b->mac, 6); e[12] = 8; e[13] = 0;
+	for (int i = 0; i < 600 && kitNs < 400000000000ull; ) { e[14] = (uint8_t)i; e[15] = (uint8_t)(i >> 8); if (c.b->tx(e, sizeof e)) c.serve(5); else i++; }
+	c.serve(50);
+	T(c.plain.size() == 600 && c.hw.hwEncrypted == before + 600, "%zu read, %d encrypted", c.plain.size(), c.hw.hwEncrypted - before);
+	bool order = true, hidden = true;
+	for (size_t i = 0; i < c.plain.size(); i++) { auto &f = c.plain[i]; order &= f.size() > 100 && f[f.size() - 100] == (uint8_t)i && f[f.size() - 99] == (uint8_t)(i >> 8); }
+	for (auto &f : c.air) hidden &= (f[1] & 0x40) != 0;
+	T(order, "in order and whole"); T(hidden, "a data frame went out in the clear");
+
+	/* what must not get in */
+	T(c.in(0x21, false, Fake8265::BadMic) == 0, "a wrong MIC got in");
+	T(c.in(0x22, true, Fake8265::BadMic) == 0, "a broadcast with a wrong MIC got in");
+	c.hw.badMicPlain = true;                        /* the same from a card that hands the text over */
+	T(c.in(0x2a, false, Fake8265::BadMic) == 0 && c.in(0x2b, true, Fake8265::BadMic) == 0, "a decrypted frame with a wrong MIC got in");
+	T(c.in(0x23) == 1, "the frame after it is gone");
+	T(c.in(0x24, false, Fake8265::Replay) == 0, "a packet number twice got in");
+	T(c.in(0x25, true) == 1, "broadcast");
+	T(c.in(0x26, true, Fake8265::Replay) == 0, "a broadcast's packet number twice got in");
+	T(c.in(0x27, false, Fake8265::Plain) == 0, "a frame in the clear got in");
+	T(c.in(0x28, true, Fake8265::Plain) == 0, "a broadcast in the clear got in");
+	T(c.in(0x29, true, Fake8265::NoKey) == 0, "a frame under a key nobody has got in");
+	c.bothWays(0x31);
+
+	/* new group keys, twice: the index goes 1, 2, 1 */
+	for (int i = 0; i < 2; i++) {
+		T(c.hw.rekeyGroup(), "no group rekey"); c.serve(100);
+		T(!c.hw.wpa.groupPending && c.hw.wpa.group2Seen == i + 1, "group key %d not answered: %s", i, c.hw.wpa.why.c_str());
+		c.bothWays((uint8_t)(0x41 + i));
+	}
+	T(c.hw.wpa.deauths == 0 && c.b->linkState == kLinkUp, "the link");
+
+	/* off and on, and the keys are new ones */
+	c.b->powerOff();
+	T(c.on() && c.join2() == kWiFiOK, "a second time"); c.bothWays(0x51);
+	c.b->powerOff();
+	c.rules();
+}
+static void wpa2() { locked("WPA2", true); }
+static void wpa2Stripped() { locked("WPA2, firmware that takes the MIC off", false); }
+
+static void wrongPassword()
+{
+	what = "a wrong password";
+	Locked c; if (!c.on()) { T(false, "no start"); return; }
+	int r = c.join2("not the password");
+	T(r != kWiFiOK && c.b->linkState == kLinkDown, "join %d, link %u", r, c.b->linkState);
+	T(c.hw.wpa.micFailures > 0 && c.hw.wpa.msg3Sent == 0 && c.hw.keyInstalls == 0, "%d wrong MICs, %d keys", c.hw.wpa.micFailures, c.hw.keyInstalls);
+	c.serve(20); c.scan();
+	T(c.join2() == kWiFiOK, "the right one afterwards"); if (c.b->linkState == kLinkUp) c.bothWays(0x61);
+	c.b->powerOff(); c.rules();
+}
+
+/* an access point that says things twice: the link comes up, and no packet number is used again (the model looks) */
+static void twice(const char *name, void (*set)(fw2::Authenticator &))
+{
+	what = name;
+	Locked c; if (!c.on()) { T(false, "no start"); return; }
+	set(c.hw.wpa);
+	int r = c.join2();
+	T(r == kWiFiOK, "join %d: %s", r, c.hw.wpa.why.c_str()); if (r) { c.rules(); return; }
+	for (int i = 0; i < 5; i++) T(c.out((uint8_t)(0x70 + i)) || c.hw.wpa.state != fw2::Authenticator::Done, "frame %d", i);
+	c.serve(3000);
+	T(c.hw.wpa.state == fw2::Authenticator::Done && c.hw.wpa.deauths == 0 && c.b->linkState == kLinkUp, "state %d, %d deauthentications: %s", c.hw.wpa.state, c.hw.wpa.deauths, c.hw.wpa.why.c_str());
+	c.bothWays(0x7a);
+	T(c.hw.keyInstalls == 2, "%d keys put in", c.hw.keyInstalls);
+	T(c.hw.wpa.msg4Seen == c.hw.wpa.msg3Sent, "message 3 sent %d times, answered %d times", c.hw.wpa.msg3Sent, c.hw.wpa.msg4Seen);
+	c.rules();
+}
+static void msg1Twice() { twice("message 1 twice", [](fw2::Authenticator &w) { w.doubleMsg1 = true; }); }
+static void msg4Lost() { twice("message 4 lost", [](fw2::Authenticator &w) { w.dropFirstMsg4 = true; }); }
+static void msg3Again() { twice("message 3 again", [](fw2::Authenticator &w) { w.resendMsg3 = true; }); }
+static void msg3Clear() { twice("message 3 again, in the clear", [](fw2::Authenticator &w) { w.resendMsg3 = w.resendMsg3Plain = true; }); }
+
 /* a name: that test only, with the driver's log; "list": the names */
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "wholeWay", wholeWay }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
 		{ "fwError", fwError }, { "radioSwitch", radioSwitch }, { "longFrame", longFrame }, { "noMemory", noMemory },
+		{ "wpa2", wpa2 }, { "wpa2Stripped", wpa2Stripped }, { "wrongPassword", wrongPassword }, { "msg1Twice", msg1Twice },
+		{ "msg4Lost", msg4Lost }, { "msg3Again", msg3Again }, { "msg3Clear", msg3Clear },
 	};
 	int ran = 0;
 	kitQuiet = argc < 2;

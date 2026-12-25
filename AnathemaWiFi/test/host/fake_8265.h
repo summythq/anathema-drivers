@@ -1,7 +1,8 @@
 /*
  * fake_8265.h: a strict host model of an Intel Wireless 8265 (8086:24fd, 8000 family) for driver tests: registers,
- * firmware load, legacy RX ring, TX queues, host commands, an NVM and a tiny open access point. Written from OpenBSD's
- * iwm(4) (ISC/BSD) only. Every rule a driver breaks is counted in `violations` and printed.
+ * firmware load, legacy RX ring, TX queues, host commands, an NVM, a tiny access point (open, or WPA2-PSK when an Ap
+ * has a passphrase) and the card's CCMP (fake_wpa2.h). Written from OpenBSD's iwm(4) and net80211 (ISC/BSD) only. Every
+ * rule a driver breaks is counted in `violations` and printed.
  *
  * Needs this in kit.h (the model has to turn a DMA address back into host memory):
  *	#include <map>
@@ -16,6 +17,7 @@
  */
 #pragma once
 #include "kit.h"
+#include "fake_wpa2.h"
 #include <deque>
 #include <functional>
 #include <map>
@@ -81,12 +83,16 @@ enum : uint32_t { SEP_CPU = 0xffffcccc, SEP_PAGING = 0xaaaabbbb, ALIVE_OK = 0xca
 
 struct Fake8265 {
 	struct Sect { uint32_t addr; const uint8_t *data; uint32_t len; };
-	struct Ap { std::string ssid; uint8_t bssid[6]; uint8_t channel; int rssi; };
+	struct Ap { std::string ssid; uint8_t bssid[6]; uint8_t channel; int rssi; std::string passphrase = {}; };  /* empty: open */
+	/* what apSend sends: good, a wrong MIC, the last packet number again, unprotected, a key index nobody has */
+	enum ApTx { Good, BadMic, Replay, Plain, NoKey };
 
 	/* ---- what the test gives ---- */
 	std::vector<Sect> init, rt;             /* firmware sections in file order, with the two separators */
 	void (*onIrq)() = nullptr;
-	std::function<void(const uint8_t *, uint32_t)> onFrame;  /* every frame the driver sends */
+	std::function<void(const uint8_t *, uint32_t)> onFrame;  /* every frame the driver sends, as it is on the air */
+	/* a WPA2 AP's view of a protected data frame it could decrypt: header (Protected bit cleared) and payload */
+	std::function<void(const uint8_t *, uint32_t)> onPlain;
 	bool autoAp = true;                     /* answer probe, authentication and association by itself */
 	std::vector<Ap> aps = { { "anathema", { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x06 }, 6, -45 },
 		{ "anathema", { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x24 }, 36, -60 } };
@@ -95,6 +101,7 @@ struct Fake8265 {
 	uint32_t nScanChannels = 40;            /* IWM_UCODE_TLV_N_SCAN_CHANNELS; 40 is iwm's default */
 	bool bindingCdb = false;                /* CAPA 39: the 28-byte binding */
 	int bcDwords = -1;                      /* byte count table unit: 1 dwords, 0 bytes, -1 either */
+	bool keyApiV2 = false;                  /* API 29 (TKIP_MIC_KEYS): the 76 byte ADD_STA_KEY; the 8265's -36 file hasn't got it: 64 */
 
 	/* ---- knobs ---- */
 	int failChunk = 0;                      /* the n-th firmware chunk (from 1) never finishes */
@@ -104,11 +111,21 @@ struct Fake8265 {
 	uint32_t hwRev = 0x230, auxMisc = 0;
 	uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 	std::map<uint16_t, std::vector<uint8_t>> nvm;
+	bool badMicPlain = false;               /* GUESS: a frame whose MIC is wrong comes decrypted all the same, DEC_DONE without MIC_OK */
+	bool rxKeepMic = true;                  /* GUESS: after decryption the MIC stays (iwm: some firmware strips it) */
 
 	/* ---- what happened ---- */
 	int violations = 0, chunks = 0, alives = 0, scans = 0, txFrames = 0, initsDone = 0;
 	std::vector<std::string> complaints;
 	std::vector<uint32_t> cmdLog, unknown;
+
+	/* ---- WPA2 ---- */
+	fw2::Authenticator wpa;                 /* the AP's side of the handshakes: switches, counters, state */
+	int assocStatus = -1;                   /* status code of the last association response of a WPA2 AP */
+	std::string assocRefusal;               /* why it was not 0 */
+	int keyInstalls = 0, keyRemovals = 0;   /* ADD_STA_KEY commands */
+	int hwEncrypted = 0, hwDecrypted = 0;   /* frames the card's CCMP did */
+	int apDecrypted = 0, apDeauthsHeard = 0;
 
 	Fake8265()
 	{
@@ -116,6 +133,9 @@ struct Fake8265 {
 		kitOnSleep = [] { if (self()) self()->step(); };
 		makeNvm();
 		hardReset();
+		wpa.send = [this](const fw2::Bytes &e, bool protect) { apData(0x888e, e.data(), e.size(), false, protect ? Good : Plain); };
+		wpa.later = [this](uint64_t us, std::function<void()> fn) { after(us, std::move(fn)); };
+		wpa.deauth = [this](int reason) { apDeauth(reason); };
 	}
 	~Fake8265() { if (self() == this) { self() = nullptr; kitOnSleep = nullptr; } }
 	static Fake8265 *&self() { static Fake8265 *p = nullptr; return p; }
@@ -130,9 +150,12 @@ struct Fake8265 {
 	void setRfKill(bool on) { if (on != rfKill) { rfKill = on; intStatus |= f8265reg::INT_RF_KILL; step(); } }
 	void raiseFwError() { dead = true; intStatus |= f8265reg::INT_SW_ERR; step(); }
 
-	/* a received frame; status is the word behind it (CRC and overrun good by default) */
+	/* a received frame; status is the word behind it (CRC and overrun good by default). With a WPA2 AP and the default
+	 * status, a protected data frame goes through the card's CCMP first. */
 	void deliver(const uint8_t *f, uint32_t len, int rssi, uint8_t channel, uint32_t status = 3)
 	{
+		Bytes plain;
+		if (status == 3 && rxCrypto(f, len, plain, status)) { f = plain.data(); len = (uint32_t)plain.size(); }
 		std::vector<uint8_t> phy(68, 0), mpdu(4 + len + 4, 0);
 		w16(&phy[0], 0x0100);                              /* cfg_phy_cnt 1 */
 		w32(&phy[4], (uint32_t)(kitNs / 1000));
@@ -147,6 +170,16 @@ struct Fake8265 {
 		w32(&mpdu[4 + len], status);
 		rxq.push_back({ packet(0, f8265reg::RX_PHY, 0x80, 0, phy), packet(0, f8265reg::RX_MPDU, 0x80, 0, mpdu) });
 	}
+	/* a data frame of the WPA2 AP to the station (or to all), under the PTK or the GTK; false: there is no such key */
+	bool apSend(uint16_t ethertype, const uint8_t *payload, uint32_t len, bool group = false, ApTx how = Good)
+	{
+		bool ok = apData(ethertype, payload, len, group, how);
+		step();
+		return ok;
+	}
+	/* the group key handshake; false while there is no finished 4-way handshake or one of these is going on */
+	bool rekeyGroup() { bool ok = wpa.rekeyGroup(); step(); return ok; }
+
 	/* any other notification, for a test */
 	void notify(uint32_t id, const std::vector<uint8_t> &d) { rxq.push_back({ packet(id >> 8, id, 0x80, 0, d) }); }
 
@@ -300,6 +333,11 @@ private:
 	int boundPhy = 0;
 	size_t phyDbGot = 0;
 	uint32_t teUid = 0, scanUid = 0;
+	/* keys in the card, by key offset */
+	struct Key { bool used = false, group = false; uint8_t sta = 0, id = 0, k[16] = {}; };
+	Key keys[16];                           /* GUESS: 16 offsets; iwm only ever uses offset 0 */
+	uint8_t staAddr[16][6] = {};
+	const Ap *wpaAp = nullptr;              /* the WPA2 AP the station is associated with */
 
 	static void w16(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; }
 	static void w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -323,6 +361,9 @@ private:
 		fwState = 0; cpu = 1; secInCpu = 0; pos = 0; off = 0; loadStatus = 0; cpuReleased = secDone = chunkBusy = false;
 		pagingDone = scanCfg = scanning = bound = false; phyDbGot = 0;
 		memset(phyUp, 0, sizeof phyUp); memset(macUp, 0, sizeof macUp); memset(sta, 0, sizeof sta);
+		for (auto &k : keys) k = Key();
+		memset(staAddr, 0, sizeof staAddr);
+		wpaAp = nullptr; wpa.reset();           /* the timers went with the events */
 	}
 
 	bool clockReady() { return (csr[f8265reg::GP_CNTRL] & f8265reg::INIT_DONE) && kitNs >= initAt + 20000; }
@@ -699,16 +740,17 @@ private:
 			uint32_t mid = r32(d + 4) & 0xff;
 			if (mid < 4 && !macUp[mid]) violate("station %u added on MAC %u, which does not exist", s, mid);
 			if (s == 1 && d[35] != 4) violate("aux station type %u", d[35]);
+			if (!d[0]) { memcpy(staAddr[s], d + 8, 6); dropKeys(s); }
 			sta[s] = true;
 			w32(&rsp[0], 1);
 			break;
 		}
 		case REMOVE_STA:
-			if (want("REMOVE_STA", len, 4)) { if (d[0] >= 16 || !sta[d[0]]) violate("removing station %u", d[0]); else sta[d[0]] = false; }
+			if (want("REMOVE_STA", len, 4)) { if (d[0] >= 16 || !sta[d[0]]) violate("removing station %u", d[0]); else { sta[d[0]] = false; dropKeys(d[0]); } }
 			w32(&rsp[0], 1);
 			break;
 		case ADD_STA_KEY:
-			if (want("ADD_STA_KEY (v1)", len, 64) && (d[0] >= 16 || !sta[d[0]])) violate("key for station %u, which does not exist", d[0]);
+			addStaKey(d, len);
 			w32(&rsp[0], 1);
 			break;
 		case PHY_CONTEXT: {
@@ -785,6 +827,86 @@ private:
 			return;
 		}
 		answer(group, op, idx, rsp);
+	}
+
+	/* iwm_set_key / iwm_set_key_v1 / iwm_delete_key: struct iwm_add_sta_key_cmd (76) or _v1 (64), the same first 52 bytes */
+	void addStaKey(const uint8_t *d, size_t len)
+	{
+		if (!want(keyApiV2 ? "ADD_STA_KEY (v2)" : "ADD_STA_KEY (v1)", len, keyApiV2 ? 76 : 64)) return;
+		uint32_t s = d[0], off = d[1], f = r16(d + 2), id = f >> 8 & 3;
+		if (s >= 16 || !sta[s]) { violate("key for station %u, which does not exist", s); return; }
+		if (off >= 16) { violate("key offset %u", off); return; }
+		if (!(f & 1 << 3)) violate("key flags 0x%x without WEP_KEY_MAP", f);
+		Key &k = keys[off];
+		if (f & 1 << 11) {                                  /* IWM_STA_KEY_NOT_VALID */
+			if (f & 7) violate("removing a key with encryption type %u, not NO_ENC", f & 7);
+			if (!k.used || k.sta != s || k.id != id) violate("removing key %u of station %u at offset %u, which holds no such key", id, s, off);
+			else { k = Key(); keyRemovals++; }
+			return;
+		}
+		bool group = f & 1 << 14;
+		if ((f & 7) != 2) { violate("key flags 0x%x: not CCM", f); return; }
+		if (f & ~0x430fu) violate("key flags 0x%x: MFP, 13 byte WEP or unknown bits", f);
+		if (!group && id) violate("pairwise key with key index %u", id);
+		if (group && !id) violate("group key with key index 0");
+		if (k.used && (k.sta != s || k.group != group))
+			violate("key offset %u written over the %s key of station %u", off, k.group ? "group" : "pairwise", k.sta);
+		for (auto &o : keys)
+			if (o.used && o.sta == s && o.group == group && o.id == id) o = Key();
+		k.used = true; k.group = group; k.sta = s; k.id = id;
+		memcpy(k.k, d + 4, 16);
+		keyInstalls++;
+	}
+	void dropKeys(uint32_t s)
+	{
+		for (auto &k : keys)
+			if (k.used && k.sta == s) k = Key();
+	}
+	const Key *findKey(uint32_t s, bool group, int id)
+	{
+		for (auto &k : keys)
+			if (k.used && k.sta == s && k.group == group && k.id == id) return &k;
+		return nullptr;
+	}
+	bool wpaOn()
+	{
+		for (auto &a : aps)
+			if (!a.passphrase.empty()) return true;
+		return false;
+	}
+
+	/*
+	 * RX decryption (iwm_rx_hwdecrypt, iwm_ccmp_decap, the 8000 family's status word behind the frame). Decrypted: the
+	 * header stays with its Protected bit, the CCMP header stays, the body is plain, the MIC stays (rxKeepMic). No key or
+	 * bad MIC: the frame as it was. The card does not check packet numbers: the host does.
+	 */
+	bool rxCrypto(const uint8_t *f, uint32_t len, Bytes &out, uint32_t &status)
+	{
+		if (!wpaOn() || len < 24 || (f[0] & 0x0c) != 0x08 || !(f[1] & 0x40)) return false;
+		size_t h = fw2::dataHdrLen(f);
+		if (len < h + 16 || !(f[h + 3] & 0x20)) return false;
+		status |= 2 << 8;                                   /* SEC_CCM_ENC; GUESS: also with no key */
+		uint32_t s = 0;
+		while (s < 16 && !(sta[s] && !memcmp(staAddr[s], f + 10, 6))) s++;
+		if (s == 16) return false;
+		status |= 1 << 2;                                   /* SRC_STA_FOUND */
+		bool group = f[4] & 1;
+		if (!group && memcmp(f + 4, mac, 6)) return false;
+		const Key *k = findKey(s, group, f[h + 3] >> 6);
+		if (!k) return false;
+		status |= 1 << 3 | 1 << 4;                          /* KEY_VALID, KEY_PARAM_OK */
+		if (!fw2::ccmpOpen(k->k, f, len, out)) {
+			if (!badMicPlain) return false;             /* GUESS: a bad MIC has neither DEC_DONE nor MIC_OK */
+			Bytes g(f, f + len);
+			g.back() ^= 1;                              /* apSend's fault taken back, to have the text */
+			if (!fw2::ccmpOpen(k->k, g.data(), len, out)) return false;
+			status |= 1 << 11;
+			return true;
+		}
+		status |= 1 << 6 | 1 << 11;                         /* MIC_OK, DEC_DONE */
+		if (rxKeepMic) out.insert(out.end(), f + len - 8, f + len);
+		hwDecrypted++;
+		return true;
 	}
 
 	void paging(const uint8_t *d, size_t len)
@@ -873,23 +995,29 @@ private:
 		f.resize(36, 0);
 		uint64_t ts = kitNs / 1000;
 		memcpy(&f[24], &ts, 8);
-		f[32] = 100; f[34] = 1;                             /* interval, capability: ESS, open */
+		f[32] = 100; f[34] = a.passphrase.empty() ? 1 : 0x11;   /* interval, capability: ESS, privacy */
 		ie(f, 0, a.ssid.data(), a.ssid.size());
 		rates(f, a.channel);
 		ie(f, 3, &a.channel, 1);
 		if (!probe) ie(f, 5, tim, 4);
+		if (!a.passphrase.empty()) { Bytes r = fw2::Authenticator::apRsne(); f.insert(f.end(), r.begin(), r.end()); }
 		deliver(f.data(), f.size(), a.rssi, a.channel);
 	}
 
 	void apHears(const Bytes &f)
 	{
-		if (f.size() < 24 || (f[0] & 0x0c) || !bound) return;
+		if (f.size() < 24 || !bound) return;
+		if ((f[0] & 0x0c) == 0x08) { apHearsData(f); return; }
+		if (f[0] & 0x0c) return;
 		for (auto &a : aps) {
 			if (phyChan[boundPhy] != a.channel) continue;
 			const uint8_t *sa = &f[10];
 			if ((f[0] >> 4) == 4) { beacon(a, true, sa); continue; }
 			if (memcmp(&f[4], a.bssid, 6)) continue;
+			bool locked = !a.passphrase.empty();
+			if (locked && (f[0] == 0xa0 || f[0] == 0xc0)) { apDeauthsHeard++; wpaAp = nullptr; wpa.reset(); }
 			if (f[0] == 0xb0 && f.size() >= 30) {
+				if (locked) { wpaAp = nullptr; wpa.reset(); }
 				Bytes r = mgmt(a, 0xb0, sa);
 				uint8_t body[6] = { f[24], f[25], 2, 0, 0, 0 };
 				r.insert(r.end(), body, body + 6);
@@ -897,11 +1025,113 @@ private:
 			} else if (f[0] == 0x00 || f[0] == 0x20) {
 				Bytes r = mgmt(a, f[0] + 0x10, sa);
 				uint8_t body[6] = { 1, 0, 0, 0, 1, 0xc0 };
+				Bytes rsn;
+				if (locked) {
+					for (size_t o = f[0] ? 34 : 28; o + 2 <= f.size() && o + 2 + f[o + 1] <= f.size(); o += 2 + f[o + 1])
+						if (f[o] == 48) rsn.assign(f.begin() + o, f.begin() + o + 2 + f[o + 1]);
+					assocRefusal.clear();
+					assocStatus = fw2::Authenticator::checkRsne(rsn, assocRefusal);
+					body[0] = 0x11; body[2] = assocStatus;
+					wpaAp = nullptr; wpa.reset();
+				}
 				r.insert(r.end(), body, body + 6);
 				rates(r, a.channel);
 				deliver(r.data(), r.size(), a.rssi, a.channel);
+				if (locked && !assocStatus) {
+					wpaAp = &a;
+					Bytes who(sa, sa + 6);
+					const Ap *ap = &a;
+					after(1000, [this, ap, who, rsn] {
+						if (wpaAp == ap) wpa.start(ap->passphrase, ap->ssid, ap->bssid, who.data(), rsn);
+					});
+				}
 			}
 		}
+	}
+
+	/* a data frame from the station to the WPA2 AP */
+	void apHearsData(const Bytes &f)
+	{
+		if (!wpaAp || phyChan[boundPhy] != wpaAp->channel) return;
+		if ((f[1] & 3) != 1 || memcmp(&f[4], wpaAp->bssid, 6) || memcmp(&f[10], wpa.spa, 6)) return;
+		if (f[0] & 0x40) return;                            /* null data: never protected */
+		size_t h = fw2::dataHdrLen(f.data());
+		static const uint8_t snap[6] = { 0xaa, 0xaa, 3, 0, 0, 0 };
+		auto isEapol = [&](const Bytes &p, size_t o) {
+			return p.size() >= o + 8 && !memcmp(&p[o], snap, 6) && p[o + 6] == 0x88 && p[o + 7] == 0x8e;
+		};
+		if (!(f[1] & 0x40)) {
+			if (!isEapol(f, h)) { violate("unprotected data frame to a WPA2 AP"); return; }
+			/* message 4 may be said again in the clear; nothing else may once the handshake is over */
+			bool msg4 = f.size() >= h + 8 + fw2::K_DATA && (f[h + 8 + fw2::K_INFO] << 8 & 0x0300) == 0x0300 &&
+			            (f[h + 8 + fw2::K_INFO + 1] & 0x08);
+			if (wpa.state == fw2::Authenticator::Done && !msg4) violate("unprotected EAPOL frame after the handshake");
+			wpa.rx(f.data() + h + 8, f.size() - h - 8);
+			return;
+		}
+		if (!wpa.ptkValid) { violate("protected frame before there is a PTK"); return; }
+		if (f.size() < h + 16 || !(f[h + 3] & 0x20)) { violate("protected frame without a CCMP header"); return; }
+		if (f[h + 3] >> 6) violate("unicast frame with key index %u", f[h + 3] >> 6);
+		Bytes p;
+		if (!fw2::ccmpOpen(wpa.tk(), f.data(), f.size(), p)) { violate("protected frame does not decrypt with the PTK"); return; }
+		uint64_t pn = fw2::ccmpPn(&f[h]);
+		if (pn <= wpa.rxPn) {
+			violate("packet number %llu after %llu: repeated, or started again by installing the key again",
+				(unsigned long long)pn, (unsigned long long)wpa.rxPn);
+		}
+		wpa.rxPn = pn;                                      /* from here on again, so that one restart is one complaint */
+		apDecrypted++;
+		p.erase(p.begin() + h, p.begin() + h + 8);
+		p[1] &= ~0x40;
+		if (onPlain) onPlain(p.data(), (uint32_t)p.size());
+		if (isEapol(p, h)) wpa.rx(p.data() + h + 8, p.size() - h - 8);
+	}
+
+	bool apData(uint16_t type, const uint8_t *payload, size_t len, bool group, ApTx how)
+	{
+		if (!wpaAp) return false;
+		bool protect = how != Plain;
+		if (protect && !group && !wpa.ptkValid) return false;
+		static const uint8_t all[6] = { 255, 255, 255, 255, 255, 255 };
+		Bytes f = mgmt(*wpaAp, 0x08, group ? all : wpa.spa);
+		f[1] = protect ? 0x42 : 0x02;                       /* from the DS */
+		size_t h = f.size();
+		if (protect) {
+			uint64_t &last = group ? wpa.gtkTxPn : wpa.txPn;
+			uint64_t pn = how == Replay ? last : ++last;
+			f.resize(h + 8);
+			fw2::ccmpHeader(&f[h], pn, how == NoKey ? 3 : group ? wpa.gtkId : 0);
+		}
+		uint8_t llc[8] = { 0xaa, 0xaa, 3, 0, 0, 0, (uint8_t)(type >> 8), (uint8_t)type };
+		f.insert(f.end(), llc, llc + 8);
+		f.insert(f.end(), payload, payload + len);
+		if (protect) f = fw2::ccmpSeal(group ? wpa.gtk : wpa.tk(), f.data(), f.size());
+		if (how == BadMic) f.back() ^= 1;
+		deliver(f.data(), f.size(), wpaAp->rssi, wpaAp->channel);
+		return true;
+	}
+
+	void apDeauth(int reason)
+	{
+		if (!wpaAp) return;
+		Bytes f = mgmt(*wpaAp, 0xc0, wpa.spa);
+		f.push_back(reason); f.push_back(0);
+		deliver(f.data(), f.size(), wpaAp->rssi, wpaAp->channel);
+		wpaAp = nullptr;
+	}
+
+	/* TX_CMD's sec_ctl (iwm_tx): CCM means the host has put the CCMP header in and the card encrypts and adds the MIC */
+	bool cardEncrypt(const uint8_t *t, uint32_t s, Bytes &f, size_t hl)
+	{
+		if (t[17] != 2) { violate("TX_CMD sec_ctl 0x%x", t[17]); return false; }
+		if ((f[0] & 0x0c) != 0x08 || !(f[1] & 0x40)) { violate("CCM asked for a frame that is not protected data"); return false; }
+		if (f.size() < hl + 8 || !(f[hl + 3] & 0x20)) { violate("CCM asked for a frame without the host's CCMP header"); return false; }
+		const Key *k = s < 16 ? findKey(s, false, f[hl + 3] >> 6) : nullptr;
+		if (!k) { violate("CCM asked for station %u, which has no pairwise key %u", s, f[hl + 3] >> 6); return false; }
+		if (memcmp(t + 20, k->k, 16)) violate("the key in TX_CMD is not the one installed with ADD_STA_KEY");
+		f = fw2::ccmpSeal(t + 20, f.data(), f.size());      /* GUESS: the card takes the TX_CMD's copy of the key */
+		hwEncrypted++;
+		return true;
 	}
 
 	void txFrame(uint32_t n, uint32_t i, const Bytes &b, uint32_t tb0, uint64_t tb0Pa, uint32_t bc)
@@ -926,18 +1156,20 @@ private:
 		Bytes f(h, h + hl);
 		f.insert(f.end(), b.begin() + 4 + 56 + hl + pad, b.end());
 		bool ccm = t[17] == 2;
-		/* iwm counts the frame without the CCMP header it adds; Linux counts it with */
-		if (f.size() != len && !(ccm && f.size() == len + 8)) violate("TX_CMD length %u, frame is %zu bytes", len, f.size());
+		/* header, the host's CCMP header if any, payload: no MIC (iwm_tx, struct iwm_tx_cmd) */
+		if (f.size() != len) violate("TX_CMD length %u, frame is %zu bytes", len, f.size());
 		uint32_t got = bc & 0xfff, bytes = len + 8 + (ccm ? 8 : 0);
 		bool okB = got >= bytes && got <= bytes + (ccm ? 8 : 0), okD = got >= (bytes + 3) / 4 && got <= (bytes + (ccm ? 11 : 3)) / 4;
 		if (!(bcDwords == 1 ? okD : bcDwords == 0 ? okB : okB || okD)) violate("byte count entry %u for a %u byte frame", got, len);
 		if ((bc >> 12) != s) violate("byte count entry names station %u, TX_CMD station %u", bc >> 12, s);
 		txFrames++;
+		bool drop = t[17] && !cardEncrypt(t, s, f, hl);    /* GUESS: such a frame does not get on the air */
 		if ((int)TX_CMD != muteCmd) {
 			Bytes r(44, 0);                             /* iwm_tx_resp and the SCD's next index */
 			r[0] = 1; w32(&r[4], r32(t + 12)); w16(&r[36], 1); w32(&r[40], (i + 1) & 0xff);
 			rxq.push_back({ packet(0, TX_CMD, n, i, r) });
 		}
+		if (drop) return;
 		if (onFrame) onFrame(f.data(), f.size());
 		if (autoAp) apHears(f);
 	}
