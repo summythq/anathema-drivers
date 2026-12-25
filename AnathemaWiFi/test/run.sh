@@ -24,6 +24,8 @@ clang $CF src/iwl/bss_params.c test/test_bss_params.c -o "$t/test_bss_params"
 "$t/test_bss_params"
 clang $CF test/test_rx_frame.c -o "$t/test_rx_frame"
 "$t/test_rx_frame"
+clang $CF test/test_rx_legacy.c -o "$t/test_rx_legacy"
+"$t/test_rx_legacy"
 clang++ -std=gnu++17 $CF test/test_scan_channel.cpp -o "$t/test_scan_channel"
 "$t/test_scan_channel"
 clang++ -std=gnu++17 $CF test/test_scd_queue.cpp -o "$t/test_scd_queue"
@@ -39,5 +41,17 @@ clang $CF -Isrc/mt76 test/test_mt76_diag.c -o "$t/test_mt76_diag"
 "$t/test_mt76_diag"
 clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_mt76_fw"
 "$t/test_mt76_fw" ${MT76_FW:-}
+# the Intel driver's own source on a stand-in for IOKit (test/host): management frames anybody can write
+sh test/host/forward.sh "$t/mgmt"
+O=
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do
+	clang $CF -Isrc/crypto -Isrc/iwl -c $f -o "$t/mgmt/$(basename $f).o"; O="$O $t/mgmt/$(basename $f).o"; done
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_mgmt.cpp $O -o "$t/test_mgmt"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt"
+# the 8265 on a fake card written from iwm(4) by somebody who didn't see the driver: start, scan, join, frames, trouble
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_8265.cpp $O -o "$t/test_8265"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_8265"
 # the tester report: no names, no addresses
 sh test/test_report.sh
