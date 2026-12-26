@@ -11,7 +11,7 @@
 
 #define FB_LOG(fmt, ...) IOLog("AnathemaFB: " fmt "\n", ##__VA_ARGS__)
 
-enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio };
+enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBIntelGen12 };
 
 // a display mode: the timing the link runs at, plus the source size scanned out of memory. For a scaled mode
 // (src smaller than active) the pipe's panel fitter / scaler stretches the source to the native timing.
@@ -54,7 +54,7 @@ struct FBHW {
 
 	// current output
 	int pipe;                      // Intel: 0..2 (A..C)
-	int trans;                     // Intel: transcoder 0..2, or 3 for EDP
+	int trans;                     // Intel: transcoder 0..2, or 3 for EDP (Gen12: 0..3 = A..D, there is no EDP transcoder)
 	int ddi;                       // Intel: DDI port 0..4 (A..E)
 	int ddiMode;                   // Intel: TRANS_DDI_FUNC_CTL mode field (0 HDMI, 1 DVI, 2 DP SST, 3 DP MST, 4 FDI)
 	FBMode native;                 // the timing the firmware left running (Intel) / the boot mode
@@ -74,6 +74,10 @@ struct FBHW {
 	volatile uint32_t *curPixels;
 	uint32_t curGGTT;              // graphics address of the buffer
 	bool curVisible;
+
+	// panel backlight (Intel PCH/BXT-style PWM, Gen12): period and duty as the firmware left them
+	bool hasBacklight;
+	uint32_t blPeriod, blDuty;
 
 	uint32_t flags;                // anfb boot-arg bits
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
@@ -138,6 +142,15 @@ bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
 void intelStop(FBHW *h);
+// page flip (Gen12): the display engine reads a surface's own pages
+IOReturn intelFlip(FBHW *h, IOMemoryDescriptor *md, OSObject *surface, uint64_t off, uint32_t w, uint32_t rows,
+                   uint32_t stride, uint64_t *seq);
+bool intelFlipDone(FBHW *h, uint64_t seq);
+void intelFlipRestore(FBHW *h);                              // the firmware surface again (the pages stay bound)
+void intelFlipRelease(FBHW *h);                              // restore, then unbind and release every surface
+bool intelBacklightProbe(FBHW *h);                         // true when the panel has a PWM backlight we can drive
+void intelBacklightSet(FBHW *h, uint32_t level, uint32_t maxLevel);   // level 0..maxLevel
+uint32_t intelBacklightGet(FBHW *h, uint32_t maxLevel);
 
 // shared helpers (AnathemaFB.cpp)
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len);

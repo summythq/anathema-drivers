@@ -8,6 +8,7 @@
 // virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IODisplay.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IOPlatformExpert.h>
 typedef uint64_t IOPMDriverAssertionID;         // RootDomain.h in this SDK uses these without declaring them
@@ -53,6 +54,58 @@ void fbClearSurface(FBHW *h, uint64_t bytes)
 	bzero((void *)h->apertureMap->getVirtualAddress(), (size_t)bytes);
 }
 
+// The panel's brightness: macOS asks a display's parameter handlers (IODisplayParameterHandler, found among the framebuffer's
+// children) for the parameters "brightness" (and its linear variants) and sets them through doIntegerSet.
+class AnathemaBacklight : public IODisplayParameterHandler {
+	OSDeclareDefaultStructors(AnathemaBacklight)
+public:
+	FBHW *hw;
+	IODisplay *display;
+	enum { kMax = 1024 };
+	bool setDisplay(IODisplay *d) override;
+	bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) override;
+	bool doDataSet(const OSSymbol *, OSData *) override { return false; }
+	bool doUpdate(void) override { return true; }
+};
+
+OSDefineMetaClassAndStructors(AnathemaBacklight, IODisplayParameterHandler)
+
+static bool isBrightnessKey(const OSSymbol *k)
+{
+	return k && (k == gIODisplayBrightnessKey || k == gIODisplayLinearBrightnessKey ||
+	             k == gIODisplayUsableLinearBrightnessKey);
+}
+
+bool AnathemaBacklight::setDisplay(IODisplay *d)
+{
+	display = d;
+	if (!hw || !hw->hasBacklight || !d) return false;
+	OSDictionary *params = OSDynamicCast(OSDictionary, d->copyProperty("IODisplayParameters"));
+	OSDictionary *mine = params ? OSDictionary::withDictionary(params) : OSDictionary::withCapacity(4);
+	OSSafeReleaseNULL(params);
+	if (!mine) return false;
+	const OSSymbol *keys[3] = {gIODisplayBrightnessKey, gIODisplayLinearBrightnessKey, gIODisplayUsableLinearBrightnessKey};
+	uint32_t cur = intelBacklightGet(hw, kMax);
+	for (int i = 0; i < 3; i++) {
+		if (!keys[i]) continue;
+		IODisplay::addParameter(mine, keys[i], 0, kMax);
+		IODisplay::setParameter(mine, keys[i], (SInt32)cur);
+	}
+	d->setProperty("IODisplayParameters", mine);
+	d->setProperty(kIODisplayHasBacklightKey, true);
+	mine->release();
+	FB_LOG("backlight: parameters published on the display, current %u of %d", cur, (int)kMax);
+	return true;
+}
+
+bool AnathemaBacklight::doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value)
+{
+	if (!hw || !isBrightnessKey(paramName)) return false;
+	intelBacklightSet(hw, value, kMax);
+	if (params) IODisplay::setParameter(params, paramName, (SInt32)value);
+	return true;
+}
+
 class AnathemaFB : public IOFramebuffer {
 	OSDeclareDefaultStructors(AnathemaFB)
 	FBHW hw;
@@ -68,7 +121,10 @@ class AnathemaFB : public IOFramebuffer {
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
-	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	bool metalOn() const { return (hw.kind == kFBVirtio || shadow) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	// Intel Gen12 with anametal: the display pipe copies frames into these system pages (the family can wire them; the
+	// firmware surface is memory behind the aperture), and flush copies them to the screen
+	IOBufferMemoryDescriptor *shadow;
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -78,6 +134,7 @@ class AnathemaFB : public IOFramebuffer {
 	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
 	bool managed;                  // the family manages our power: from the first open (WindowServer) on
 	IONotifier *sleepWake;
+	AnathemaBacklight *backlight;
 	static IOReturn systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t);
 	void hardwareSleep();
 	void hardwareWake();
@@ -220,6 +277,20 @@ void AnathemaFB::startHeads(IOService *provider)
 bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	// Intel: the Metal display path is experimental, only with anametal
+	uint32_t anametal = 0;
+	const bool wantMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
+	shadow = nullptr;
+	if (ok && hw.kind == kFBIntelGen12 && wantMetal && hw.surfMax) {
+		shadow = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, round_page(hw.surfMax), page_size);
+		if (shadow) bzero(shadow->getBytesNoCopy(), (size_t)shadow->getLength());
+		if (shadow && !hw.apertureMap) {
+			IODeviceMemory *d = IODeviceMemory::withRange(hw.apertureBase + hw.surfOffset, (IOPhysicalLength)hw.surfMax);
+			if (d) { hw.apertureMap = d->map(kIOMapWriteCombineCache); d->release(); }
+		}
+		if (!hw.apertureMap) OSSafeReleaseNULL(shadow);
+		FB_LOG("intel: display path for Metal: %s (%llu bytes)", shadow ? "ready" : "no memory", (unsigned long long)hw.surfMax);
+	}
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -248,6 +319,16 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
+	if (hw.kind == kFBIntelGen12 && intelBacklightProbe(&hw)) {
+		backlight = OSTypeAlloc(AnathemaBacklight);
+		if (backlight && backlight->init()) {
+			backlight->hw = &hw;
+			if (backlight->attach(this)) {
+				backlight->registerService();
+				setProperty(kIODisplayHasBacklightKey, true);
+			}
+		}
+	}
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
@@ -271,6 +352,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
+	if (backlight) { backlight->detach(this); OSSafeReleaseNULL(backlight); }
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -283,7 +365,7 @@ void AnathemaFB::stop(IOService *provider)
 	}
 	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
-	else if (hw.kind != kFBBochs) intelStop(&hw);
+	else if (hw.kind != kFBBochs) { if (shadow) intelFlipRelease(&hw); intelStop(&hw); }
 	IOFramebuffer::stop(provider);
 }
 
@@ -293,6 +375,7 @@ void AnathemaFB::free()
 	OSSafeReleaseNULL(refreshLoop);
 	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 	if (cursorPlane) IODelete(cursorPlane, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+	OSSafeReleaseNULL(shadow);
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
 	if (hw.kind == kFBVirtio) virtioFree(&hw);
@@ -562,6 +645,7 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 bool AnathemaFB::builtIn()
 {
 	if (!hw.pci || hw.pci->getBusNumber()) return false;
+	if (hw.hasBacklight) return true;                 // our own PWM backlight handler: this is the laptop panel
 	OSDictionary *matching = IOService::nameMatching("backlight");
 	OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
 	OSSafeReleaseNULL(matching);
@@ -735,6 +819,14 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 IOReturn AnathemaFB::opFlush(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && fb->shadow && fb->hw.apertureMap) {
+		uint64_t n = (uint64_t)fb->hw.stride * fb->hw.modes[fb->hw.curMode].srcH;
+		if (n > fb->hw.surfMax) n = fb->hw.surfMax;
+		memcpy((void *)fb->hw.apertureMap->getVirtualAddress(), fb->shadow->getBytesNoCopy(), (size_t)n);
+		__asm__ volatile("sfence" ::: "memory");
+		intelFlipRestore(&fb->hw);                   // after the copy: the screen showed the last flipped frame until now
+		return kIOReturnSuccess;
+	}
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }
@@ -744,7 +836,12 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 IOReturn AnathemaFB::opShow(IOService *s, AnaScanoutFrame *f)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
-	if (!fb || fb->hw.kind != kFBVirtio || !f) return kIOReturnUnsupported;
+	if (!fb || !f) return kIOReturnUnsupported;
+	if (fb->shadow) {                                // Intel: flip to the surface itself; the accelerator copies if not
+		if (f->addressFormat || f->compression) return kIOReturnUnsupported;
+		return intelFlip(&fb->hw, f->md, f->surface, f->mdOffset, f->w, f->h, f->stride, &f->seq);
+	}
+	if (fb->hw.kind != kFBVirtio) return kIOReturnUnsupported;
 	return virtioPipeShow(&fb->hw, f);
 }
 
@@ -759,6 +856,7 @@ void AnathemaFB::opCopyBegin(IOService *s)
 bool AnathemaFB::opDone(IOService *s, uint64_t seq)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && fb->shadow) return intelFlipDone(&fb->hw, seq);
 	if (!fb || fb->hw.kind != kFBVirtio) return true;
 	return virtioPipeDone(&fb->hw, seq);
 }
@@ -767,6 +865,7 @@ bool AnathemaFB::opDone(IOService *s, uint64_t seq)
 void AnathemaFB::opRelease(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && fb->shadow) intelFlipRelease(&fb->hw);
 	if (fb && fb->hw.kind == kFBVirtio) virtioPipeRelease(&fb->hw);
 }
 
@@ -786,6 +885,7 @@ IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	IOMemoryDescriptor *md = fb && fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) : nullptr;
+	if (fb && fb->shadow) md = fb->shadow;
 	if (!md || !out) return kIOReturnUnsupported;
 	md->retain();
 	*out = md;
