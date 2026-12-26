@@ -18,3 +18,25 @@
 13. After a failed reset, is there any way to stop the chip's memory access? None used (912Ch's effect unknown). Memory is kept.
 14. R_PWR_CLK_STATE: written only with more than one slice (manual: GT3/GT4). FACTS L14 writes it on all.
 15. GFX_FLSH_CNT on Core parts is in no SKL/KBL volume; written after global entries, then one entry is read back.
+
+## After the run on 3e92 (model writer; one chip)
+
+Answered
+- DQ1: the batch without MI_BATCH_BUFFER_END ran, EIR 0.
+- DQ3: 2B00h and 91B8h-91C4h read 0 after the start.
+- DQ4: the image did not change in the 5 ms after the engine was seen idle.
+- DQ6: a render reset does clear engine registers (GFX_MODE, HWS_PGA, 20D4h, 20E0h, B118h, 7004h, 7300h, E4F0h) but not all
+  (HWSTAM, IMR, EMR, slot 0, 2B00h).
+- DQ12: 2580h, 7014h, 7300h, 7304h, 7034h, E1xxh and E4F0h are all in the saved image (offsets: MODEL-QUESTIONS.md).
+
+In part
+- DQ2: bit 27 raises no error; its effect is still unknown.
+- DQ5: 7004h, 7300h, E4F0h and B118h come back with other values, taken to be the defaults; 3D state is not covered.
+- DQ8: new memory at an old address was seen at once; which of the three means did it is not separated.
+- DQ10: a retail 3e92 reads revision 0; whether that is stepping A0 is not shown.
+- DQ14: 20C8h reads 0 in a client's batch on this GT2 with nothing written, and jobs run.
+- DQ15: global entries written this way worked.
+
+Still open
+- DQ7, DQ9 (the fault register stayed 0 throughout, so no clearing was seen), DQ11, DQ13.
+

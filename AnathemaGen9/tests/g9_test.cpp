@@ -10,7 +10,14 @@ using namespace g9sim;
 namespace {
 
 int checks, bad, failedTests;
-bool tlbRegOnly, slowSave;              // this run's kind of chip
+bool tlbRegOnly, slowSave, measured;    // this run's kind of chip
+
+// A test that names no chip gets the run's: the measured one is that Coffee Lake, the display's part as the report had ours begin
+Config kindConfig() {
+	Config c;
+	if (measured) { c.device = 0x3e92; c.revision = 0; c.border = 65536; }
+	return c;
+}
 #define CHECK(x) do { checks++; if (!(x)) { bad++; if (bad < 8) printf("  line %d: %s\n", __LINE__, #x); } } while (0)
 
 // H.1, F.L16: the ids the notes have
@@ -38,7 +45,11 @@ struct Env {
 	G9Config cfg;
 	G9 *h = nullptr;
 	bool lost = false;                  // the test makes the chip stop answering: memory stays
-	explicit Env(const Config &c = Config()) : chip(c), cfg(chip.g9cfg()) { chip.tlbRegOnly = tlbRegOnly; chip.slowSave = slowSave; }
+	explicit Env(const Config &c = kindConfig()) : chip(c), cfg(chip.g9cfg()) {
+		chip.tlbRegOnly = tlbRegOnly;
+		chip.slowSave = slowSave;
+		if (measured) chip.asMeasured();
+	}
 	bool start() {
 		int err = 0;
 		chip.call();
@@ -1114,6 +1125,7 @@ int main(int argc, char **argv) {
 	const char *kind = getenv("G9_CHIP");           // "tlb": only 4260h drops translations; "slow": contexts are saved late
 	tlbRegOnly = kind && !strcmp(kind, "tlb");
 	slowSave = kind && !strcmp(kind, "slow");
+	measured = kind && !strcmp(kind, "measured");
 	for (auto &t : tests) {
 		if (argc > 1 && !strstr(t.name, argv[1])) continue;
 		checks = bad = 0;

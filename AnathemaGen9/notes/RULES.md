@@ -48,3 +48,5 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
   checked: our files, the public NVClean sources and Xcode's kernel headers; no Linux, Mesa or Haswell source.
 - 2026-12-25 writer of the safe start: start_record.*, kext/start_*, tests/start_test.cpp, tests/store_*, notes/DESKTOP.md. Tool log checked: our files
   and the project's public AnathemaAccel, AnathemaFB, NVClean and Metal sources only.
+- 2026-12-25 first run on a real chip (8086:3e92, UHD 630, revision 0, i5-8400): all 11 proofs passed, notes/REPORT-3e92-2026-12-25.txt. The
+  report is a source of its own: measured on that one chip.

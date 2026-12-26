@@ -25,6 +25,31 @@ A failing test that rests on one of these is a question to settle first, not yet
    reset (kbl05 p.135), not when the restore is skipped because CCID matches.
 10. The descriptor's PML4 entry format is read with 39 address bits; large pages are violations.
 
+## After the run on 3e92 (REPORT-3e92-2026-12-25.txt, one Coffee Lake GT2, revision 0)
+
+Answered
+- MQ2, for a prepared image: given 000F0008h, saved FFFF0008h. What an inhibited first run saves was not printed.
+- MQ4, in part: HWS_PGA, GFX_MODE, 20D4h, 20E0h, B118h (to 40400000h), 7004h (to 2980h), 7300h (to 0800h) and E4F0h (to 0020h)
+  are lost at a render reset. Ready and request drop (second GDRST of F.L6 arrives without them, as the manual says).
+- MQ5: the status pointer reads 00000007 after a reset.
+- MQ6: all register offsets are in the saved image, at DW 2580h e2, 7004h 390, 7014h 396, 7300h 39e, 7304h 3a0, 20C8h 42,
+  7034h 212, E100h 432, E180-E188h 434-438, E194h 43a, E4F0h 3c2. The model now uses these on every kind of chip.
+- MQ7, for this workload: nothing beyond DW 1A6Ch of the image was non-zero, so 22 pages are ample; 4 of PPHWSP DW16-27 are
+  non-zero (which ones was not printed).
+- MI_MODE is saved as FEFF0000h: the stop bit is not in its mask.
+
+Contradicted
+- MQ4: HWSTAM, IMR, EMR, FORCE_TO_NONPRIV slot 0, 2B00h, 91B8h, 0D00h, 4090h and the PAT survive the reset, and B118h does
+  not (the model had it survive).
+- MQ11: slot 0 keeps its value across a reset. Power loss is still open.
+- A write to a read-only page is dropped and the job finishes, fault register 0: no fatal fault (skl05 p.151 says otherwise).
+- Status reasons of a completion carry bit 11 (814h, 818h); idle to active names context 0.
+
+Still open
+- MQ1 (does a save write the tail): given and saved are both A0h, which tells nothing.
+- MQ3, MQ8, MQ9 (new memory at an old address was seen at once, not by which means), MQ10, MQ12, MQ13.
+- Everything the measured chip does that was not measured is as on the usual chip.
+
 ## Kinds of chip (run.sh runs the tests on each)
 
 - usual. A restore is already skipped whenever the manuals allow it (CCID match, nothing forced), with registers and
@@ -32,6 +57,9 @@ A failing test that rests on one of these is a question to settle first, not yet
 - tlb: only 4260h drops translations and walk cache entries (tagged by address space, so clients stay apart), busy for 500 us,
   nothing may be released or freed meanwhile. Stricter than skl05 p.147 and the PIPE_CONTROL bit allow: a failure only here is a
   core that relies on those, which the manuals permit.
+- measured: the above, and what 3e92 did: values and survivors of a reset, read-only writes dropped, status pointer 7 (the
+  next entry ASSUMED 0), force wake 312 us, reset 100 us, TLB 1 us, its fuses; a test that names no chip gets 3e92 revision 0.
+  Power loss ASSUMED to bring the same values as a reset.
 - slow: a context leaving is saved 300 us after its last command and reported 100 us later. Its image (tail excepted), global
   entries and memory are untouchable until the report. Ready for reset waits for it.
 
@@ -77,3 +105,11 @@ Image size is not accepted both ways: the model wants 22 pages mapped (skl07 p.7
 Cache effects and write ordering (CPU flushes, post-sync and store writes are immediate), over-fetch past batches and rings,
 second level batches, signal mode semaphores, preemption other than at MI_ARB_CHECK or a wait, SLM, URB, EU and sampler state,
 3D state, MOCS and L3 effects, interrupt delivery, the GUnit TLB of the global table, PCI config space (bus master).
+
+## Next run on 3e92: also record (reads, or what the core writes anyway)
+
+1. Ring context DW 3 and DW 7 of the first, restore-inhibited image after its save; DW 7 against the tail register.
+2. Around both resets: 2580h, 7014h, 7304h, 7034h, E100h-E194h, 20C0h, C800h, B020h, FORCE_TO_NONPRIV slots 1-11.
+3. At start and after a sleep, before the core writes anything: 23A0h, the 12 slots, 7004h, 7300h, E4F0h, B118h, GFX_MODE.
+4. Which of PPHWSP DW16-27 are non-zero; status reasons of a lite restore and of an element switch.
+5. Ready-for-reset and GDRST times separately; force wake again with the chip warm.

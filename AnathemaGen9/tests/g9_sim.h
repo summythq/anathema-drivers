@@ -64,6 +64,13 @@ public:
 	bool tlbRegOnly = false;            // only 4260h drops translations and walk cache entries, and it takes long
 	bool slowSave = false;              // a context's image and status are written long after its last command
 	uint64_t lastClientRoot = 0;        // the PML4 the last client batch ran with
+	// What one Coffee Lake GT2 (8086:3e92 revision 0) did: notes/REPORT-3e92-2026-12-25.txt, "3e92" below. One chip, so the
+	// other kinds stay stricter. What it didn't show is left as in the usual chip
+	bool measured = false;
+	void asMeasured() {
+		measured = true;
+		measuredDefaults();
+	}
 	// allocation
 	uint64_t allocCalls = 0, failAt = UINT64_MAX, failed = 0;
 	uint64_t regReads = 0, regWrites = 0, pteWrites = 0;
@@ -159,6 +166,7 @@ public:
 		if (running) violate("power went away while a context was running");
 		regs.clear();
 		regs[R_L3SQC4] = 0x40400000;
+		if (measured) measuredDefaults();               // ASSUMED: power brings the same values as a reset
 		for (auto &d : fw) d = Fw{};
 		junkSlots();                                    // ASSUMED: firmware may leave anything in them
 		for (uint32_t i = cfg.border; i < entries; i++) setPte(i, 0);
@@ -322,7 +330,10 @@ private:
 		} else
 			counts["tlb-hit"]++;
 		const Tlb &e = hit->second;
-		if (write && !e.rw) { counts["write-to-read-only"]++; return nullptr; }  // skl05 p.151; F.L10 differs (maybe not fatal)
+		if (write && !e.rw) {                           // skl05 p.151; F.L10 differs, and 3e92 dropped it without a fault
+			counts["write-to-read-only"]++;
+			return measured ? &dropped : nullptr;
+		}
 		uint8_t *p = chipPage(e.bus, "client access");
 		if (!p) return nullptr;
 		if (pages[e.bus].structure) violate("a client address space reaches a page the engine uses as its own structure (va %llx)", (unsigned long long)va);
@@ -340,7 +351,7 @@ private:
 	}
 
 	// ---- context images ----
-	// register, DW of its address in the register state (skl07 p.57-66). ASSUMED slots for the ones F.L15 calls context registers
+	// register, DW of its address in the register state (skl07 p.57-66; those skl07 doesn't list: where 3e92 had them)
 	static const std::vector<std::pair<uint32_t, uint32_t>> &slots() {
 		static const std::vector<std::pair<uint32_t, uint32_t>> s = [] {
 			std::vector<std::pair<uint32_t, uint32_t>> v;
@@ -349,8 +360,9 @@ private:
 			range(0x2158, 0x2158, 0x64); range(0x241c, 0x241c, 0x66); range(R_GPR, R_GPR + 0x7c, 0x68);
 			range(0x2300, 0x2344, 0xb6); range(0x2500, 0x2508, 0xe4); range(0x2400, 0x2418, 0xea); range(0x2420, 0x2440, 0xf8);
 			range(0xc800, 0xc8fc, 0x182); range(0x7034, 0x7034, 0x212); range(0xb020, 0xb09c, 0x216); range(0x7000, 0x7008, 0x38e);
-			range(0x7028, 0x7028, 0x39c); range(0xe400, 0xe404, 0x3b2); range(0x7014, 0x7014, 0x3f2); range(0x7300, 0x7304, 0x3f4);
-			range(0x2580, 0x2580, 0x3f8); range(0xe100, 0xe100, 0x3fa); range(0xe180, 0xe194, 0x3fc); range(0xe4f0, 0xe4f0, 0x408);
+			range(0x7028, 0x7028, 0x39c); range(0xe400, 0xe404, 0x3b2); range(0x7014, 0x7014, 0x396); range(0x7300, 0x7304, 0x39e);     // 3e92
+			range(0x2580, 0x2580, 0xe2); range(0xe100, 0xe100, 0x432); range(0xe180, 0xe188, 0x434); range(0xe194, 0xe194, 0x43a);       // 3e92
+			range(0xe4f0, 0xe4f0, 0x3c2);                                                                                              // 3e92
 			range(0x5200, 0x528c, 0x660);
 			return v;
 		}();
@@ -511,8 +523,10 @@ private:
 			for (auto &s : slots()) {
 				*image(lrca, s.second) = s.first;
 				*image(lrca, s.second + 1) = masked(s.first) ? 0xffff0000u | reg(s.first) : reg(s.first);
+				if (measured && s.first == R_MI_MODE) *image(lrca, s.second + 1) = 0xfeff0000u | (reg(s.first) & ~0x100u);  // 3e92
 			}
-			*image(lrca, 0x514f) = 0x57a7e000;          // the far end of what the layout table lets the engine write
+			// the far end of what the engine writes: by the layout table, or as far as 3e92 got
+			*image(lrca, measured ? 0x166c : 0x514f) = 0x57a7e000;
 		}
 		for (uint32_t dw = 16; dw < 28; dw++)           // skl02d p.411: these words of the status page are the engine's
 			if (uint32_t *p = ggttPtr(lrca + dw * 4, "context status page")) *p = 0x57a70000 + dw;
@@ -547,7 +561,8 @@ private:
 
 	// ---- context status, skl06 p.24-26, skl02d p.134-135, p.285 ----
 	void status(uint32_t reason, uint32_t id) {
-		csbWrite = (csbWrite + 1) % 6;
+		csbWrite = measured && csbWrite == 7 ? 0 : (csbWrite + 1) % 6;     // ASSUMED: after 7 comes entry 0
+		if (measured && (reason & 0x10)) reason |= 0x800;                 // 3e92: reasons 814h, 818h
 		counts["csb"]++;
 		lastReason = reason & 0x1ff;
 		regs[R_CSB + csbWrite * 8] = reason;
@@ -564,6 +579,7 @@ private:
 		cur[1] = next[1];
 		active = 0;
 		pending = false;
+		if (measured && reason == 1) id = 0;                             // 3e92
 		status(reason, id);
 		restore(cur[0]);
 	}
@@ -774,7 +790,7 @@ private:
 			if (global && !priv) { counts["dropped-privileged"]++; break; }
 			if (priv) privRegCheck(d[1]);
 			if (op == 0x24) {                       // skl06 p.48: a client may read any register
-				if (!memWrite(src, global, a, reg(d[1]))) return false;
+				if (!memWrite(src, global, a, regValue(d[1]))) return false;
 			} else {
 				uint32_t v;
 				if (!memRead(src, global, a, &v)) return false;
@@ -881,6 +897,15 @@ private:
 		if (memWrite(src, g, a, (uint32_t)v)) memWrite(src, g, a + 4, (uint32_t)(v >> 32));
 	}
 	bool lastNull = false;
+	uint32_t dropped = 0;               // where a write to a read only page goes on the measured chip
+	void measuredDefaults() {           // 3e92: the values after its reset, and L3CNTLREG as a client read it
+		regs[0x7004] = 0x2980;
+		regs[0x7300] = 0x0800;
+		regs[0xe4f0] = 0x0020;
+		regs[0x7034] = 0x60000060;
+		regs[R_L3SQC4] = 0x40400000;
+	}
+	uint32_t regValue(uint32_t r) const { return measured && r == 0xe4f0 ? 0xffff0000u | reg(r) : reg(r); }
 
 	// ---- the engine in time ----
 	bool step() {
@@ -966,6 +991,12 @@ private:
 	void engineReset() {
 		resetPending = false;
 		counts["reset"]++;
+		std::unordered_map<uint32_t, uint32_t> kept;        // 3e92: the same across its reset
+		if (measured)
+			for (uint32_t r = 0; r < 12 + 4; r++) {
+				uint32_t at = r < 12 ? R_NONPRIV + 4 * r : r == 12 ? R_HWSTAM : r == 13 ? R_IMR : r == 14 ? R_EMR : 0x2b00;
+				kept[at] = reg(at);
+			}
 		for (auto i = regs.begin(); i != regs.end();) {
 			uint32_t r = i->first;
 			// ASSUMED: what clients may write outside their image survives, L3SQCREG4 (B118h) and 2B00h among it
@@ -976,6 +1007,11 @@ private:
 		junkSlots();                                    // ASSUMED: nothing says what a reset leaves in them (H.16.5)
 		clearEngine();
 		csbWrite = (uint32_t)(t >> 7) % 6;              // F.L3: the value after a reset isn't stated
+		if (measured) {
+			for (auto &k : kept) regs[k.first] = k.second;
+			measuredDefaults();
+			csbWrite = 7;                               // 3e92: the pointer register read 00000007
+		}
 		needInval = needRo = true;                      // kbl05 p.135, skl07 p.749
 	}
 
@@ -1082,9 +1118,10 @@ private:
 		case R_FW_GT: return fw[2].req;
 		case R_ELSP: violate("read of the write only submit port"); return 0;
 		case R_ELSTAT: {                                // skl02c-al p.636-638
-			uint32_t v = lastReason << 5 | (arbOn && running ? 1u << 16 : 0);
+			uint32_t v = lastReason << 5 | (arbOn && running && !(measured && inBatch) ? 1u << 16 : 0);
 			if (running) v |= (active + 1) << 14 | 1 << 4 | (cur[1].valid ? 1 << 3 : 0);
 			if (pending) v |= (running ? 1 << 2 : 0) | 1 << 4;
+			if (measured) return v | 1u << 18 | (count("elsp") & 1 ? 2 : 1);     // 3e92: 00044032, reserved bit 18 set
 			return v | 1;
 		}
 		case R_ELSTAT + 4: return running ? resident.id : 0;
@@ -1102,12 +1139,13 @@ private:
 			counts["read-csb-pointer"]++;
 			return (reg(r) & 0x700) | csbWrite;
 		case 0x911c: return 0;
-		case 0x9120: return (uint32_t)cfg.slices << 25 | (uint32_t)cfg.subslicesOff << 20;    // skl02c-mz p.428
-		case 0x9134: return cfg.euOff[0] * 0x01010101u;
+		case 0x9120: if (measured && cfg.device == 0x3e92) return 0x2288d144;
+			return (uint32_t)cfg.slices << 25 | (uint32_t)cfg.subslicesOff << 20;    // skl02c-mz p.428
+		case 0x9134: return measured && cfg.device == 0x3e92 ? 0x00800000 : cfg.euOff[0] * 0x01010101u;
 		case 0x9138: return cfg.euOff[1] * 0x01010101u;
 		case 0x913c: return cfg.euOff[2] * 0x01010101u;
 		}
-		return reg(r);
+		return regValue(r);
 	}
 
 	void wr(uint32_t r, uint32_t v) {
@@ -1125,7 +1163,7 @@ private:
 			uint16_t m = v >> 16;
 			if (!m) violate("force wake write without mask bits does nothing");
 			d.req = (d.req & ~m) | (v & m);
-			d.at = t + 2000;
+			d.at = t + (measured ? 312000 : 2000);       // 3e92: force wake answered in 312 us
 			return;
 		}
 		case R_ACK_RENDER: case R_ACK_MEDIA: case R_ACK_GT: case R_ELSTAT: case R_ELSTAT + 4:
@@ -1175,7 +1213,7 @@ private:
 				counts["reset-second-gdrst"]++;
 			} else
 				violate("render reset without ready for reset");
-			if (!resetPending) { resetPending = true; resetAt = t + 20000; }
+			if (!resetPending) { resetPending = true; resetAt = t + (measured ? 100000 : 20000); }     // 3e92: 103 to 106 us
 			return;
 		case R_TLBCR:                                   // skl02c-mz p.741
 			if (v != 1) violate("TLB control written with %08x", v);
@@ -1184,7 +1222,7 @@ private:
 			for (auto &e : tlb) dropTlb.push_back(e.first);
 			dropWalk.assign(walkCache.begin(), walkCache.end());
 			tlbBusy = true;
-			tlbAt = t + (tlbRegOnly ? 500000 : 5000);
+			tlbAt = t + (tlbRegOnly ? 500000 : measured ? 1000 : 5000);             // 3e92: 1 us
 			return;
 		case R_CSB_PTR: {
 			counts["write-csb-pointer"]++;

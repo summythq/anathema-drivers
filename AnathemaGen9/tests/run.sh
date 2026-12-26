@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds with sanitizers and runs the model's own check and the core's tests, the latter on three kinds of chip side by side.
+# Builds with sanitizers and runs the model's own check and the core's tests, the latter on four kinds of chip side by side.
 # Then the proofs of g9_proof.h (proof_test.cpp) on the same chips and on copies of the core with one fault each, the kit's script
 # (test_kit.sh), and on Linux the compiler's look at g9_vfio.cpp.
 # G9_DRIVER: another source for the core. An argument runs only the tests whose name has it. G9_SIM_LOG=1 prints the core's log
-# and every complaint of the model. G9_CHIP (tlb, slow) is what this script sets for the two further runs.
+# and every complaint of the model. G9_CHIP (tlb, slow, measured) is what this script sets for the further runs.
 set -u
 cd "$(dirname "$0")" || exit 1
 out=$(mktemp -d) || exit 1
@@ -29,11 +29,11 @@ a=$!
 ${CXX:-c++} $flags g9_test.cpp ${G9_DRIVER:-../g9.cpp} -o "$out/g9_test" || status=1
 wait $a && "$out/selfcheck" || status=1
 [ -x "$out/g9_test" ] || exit 1
-for k in usual tlb slow; do
+for k in usual tlb slow measured; do
 	{ G9_CHIP=$k "$out/g9_test" "$@" >"$out/$k" 2>&1; echo $? >"$out/$k.status"; } &
 done
 wait
-for k in usual tlb slow; do
+for k in usual tlb slow measured; do
 	echo "-- chip: $k"
 	cat "$out/$k"
 	[ "$(cat "$out/$k.status")" = 0 ] || status=1
@@ -42,7 +42,7 @@ done
 
 echo "-- proofs"
 if ${CXX:-c++} $flags -c proof_test.cpp -o "$out/proof_test.o" && ${CXX:-c++} $flags "$out/proof_test.o" ${G9_DRIVER:-../g9.cpp} -o "$out/proof"; then
-	for k in usual tlb slow; do
+	for k in usual tlb slow measured; do
 		if [ $k = usual ]; then "$out/proof"; else G9_CHIP=$k "$out/proof"; fi >"$out/proof.$k" 2>&1 || status=1
 		cat "$out/proof.$k"
 	done

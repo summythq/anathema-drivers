@@ -73,9 +73,13 @@ void check(bool ok, const char *what) {
 }
 
 void goodChip(const char *kind) {
-	Chip chip;
+	Config c;
+	bool measured = !strcmp(kind, "measured");
+	if (measured) { c.device = 0x3e92; c.revision = 0; c.ggc = 0x01c1; c.border = 65536; }     // as the report of 3e92 has it
+	Chip chip(c);
 	chip.tlbRegOnly = !strcmp(kind, "tlb");
 	chip.slowSave = !strcmp(kind, "slow");
+	if (measured) chip.asMeasured();
 	Result r = prove(chip);
 	check(r.good && r.passed == 11, "all eleven proofs pass");
 	check(chip.violations.empty(), "the model has no complaint");

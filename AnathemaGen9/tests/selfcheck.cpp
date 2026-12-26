@@ -7,7 +7,7 @@ using namespace g9sim;
 namespace {
 
 int failures = 0, mistake = 0;
-bool tlbRegOnly = false, slowSave = false;
+bool tlbRegOnly = false, slowSave = false, measured = false;
 bool M(int n) { return mistake == n; }
 
 struct Hand {
@@ -20,7 +20,7 @@ struct Hand {
 	Buf batch, data, spill;
 	static constexpr uint64_t VA = 0x10000;        // batch, data at +1000h
 
-	Hand() : o(c.ops), next(c.cfg.border + 16) { c.tlbRegOnly = tlbRegOnly; c.slowSave = slowSave; }
+	Hand() : o(c.ops), next(c.cfg.border + 16) { c.tlbRegOnly = tlbRegOnly; c.slowSave = slowSave; if (measured) c.asMeasured(); }
 	uint32_t rd(uint32_t r) { return o.rd(o.ctx, r); }
 	void wr(uint32_t r, uint32_t v) { o.wr(o.ctx, r, v); }
 	void wait(uint32_t us) { o.delay(o.ctx, us); }
@@ -31,9 +31,10 @@ struct Hand {
 		next += pages + 1;
 		return at;
 	}
+	void readOnly() { ((uint64_t *)pt[3].cpu)[VA / PAGE + 1] &= ~2ull; }
 	void wake() {
 		for (uint32_t r : { 0xa188u, 0xa278u, 0xa270u }) wr(r, 0x00010001);
-		wait(10);
+		wait(measured ? 500 : 10);
 	}
 	void makeContext(Ctx &x, uint32_t id) {
 		x.id = id;
@@ -175,7 +176,7 @@ struct Hand {
 		wr(0x20d0, 0x00010001);
 		wait(20);
 		wr(0x941c, 2);
-		wait(50);
+		wait(measured ? 200 : 50);
 	}
 	// mistakes made on a chip that has run the sequence
 	void after() {
@@ -308,6 +309,36 @@ int main() {
 		report(kind == 1 ? "model accepts the sequence with the TLB register only" : "model accepts the sequence with slow saves", 2,
 		       !finished + !h.c.violations.empty());
 		tlbRegOnly = slowSave = false;
+	}
+	{
+		mistake = 0;
+		measured = true;
+		Hand h;
+		h.run();
+		bool finished = h.done() == 3;
+		h.wr(0x2080, h.hwsAt);
+		uint32_t mimode = ((uint32_t *)h.a.img.cpu + 1024)[0x55];
+		h.reset();
+		bool regs = h.rd(0x23a0) == 7 && h.rd(0x229c) == 0 && h.rd(0x2080) == 0 && h.rd(0xb118) == 0x40400000 && h.rd(0x7004) == 0x2980 &&
+		            h.rd(0x7300) == 0x0800 && h.rd(0xe4f0) == 0xffff0020;
+		h.wr(0x20d0, 0x00010000);
+		h.stop();
+		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
+		report("model accepts the sequence on the measured chip, with its values after a reset", 4,
+		       !finished + !regs + (mimode != 0xfeff0000) + !h.c.violations.empty());
+		measured = false;
+	}
+	for (int m = 0; m < 2; m++) {
+		measured = m;
+		Hand h;
+		h.start();
+		h.readOnly();
+		h.job(h.a, 1);
+		h.elsp(&h.a, nullptr);
+		h.wait(3000);
+		bool ok = h.data.cpu[0] == 0 && (m ? h.done() == 1 && !h.c.count("fault") : h.done() == 0 && h.c.count("fault") == 1);
+		report(m ? "measured chip drops a read only write and goes on" : "usual chip faults on a read only write", 1, !ok);
+		measured = false;
 	}
 	for (auto &m : mistakes) {
 		mistake = m.n;
