@@ -310,6 +310,13 @@ class AnathemaBattery : public AnathemaPolled {
             if (!source || !source->init() || !source->attach(this)) { OSSafeReleaseNULL(source); return; }
             source->start(this);
             source->publish(info, s, online);
+            // IOPSPowerSourceSupported("Battery Power") looks for builtin-battery under /product, which our device
+            // tree leaves empty: without it System Information has no Battery Information section
+            if (IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane)) {
+                uint32_t yes = 1;
+                product->setProperty("builtin-battery", &yes, sizeof(yes));
+                product->release();
+            }
             source->registerService();
         } else {
             source->publish(info, s, online);
