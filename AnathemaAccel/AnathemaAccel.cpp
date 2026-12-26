@@ -57,6 +57,10 @@ bool AnathemaAGDC::start(IOService *provider)
 		IOLog("anathema-agdc: NVIDIA card on %s is not AnathemaNouveau's: no AGDC from us\n", provider->getName());
 		return false;
 	}
+	// Intel Xe (AnathemaXe), experimental: only with anametal, as its accelerator
+	uint32_t anametal = 0;
+	if (pci && pci->configRead32(kIOPCIConfigVendorID) == 0xa7ad8086 &&
+	    !(PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal)) return false;
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
 	return ok;
