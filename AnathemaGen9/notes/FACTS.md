@@ -1,4 +1,4 @@
-# Facts for the gaps L1 to L16
+# Facts for the gaps L1 to L18
 
 Upstream Linux tag v7.4, all files of that one tag.
 
@@ -603,3 +603,44 @@ The source marks the Whiskey Lake group as shared with CFL U. It lists 9B41h (GT
 
 Source: Linux v7.4, include/drm/intel/pciids.h, lines 453-560
 Source: Linux v7.4, drivers/gpu/drm/i915/i915_pci.c, lines 838-861
+
+## L17. Frequency of the render timestamp (2358h)
+
+Found at run time from two registers. [D] It is the same rule for SKL, KBL, AML, CFL, WHL and CML, with no per-family difference. CTX_TIMESTAMP counts at the same rate on these chips. [D]
+
+First read A26Ch (GT force wake domain):
+
+| Bits of A26Ch | Meaning |
+|---|---|
+| 0 | clock source: 0 = crystal, 1 = divide logic |
+| 2:1 | shift value S, used with the crystal source |
+
+- Crystal source: frequency = 24 MHz shifted right by (3 - S). The 24 MHz is assumed for these chips, not read. (BXT and GLK use 19.2 MHz.)
+- Divide logic source: read 44074h (no force wake needed). Frequency in Hz = (bits 9:0 + 1) * 1000000 + 1000000 / (bits 15:12 + 1), integer division.
+
+One tick is 1 second divided by that frequency. The driver reads it once at start and, in debug builds, checks after sleep that it has not changed.
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_gt_clock_utils.c, lines 14-29, 87-106, 172-199
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_gt_regs.h, lines 882-886
+Source: Linux v7.4, drivers/gpu/drm/i915/i915_reg.h, lines 728-732
+
+## L18. Register 20D8h
+
+What the source shows for Gen9:
+
+- It is a masked register: bits 31:16 enable writing 15:0. [D]
+- It belongs to the render context: it is saved and restored with the context image. [D]
+- The graphics virtualisation code lets a guest's command stream write it (stated for BXT). [D]
+- The kernel driver itself never writes it on any Gen9 chip.
+
+What it does not show:
+
+- No name, bit layout or reset value is given for Gen9, and none was found in the manual texts by address.
+- For Gen12 only, the driver writes its bit 6 (masked, 00400040h) to invalidate the instruction and state caches at a context switch. That says nothing certain about Gen9.
+
+So which bits can be changed without harm on these chips is not settled.
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gvt/mmio_context.c, lines 53-59, 157, 507
+Source: Linux v7.4, drivers/gpu/drm/i915/gvt/handlers.c, line 2812
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_gt_regs.h, lines 167-168
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_lrc.c, lines 1342-1349

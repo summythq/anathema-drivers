@@ -13,8 +13,8 @@ A failing test that rests on one of these is a question to settle first, not yet
    and CTX_TIMESTAMP (H.11).
 11. A reset, and the power coming back, may leave anything in the FORCE_TO_NONPRIV slots (stricter than the default of 2094h on
     skl02c-al p.674-679), so the core has to write all twelve after start, hang and wake.
-12. A client batch may run only with slots that open nothing privileged (2094h or a register it can write anyway). This forbids
-    2580h, 7014h, 7304h, which FACTS L12 says another driver opens.
+12. SPEC D10: slot 0 of FORCE_TO_NONPRIV may open 7014h (saved with the context); every other slot holds nothing or 2094h.
+    20D8h, 7300h, 7304h, 2580h, E1xxh, E4F0h stay closed to a batch; 7004h, 7008h, 7034h are open by skl06 p.49-50.
 13. A render reset of an engine inside a batch without MI_MODE stop and idle is a violation on every chip (F.L6 observed it on KBL;
     the manual's reset text does not ask for it).
 5. After a reset the status write pointer is arbitrary (F.L3 says not stated).
@@ -113,3 +113,10 @@ second level batches, signal mode semaphores, preemption other than at MI_ARB_CH
 3. At start and after a sleep, before the core writes anything: 23A0h, the 12 slots, 7004h, 7300h, E4F0h, B118h, GFX_MODE.
 4. Which of PPHWSP DW16-27 are non-zero; status reasons of a lite restore and of an element switch.
 5. Ready-for-reset and GDRST times separately; force wake again with the chip warm.
+
+## g9GetInfo
+
+The model's timestamp has 36 bits and counts at the rate of A26Ch and 44074h as FACTS L17 [D] reads them (3 MHz
+to 25 MHz are tried); the manuals here give no rate (GAPS 17), so this rests on one source. All ones in A26Ch, or in 44074h
+with the divide logic chosen, is taken to mean "not known" (g9GetInfo says 0 Hz; ASSUMED, L17 does not say). The measured chip's
+A26Ch = 4 (12 MHz) is a GUESS: the report did not print it.

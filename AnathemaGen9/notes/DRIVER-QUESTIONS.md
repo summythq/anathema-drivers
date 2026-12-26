@@ -40,3 +40,5 @@ In part
 Still open
 - DQ7, DQ9 (the fault register stayed 0 throughout, so no clearing was seen), DQ11, DQ13.
 
+16. 20D8h is in no volume here, so the proof "a client's own registers" only reads it: no bit can be chosen as harmless.
+17. 7014h has no register page; the proof turns bit 8, which the core sets on some chips and not on others (FACTS L15).

@@ -33,6 +33,13 @@ constexpr uint32_t EXECLIST_BUSY = 0xC018;		// active element 15:14, list valid 
 constexpr uint32_t CSB_PTR = 0x23A0, CSB_PTR_RESET = 0xFFFF0505;	// FACTS L3
 constexpr uint32_t FORCE_TO_NONPRIV = 0x24D0, NOPID = 0x2094;	// 12 registers, default NOPID (skl-vol02c p.674-679)
 
+// reported timestamp, 36 bits (skl-vol02c, "Reported Timestamp Count"). Its frequency, FACTS L17: no volume here defines the tick
+constexpr uint32_t CLOCK_SOURCE = 0xA26C;		// bit 0: divide logic instead of the 24 MHz crystal; 2:1: the crystal's shift
+constexpr uint32_t CLOCK_DIVIDE = 0x44074;		// 9:0 and 15:12
+constexpr uint32_t TIMESTAMP_LO = 0x2358, TIMESTAMP_HI = 0x235C;
+// the one register opened to clients (SPEC D10)
+constexpr uint32_t CLIENT_CHICKEN = 0x7014;
+
 // global
 constexpr uint32_t FAULT_REG = 0x4094;			// skl-vol02c p.106
 constexpr uint32_t TLB_CTRL = 0x4260;			// skl-vol02c p.741
@@ -40,6 +47,7 @@ constexpr uint32_t PAT_LO = 0x40E0, PAT_HI = 0x40E4;	// FACTS L10
 constexpr uint32_t PAT_LO_VALUE = 0x00030907, PAT_HI_VALUE = 0x3B2B1B0B;
 constexpr uint32_t GFX_FLSH_CNT = 0x101008;		// apl-vol02b p.268; FACTS L9
 constexpr uint32_t FUSE2 = 0x9120;			// skl-vol02c p.428: slices 27:25, subslice disable 23:20
+constexpr uint32_t EU_DISABLE = 0x9134;			// skl-vol02c p.423-425: one register per slice, a byte per subslice
 constexpr uint32_t STEER = 0x0FDC;			// FACTS L14 (WaProgramMgsrForCorrectSliceSpecificMmioReads)
 
 // status page (skl-vol02d p.281-285), dword offsets

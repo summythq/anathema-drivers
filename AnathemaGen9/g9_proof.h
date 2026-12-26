@@ -43,6 +43,8 @@ struct Cmds {
 	void save(uint32_t reg, uint64_t va) { three(0x12000002, reg, va); }	// MI_STORE_REGISTER_MEM
 	void copy(uint64_t from, uint64_t to) { load(0x2600, from); save(0x2600, to); }	// through CS_GPR 0
 	void waitFor(uint64_t va, uint32_t v) { three(0x0E00C002, v, va); }	// MI_SEMAPHORE_WAIT, polling, equal, p.996-998
+	void lri(uint32_t reg, uint32_t v) { dw(MI_LOAD_REGISTER_IMM | 1); dw(reg); dw(v); }
+	void pipe(uint32_t flags) { dw(PIPE_CONTROL); dw(flags); dw(0); dw(0); dw(0); dw(0); }
 	void jump(uint64_t va) { dw(MI_BATCH_BUFFER_START_PPGTT); dw(uint32_t(va)); dw(uint32_t(va >> 32)); }
 	void end() {
 		dw(MI_BATCH_BUFFER_END);
@@ -66,12 +68,33 @@ constexpr Reg KEPT_REGS[] = {
 	{HWS_PGA, "hws_pga"}, {GFX_MODE, "gfx_mode"}, {HWSTAM, "hwstam"}, {IMR, "imr"}, {EMR, "emr"}, {0x20D4, "20d4"}, {0x20E0, "20e0"},
 	{FORCE_TO_NONPRIV, "nonpriv0"}, {L3SQCREG4, "l3sqcreg4"}, {0x2B00, "2b00"}, {0x91B8, "91b8"}, {0x7004, "7004"}, {0x7300, "7300"},
 	{0xE4F0, "e4f0"}, {0x0D00, "0d00"}, {0x4090, "4090"}, {PAT_LO, "pat_lo"},
+	// asked for by the model's writer (MODEL-QUESTIONS, next run)
+	{0x2580, "2580"}, {0x7014, "7014"}, {0x7304, "7304"}, {0x7034, "7034"}, {0xE100, "e100"}, {0xE180, "e180"}, {0xE184, "e184"},
+	{0xE188, "e188"}, {0xE194, "e194"}, {0x20C0, "20c0"}, {0xC800, "c800"}, {0xB020, "b020"}, {0x24D4, "np1"}, {0x24D8, "np2"},
+	{0x24DC, "np3"}, {0x24E0, "np4"}, {0x24E4, "np5"}, {0x24E8, "np6"}, {0x24EC, "np7"}, {0x24F0, "np8"}, {0x24F4, "np9"},
+	{0x24F8, "np10"}, {0x24FC, "np11"},
 };
 constexpr uint32_t KEPT = sizeof(KEPT_REGS) / sizeof(KEPT_REGS[0]);
 // read by a client's own batch: what its context holds (DQ 12, DQ 14)
 constexpr uint32_t CTX_SEEN[] = {0x2580, 0x7004, 0x7014, 0x7300, 0x7304, 0x20C8, 0x7034, 0xB118, 0xE100, 0xE180, 0xE184, 0xE188,
                                  0xE194, 0xE4F0, 0x2B00, 0x91B8};
 constexpr uint32_t SEEN = sizeof(CTX_SEEN) / sizeof(CTX_SEEN[0]);
+// read before the core's first write of anything but force wake, at a start and after a sleep
+constexpr Reg EARLY_REGS[] = {
+	{CSB_PTR, "23a0"}, {0x7004, "7004"}, {0x7300, "7300"}, {0xE4F0, "e4f0"}, {L3SQCREG4, "b118"}, {GFX_MODE, "gfx_mode"},
+	{0x24D0, "np0"}, {0x24D4, "np1"}, {0x24D8, "np2"}, {0x24DC, "np3"}, {0x24E0, "np4"}, {0x24E4, "np5"}, {0x24E8, "np6"},
+	{0x24EC, "np7"}, {0x24F0, "np8"}, {0x24F4, "np9"}, {0x24F8, "np10"}, {0x24FC, "np11"},
+};
+constexpr uint32_t EARLY = sizeof(EARLY_REGS) / sizeof(EARLY_REGS[0]);
+
+// A client's own registers: one bit of each is turned, chosen so that an idle 3D pipeline doesn't care.
+// 7004h bit 12: HiZ eviction policy (skl-vol02c, CACHE_MODE_1). 7008h bit 15: EU local thread checking (GT_MODE), no threads run.
+// 7014h bit 8: no page; the core itself sets it on some chips and leaves it on others (FACTS L15). 20D8h: no volume here
+// describes it, so it is only read. 7034h: a whole value: URB 256 KB, the rest 512 KB, no SLM (skl-vol07 p.746-747, configuration 4).
+struct Own { uint32_t reg, bit; };
+constexpr Own OWN_REGS[] = {{0x20D8, 32}, {0x7004, 12}, {0x7008, 15}, {0x7014, 8}, {0x7034, 32}};
+constexpr uint32_t OWN = sizeof(OWN_REGS) / sizeof(OWN_REGS[0]);
+constexpr uint32_t OWN_L3 = 0x80000040;
 
 struct Dump {
 	bool valid, hasStatus;
@@ -84,6 +107,7 @@ struct ResetSeen {
 	uint32_t before[KEPT], after[KEPT];
 	uint32_t csb, ready, faultBefore, faultAfter;
 	uint64_t at, ns;
+	uint64_t askedAt, readyNs, gdrstAt, gdrstNs;	// ready for reset, and the engine's reset itself
 };
 
 // The G9Ops the core is given: it passes everything on, and looks.
@@ -125,6 +149,10 @@ struct Trace {
 		memcpy(d.status, p + HWSP_CSB * 4, sizeof(d.status));
 	}
 
+	uint32_t early[EARLY];
+	bool earlySeen;
+	uint32_t firstLrca, firstTail;			// of the very first submission: the context all images copy
+
 	void submitted() {
 		submits++;
 		lrca = port[3] & ~(PAGE - 1);			// element 0 low is the last write (skl-vol02c p.639-640)
@@ -133,6 +161,10 @@ struct Trace {
 		const uint32_t *r = reinterpret_cast<const uint32_t *>(p);
 		armedControl = r[CTX_CONTROL];
 		armedTail = r[CTX_TAIL];
+		if (!firstLrca) {
+			firstLrca = lrca;
+			firstTail = armedTail;
+		}
 		for (uint32_t i = 0; i < 8; i++) {
 			if (tailOf[i] && tailOf[i] != lrca) continue;
 			if (tailOf[i] && armedTail < tails[i]) wraps++;
@@ -143,6 +175,14 @@ struct Trace {
 	}
 
 	void wr(uint32_t r, uint32_t v) {
+		// force wake is held by the first write of anything else, except the global table's flush, which needs none (g9Wake)
+		bool wake = r == FW_REQ[0] || r == FW_REQ[1] || r == FW_REQ[2] || r == GFX_FLSH_CNT;
+		if (!wake && !earlySeen) {
+			earlySeen = true;
+			for (uint32_t i = 0; i < EARLY; i++) early[i] = rd(EARLY_REGS[i].reg);
+		}
+		if (r == RESET_CTRL && v == RESET_REQUEST) reset.askedAt = in.now(in.ctx);
+		if (r == GDRST && !reset.gdrstAt) reset.gdrstAt = in.now(in.ctx);
 		if (r == MI_MODE && (v & MI_MODE_STOP_BIT)) {		// the first step of every reset (FACTS L6)
 			if (submits != dumpedAt) {
 				dumpedAt = submits;
@@ -174,6 +214,9 @@ struct Trace {
 	static uint32_t sRd(void *c, uint32_t r) {
 		Trace *t = of(c);
 		uint32_t v = t->rd(r);
+		ResetSeen &s = t->reset;
+		if (r == RESET_CTRL && s.askedAt && (v & RESET_READY)) { s.readyNs = t->in.now(t->in.ctx) - s.askedAt; s.askedAt = 0; }
+		if (r == GDRST && s.gdrstAt && !(v & GDRST_RENDER)) { s.gdrstNs = t->in.now(t->in.ctx) - s.gdrstAt; s.gdrstAt = 0; }
 		if (r == TLB_CTRL && t->tlbAt && !(v & 1)) { t->tlbNs = t->in.now(t->in.ctx) - t->tlbAt; t->tlbAt = 0; }
 		if (r == FW_ACK[2] && t->wakeAt && (v & 1)) { t->wakeNs = t->in.now(t->in.ctx) - t->wakeAt; t->wakeAt = 0; }
 		return v;
@@ -421,11 +464,17 @@ struct Proofs {
 		line("note", "[MQ 5] context status pointer after that reset, before the core writes it: %08x (FACTS L3)", r.csb);
 		line("note", "[DQ 9] fault register around that reset: before %08x, after %08x, now %08x", r.faultBefore, r.faultAfter,
 		     trace.rd(FAULT_REG));
+		line("note", "ready for reset after %llu us, the engine reset %llu us after it was written",
+		     static_cast<unsigned long long>(r.readyNs / 1000), static_cast<unsigned long long>(r.gdrstNs / 1000));
 		char s[220];
-		int n = snprintf(s, sizeof(s), "same:");
-		for (uint32_t i = 0; i < KEPT && n < 190; i++)
-			if (r.before[i] == r.after[i]) n += snprintf(s + n, sizeof(s) - size_t(n), " %s", KEPT_REGS[i].name);
-		line("note", "[DQ 5, DQ 6, MQ 4, MQ 11] across that reset, %s", s);
+		int n = 0;
+		for (uint32_t i = 0; i < KEPT; i++) {
+			if (r.before[i] == r.after[i]) n += snprintf(s + n, sizeof(s) - size_t(n), " %s=%x", KEPT_REGS[i].name, r.after[i]);
+			if (n > 140 || (n && i == KEPT - 1)) {
+				line("note", "[DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same:%s", s);
+				n = 0;
+			}
+		}
 		for (uint32_t i = 0; i < KEPT; i++)
 			if (r.before[i] != r.after[i])
 				line("note", "[DQ 5, DQ 6, MQ 4] %s was %08x, is %08x after the reset", KEPT_REGS[i].name, r.before[i], r.after[i]);
@@ -453,7 +502,9 @@ struct Proofs {
 		line("note", "[MQ 7] highest dword of the image not zero: %05x of %05x (status page first)", last, IMAGE_PAGES * PAGE / 4);
 		uint32_t set = 0;
 		for (uint32_t i = 16; i < 28; i++) set += d[i] != 0;
-		line("note", "[MQ 7] status page of the context, dwords 16-27: %u of 12 not zero", set);
+		uint32_t which = 0;
+		for (uint32_t i = 0; i < 12; i++) which |= uint32_t(d[16 + i] != 0) << i;
+		line("note", "[MQ 7] status page of the context, dwords 16-27: %u of 12 not zero (bit n: dword 16+n: %03x)", set, which);
 		char s[220];
 		int n = 0;
 		for (uint32_t k = 0; k < SEEN && n < 180; k++) {
@@ -476,6 +527,99 @@ struct Proofs {
 		return true;
 	}
 
+	void earlyNote(const char *when) {
+		if (!trace.earlySeen) return;
+		char s[220];
+		int n = 0;
+		for (uint32_t i = 0; i < EARLY; i++) {
+			n += snprintf(s + n, sizeof(s) - size_t(n), " %s=%08x", EARLY_REGS[i].name, trace.early[i]);
+			if (n > 130 || i == EARLY - 1) {
+				line("note", "%s, before the core wrote anything:%s", when, s);
+				n = 0;
+			}
+		}
+	}
+	// the first context's image after its save, the fuses as the core gives them, and how the timestamp moves
+	void startNotes() {
+		const uint8_t *p = trace.global(trace.firstLrca);
+		if (p) {
+			flush(p, 2 * PAGE);
+			const uint32_t *r = reinterpret_cast<const uint32_t *>(p + PAGE);
+			line("note", "first context after its save: dword 3 %08x, dword 7 %08x (tail given %08x, tail register now %08x)", r[CTX_CONTROL],
+			     r[CTX_TAIL], trace.firstTail, trace.rd(0x2030));
+		}
+		G9Info a{}, b{};
+		g9GetInfo(h, &a);
+		uint64_t t = now();
+		delay(10000);
+		g9GetInfo(h, &b);
+		line("note", "slices %x, subslices %x, %u EUs; timestamp %llu Hz by the core", a.sliceMask, a.subsliceMask, a.eus,
+		     static_cast<unsigned long long>(a.timestampHz));
+		uint64_t took = us(t), moved = (b.timestamp - a.timestamp) & ((1ull << 36) - 1);
+		uint64_t measured = took ? moved * 1000000 / took : 0, said = a.timestampHz;
+		line("note", "[L17] the timestamp moved %llu in %llu us", static_cast<unsigned long long>(moved), static_cast<unsigned long long>(took));
+		if ((measured > said ? measured - said : said - measured) * 20 > said)
+			line("note", "[L17] the timestamp's frequency: %llu Hz by the registers, %llu Hz measured", static_cast<unsigned long long>(said),
+			     static_cast<unsigned long long>(measured));
+	}
+
+	// what one client writes into its registers stays in its own context
+	bool ownRead(Cl &c, Cmds &k, uint32_t slot) {
+		for (uint32_t i = 0; i < OWN; i++) k.save(OWN_REGS[i].reg, DATA_VA + 0x900 + 4 * (slot * OWN + i));
+		k.end();
+		return submit(c, k) && finished(c, "a client's own registers");
+	}
+	uint32_t ownValue(Cl &c, uint32_t slot, uint32_t i) { return read(c.data, 0x240 + slot * OWN + i); }
+	bool ownRegisters() {
+		Cl a, b;
+		if (!open(a) || !open(b)) return false;
+		Cmds before{};
+		if (!ownRead(b, before, 0)) return false;
+		Cmds w{};
+		// the pipeline is idle and flushed before L3 and cache modes change (skl-vol07 p.747-749)
+		w.pipe(PC_CS_STALL | PC_DC_FLUSH | PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_INSTR_INV | PC_TEXTURE_INV | PC_CONST_INV | PC_STATE_INV);
+		w.pipe(PC_CS_STALL | PC_DC_FLUSH);
+		uint32_t wrote[OWN];
+		for (uint32_t i = 0; i < OWN; i++) {
+			uint32_t def = ownValue(b, 0, i), bit = OWN_REGS[i].bit;
+			wrote[i] = def;
+			if (OWN_REGS[i].reg == 0x7034) {
+				wrote[i] = OWN_L3;
+				w.lri(0x7034, OWN_L3);
+			} else if (bit < 16) {
+				wrote[i] = def ^ (1u << bit);
+				w.lri(OWN_REGS[i].reg, (1u << (16 + bit)) | (wrote[i] & (1u << bit)));
+			}
+		}
+		if (!ownRead(a, w, 1)) return false;				// in the same job
+		Cmds later{}, other{};
+		if (!ownRead(b, other, 2) || !ownRead(a, later, 3)) return false;
+		for (uint32_t i = 0; i < OWN; i++) {
+			uint32_t reg = OWN_REGS[i].reg, def = ownValue(b, 0, i), seen = ownValue(b, 2, i);
+			line("note", "[D10] %04x: default %08x, written %08x, read in that job %08x, in a later one %08x, by another client %08x", reg, def,
+			     wrote[i], ownValue(a, 1, i), ownValue(a, 3, i), seen);
+			if (seen != def) return fail("register %04x: another client reads %08x, its default is %08x", reg, seen, def);
+		}
+		return close(a) && close(b);
+	}
+
+	bool sleepWake() {
+		Cl a;
+		if (!open(a)) return false;
+		if (!g9Sleep(h)) return fail("g9Sleep: lost");
+		trace.earlySeen = false;
+		uint64_t t = now();
+		if (!g9Wake(h)) return fail("g9Wake: lost");
+		line("note", "g9Wake took %llu us; force wake with the chip warm answered in %llu us", static_cast<unsigned long long>(us(t)),
+		     static_cast<unsigned long long>(trace.wakeNs / 1000));
+		earlyNote("after a sleep");
+		Cmds k{};
+		k.store(DATA_VA, 0x51EE9);
+		k.end();
+		if (!submit(a, k) || !finished(a, "a store after a sleep") || !expect(a.data, 0, 0x51EE9, "a store after a sleep")) return false;
+		return close(a);
+	}
+
 	// ---- the proofs, in order
 
 	bool start() {
@@ -491,6 +635,8 @@ struct Proofs {
 		line("note", "[DQ 3] after the start: 2b00=%08x 91b8=%08x 91bc=%08x 91c0=%08x 91c4=%08x", trace.rd(LOOSE_REGS[0]),
 		     trace.rd(LOOSE_REGS[1]), trace.rd(LOOSE_REGS[2]), trace.rd(LOOSE_REGS[3]), trace.rd(LOOSE_REGS[4]));
 		resetNote("during the start");
+		earlyNote("at the start");
+		startNotes();
 		return true;
 	}
 
@@ -735,6 +881,7 @@ struct Proofs {
 			{"two clients, neither sees the other's memory", &Proofs::twoClients}, {"a read-only page stays unchanged", &Proofs::readOnly},
 			{"100 turns", &Proofs::hundredTurns}, {"the ring wraps", &Proofs::ringWraps},
 			{"other memory at the same address", &Proofs::remap}, {"an endless batch is ended, the other client goes on", &Proofs::endless},
+			{"a client's own registers", &Proofs::ownRegisters}, {"sleep and wake", &Proofs::sleepWake},
 			{"stop", &Proofs::stop}, {"start again", &Proofs::startAgain},
 		};
 		bool good = true;

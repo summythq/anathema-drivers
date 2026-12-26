@@ -152,6 +152,7 @@ struct G9 {
 	G9Client *clients[G9_CLIENTS];
 	G9Client *active;
 	uint32_t turnOf, csbRead, pwrClk;
+	uint32_t sliceMask, subsliceMask, eus, timestampHz;
 	uint32_t loose[5];
 	uint64_t turn, turnLast, progressAt, limit;
 	uint64_t tlbAsked, tlbDone, dmaPages;
@@ -447,6 +448,15 @@ bool engineUp(G9 *h) {
 	uint32_t fuse = rd(h, FUSE2);
 	if (fuse == 0xFFFFFFFF) return false;
 	uint32_t slices = (fuse >> 25) & 7, off = (fuse >> 20) & 15, s = 0, ss = 0, count = 0;
+	h->sliceMask = slices;
+	h->subsliceMask = ~off & 15;
+	h->eus = 0;
+	for (uint32_t i = 0; i < 3; i++) {
+		if (!(slices & (1u << i))) continue;
+		uint32_t bad = rd(h, EU_DISABLE + 4 * i);
+		for (uint32_t bit = 0; bit < 32; bit++)
+			if ((h->subsliceMask & (1u << (bit / 8))) && !(bad & (1u << bit))) h->eus++;
+	}
 	while (s < 2 && !(slices & (1u << s))) s++;
 	while (ss < 3 && (off & (1u << ss))) ss++;
 	for (uint32_t i = 0; i < 3; i++) count += (slices >> i) & 1;
@@ -458,7 +468,9 @@ bool engineUp(G9 *h) {
 	for (const Wa &w : MMIO_WA)
 		if ((w.chips & (1u << h->chip->family)) && h->step >= w.from && h->step < w.until)
 			wr(h, w.reg, w.clear == WHOLE ? w.set : (rd(h, w.reg) & ~w.clear) | w.set);
-	for (uint32_t i = 0; i < 12; i++) wr(h, FORCE_TO_NONPRIV + 4 * i, NOPID);	// a client gets nothing extra
+	// SPEC D10: clients may write 7014h. Safe between them because the chip saves it in each context's image (measured on 3e92, report of
+	// 2026-12-25) and every restore is forced, so what one writes is in no other's. The other eleven slots open nothing
+	for (uint32_t i = 0; i < 12; i++) wr(h, FORCE_TO_NONPRIV + 4 * i, i ? NOPID : CLIENT_CHICKEN);
 	for (uint32_t i = 0; i < 5; i++)				// what a client may have left and no image holds
 		if (h->loose[i] != 0xFFFFFFFF) wr(h, LOOSE_REGS[i], h->loose[i]);
 	wr(h, HWSTAM, 0xFFFFFFFF);
@@ -472,6 +484,16 @@ bool engineUp(G9 *h) {
 	wr(h, GFX_MODE, GFX_MODE_EXECLIST);
 	wr(h, MI_MODE, MI_MODE_RUN);
 	return true;
+}
+
+// of the render timestamp (FACTS L17); 0: what was read makes no sense
+uint32_t timestampHz(G9 *h) {
+	uint32_t source = rd(h, CLOCK_SOURCE);
+	if (source == 0xFFFFFFFF) return 0;
+	if (!(source & 1)) return 24000000u >> (3 - ((source >> 1) & 3));
+	uint32_t v = rd(h, CLOCK_DIVIDE);
+	if (!v || v == 0xFFFFFFFF) return 0;
+	return ((v & 0x3FF) + 1) * 1000000u + 1000000u / (((v >> 12) & 15) + 1);
 }
 
 // ---- context images and rings
@@ -880,6 +902,7 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 		if (ok) {
 			for (uint32_t i = 0; i < 5; i++) h->loose[i] = rd(h, LOOSE_REGS[i]);
 			buildSwitchBatch(h);
+			h->timestampHz = timestampHz(h);	// once: later the chip may be asleep
 			gap(h);		// the reset asks for it before the engine is used again (kbl-vol05 p.135)
 			// the reset makes sure the kernel context is out of the engine before its image is replaced
 			ok = !h->lost && makeGolden(h) && reset(h) && engineUp(h) && settle(h);
@@ -923,6 +946,19 @@ bool g9Idle(const G9 *h) {
 bool g9Lost(const G9 *h) { return h->lost; }
 void g9SetLimit(G9 *h, uint64_t ns) { h->limit = ns; }
 void g9GetStats(const G9 *h, G9Stats *out) { *out = h->stats; }
+
+void g9GetInfo(G9 *h, G9Info *out) {
+	*out = G9Info{h->sliceMask, h->subsliceMask, h->eus, h->timestampHz, 0};
+	if (h->asleep || h->lost) return;
+	// two halves: read again if the upper one moved meanwhile
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t hi = rd(h, TIMESTAMP_HI), lo = rd(h, TIMESTAMP_LO);
+		if (hi != 0xFFFFFFFF && rd(h, TIMESTAMP_HI) == hi) {
+			out->timestamp = (uint64_t(hi & 15) << 32) | lo;
+			return;
+		}
+	}
+}
 
 G9Client *g9Open(G9 *h, int *err) {
 	int dummy;

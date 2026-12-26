@@ -197,6 +197,8 @@ struct Hand {
 		if (M(43)) { reset(); wr(0x20d0, 0x00010000); wr(0x941c, 2); }
 		if (M(44)) { reset(); wr(0x941c, 2); wait(50); wr(0x941c, 2); }
 		if (M(47) || M(48)) stop();
+		if (M(52)) wr(0x24d4, 0x7014);
+		if (M(53)) wr(0x24d0, 0x7304);
 		if (M(51)) { wait(1000); wr(0x20d0, 0x00010001); wait(20); wr(0x941c, 2); }
 	}
 };
@@ -253,6 +255,8 @@ const struct { int n; const char *name, *expect; } mistakes[] = {
 	{ 49, "image changed and the restore skipped", "force restore" },
 	{ 50, "client batch with an open FORCE_TO_NONPRIV slot", "FORCE_TO_NONPRIV opening" },
 	{ 51, "busy engine reset without stopping", "busy engine" },
+	{ 52, "7014h opened in another slot than 0", "in slot 1" },
+	{ 53, "7304h opened in slot 0", "FORCE_TO_NONPRIV opens" },
 };
 
 void report(const char *name, int checks, int bad) {
@@ -339,6 +343,18 @@ int main() {
 		bool ok = h.data.cpu[0] == 0 && (m ? h.done() == 1 && !h.c.count("fault") : h.done() == 0 && h.c.count("fault") == 1);
 		report(m ? "measured chip drops a read only write and goes on" : "usual chip faults on a read only write", 1, !ok);
 		measured = false;
+	}
+	{
+		mistake = 0;
+		Hand h;
+		h.start();
+		h.wr(0x24d0, 0x7014);                          // SPEC D10
+		h.wr(0x24d4, 0x2094);
+		h.job(h.a, 1);
+		h.elsp(&h.a, nullptr);
+		h.wait(1000);
+		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
+		report("model accepts 7014h opened in slot 0", 2, (h.done() != 1) + !h.c.violations.empty());
 	}
 	for (auto &m : mistakes) {
 		mistake = m.n;

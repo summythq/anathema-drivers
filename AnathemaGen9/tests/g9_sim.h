@@ -39,6 +39,8 @@ struct Config {
 	uint8_t slices = 1;                 // 9120h 27:25, enable
 	uint8_t subslicesOff = 8;           // 9120h 23:20, disable
 	uint8_t euOff[3] = { 0, 0, 0 };     // per slice, replicated to its subslices
+	uint32_t euFuse[3] = { 0, 0, 0 };   // the whole register where the subslices differ (used when not 0)
+	uint32_t ctcMode = 0x4, tsDivide = 0;   // A26Ch and 44074h (F.L17): crystal source, shift 2: 12 MHz. For the measured chip a GUESS: 3e92 didn't print them
 };
 
 struct Page {
@@ -63,6 +65,23 @@ public:
 	// allowed behaviour a real chip might show, off unless a run asks for it
 	bool tlbRegOnly = false;            // only 4260h drops translations and walk cache entries, and it takes long
 	bool slowSave = false;              // a context's image and status are written long after its last command
+	uint32_t notSaved = 0;              // a broken chip: this register is not part of a context
+	uint64_t timestampBase = 0;         // added to the timestamp, which has 36 bits (skl02c-mz p.763)
+	uint64_t countsAt = 0;              // a chip whose counter disagrees with its clock registers (0: it agrees)
+	uint64_t timestampHz() const {      // F.L17; 0: the registers read all ones, nothing can be said
+		if (cfg.ctcMode == 0xffffffff || ((cfg.ctcMode & 1) && cfg.tsDivide == 0xffffffff)) return 0;
+		if (cfg.ctcMode & 1) return (uint64_t)((cfg.tsDivide & 0x3ff) + 1) * 1000000 + 1000000 / ((cfg.tsDivide >> 12 & 0xf) + 1);
+		return 24000000u >> (3 - (cfg.ctcMode >> 1 & 3));
+	}
+	uint64_t counterHz() const { return countsAt ? countsAt : timestampHz() ? timestampHz() : 12000000; }
+	uint64_t timestamp() const { return (t * (counterHz() / 1000) / 1000000 + timestampBase) & 0xfffffffffull; }
+	uint32_t fuse(uint32_t r) const {   // skl02c-mz p.423-428
+		bool report = measured && cfg.device == 0x3e92;
+		if (r == 0x9120) return report ? 0x2288d144 : (uint32_t)cfg.slices << 25 | (uint32_t)cfg.subslicesOff << 20;
+		uint32_t s = (r - 0x9134) / 4;
+		if (report) return s ? 0 : 0x00800000;
+		return cfg.euFuse[s] ? cfg.euFuse[s] : cfg.euOff[s] * 0x01010101u;
+	}
 	uint64_t lastClientRoot = 0;        // the PML4 the last client batch ran with
 	// What one Coffee Lake GT2 (8086:3e92 revision 0) did: notes/REPORT-3e92-2026-12-25.txt, "3e92" below. One chip, so the
 	// other kinds stay stricter. What it didn't show is left as in the usual chip
@@ -475,7 +494,7 @@ private:
 				violate("restore not inhibited, but the image has no engine state the engine could have written");
 			else
 				for (auto &s : slots())
-					if (*image(d.lrca, s.second) == s.first) setReg(s.first, *image(d.lrca, s.second + 1));
+					if (s.first != notSaved && *image(d.lrca, s.second) == s.first) setReg(s.first, *image(d.lrca, s.second + 1));
 		}
 		preamble();
 		resumeBatch(d.lrca, ring.head);
@@ -521,6 +540,7 @@ private:
 		*image(lrca, 3) = 0xffff0000u | (cc & 0xfffe);      // ASSUMED: a saved image restores its engine state
 		if (!(cc & 4)) {
 			for (auto &s : slots()) {
+				if (s.first == notSaved) continue;
 				*image(lrca, s.second) = s.first;
 				*image(lrca, s.second + 1) = masked(s.first) ? 0xffff0000u | reg(s.first) : reg(s.first);
 				if (measured && s.first == R_MI_MODE) *image(lrca, s.second + 1) = 0xfeff0000u | (reg(s.first) & ~0x100u);  // 3e92
@@ -634,6 +654,8 @@ private:
 		       r == 0x2290 || r == 0x2158 || (r >= R_GPR && r < R_GPR + 0x80) || r == 0x2360 || r == 0x2364 || r == 0x2b00 ||
 		       (r >= 0x91b8 && r <= 0x91c4);
 	}
+	// SPEC D10: slot 0 opens 7014h, which is saved with the context; every other slot stays on NOPID, its default
+	static bool slotMayOpen(uint32_t slot, uint32_t r) { return !r || r == R_NOPID || (!slot && r == 0x7014); }
 	bool userWritable(uint32_t r) const {
 		for (uint32_t i = 0; i < 12; i++)
 			if (userReg(r, true, reg(R_NONPRIV + i * 4) & 0x3fffffc)) return true;
@@ -849,7 +871,7 @@ private:
 		lastClientRoot = ring.root;
 		for (uint32_t i = 0; i < 12; i++) {             // skl02c-al p.674-679: each slot opens one more register to this batch
 			uint32_t a = reg(R_NONPRIV + 4 * i) & 0x3fffffc;
-			if (a && a != R_NOPID && !userReg(a, false, 0)) violate("client batch runs with FORCE_TO_NONPRIV opening register %x", a);
+			if (!slotMayOpen(i, a)) violate("client batch runs with FORCE_TO_NONPRIV opening register %x in slot %u", a, i);
 		}
 		for (uint32_t r : { 0x20d4u, 0x20e0u, 0x4090u, 0x4ab0u, 0x83a4u, 0xb004u, 0xb008u, 0xb11cu, 0x0d00u, 0x2580u, 0x7004u, 0x7014u, 0x7034u, 0x7300u, 0x7304u, 0x9400u, 0x940cu, 0xb118u, 0xe184u, 0x4ab8u, 0x9430u })
 			atBatch[r] = reg(r);
@@ -893,7 +915,7 @@ private:
 			a += global ? reg(R_HWS_PGA) : resident.lrca;
 			g = true;
 		}
-		uint64_t v = ps == 1 ? (uint64_t)d[5] << 32 | d[4] : t / 80;
+		uint64_t v = ps == 1 ? (uint64_t)d[5] << 32 | d[4] : timestamp();
 		if (memWrite(src, g, a, (uint32_t)v)) memWrite(src, g, a + 4, (uint32_t)(v >> 32));
 	}
 	bool lastNull = false;
@@ -1072,7 +1094,7 @@ private:
 			{ 0x5200, 0x528c }, { 0x5524, 0x5524 }, { 0x7000, 0x7034 }, { 0x7100, 0x7100 }, { 0x7300, 0x7304 }, { 0x8300, 0x84fc },
 			{ 0x9094, 0x9094 }, { 0x90a4, 0x90a4 }, { 0x911c, 0x913c }, { 0x91b8, 0x91c4 }, { 0x9400, 0x9430 }, { 0x940c, 0x941c },
 			{ 0xa188, 0xa188 }, { 0xa270, 0xa278 }, { 0xb004, 0xb11c }, { 0xc800, 0xc8fc }, { 0xe100, 0xe4f0 }, { 0x44200, 0x44310 },
-			{ 0x101008, 0x101008 }, { 0x108040, 0x108040 }, { 0x130044, 0x130044 },
+			{ 0x101008, 0x101008 }, { 0xa26c, 0xa26c }, { 0x44074, 0x44074 }, { 0x108040, 0x108040 }, { 0x130044, 0x130044 },
 		};
 		if (r & 3) return false;
 		for (auto &x : ranges)
@@ -1134,16 +1156,15 @@ private:
 		case R_START: return ring.start;
 		case R_CTL: return ring.ctl;
 		case R_ACTHD: return inBatch ? (uint32_t)pc : ring.head & 0x1ffffc;
-		case R_TIMESTAMP: return (uint32_t)(t / 80);
+		case R_TIMESTAMP: return (uint32_t)timestamp();
 		case R_CSB_PTR:                                 // F.L3 (the manuals give no layout)
 			counts["read-csb-pointer"]++;
 			return (reg(r) & 0x700) | csbWrite;
 		case 0x911c: return 0;
-		case 0x9120: if (measured && cfg.device == 0x3e92) return 0x2288d144;
-			return (uint32_t)cfg.slices << 25 | (uint32_t)cfg.subslicesOff << 20;    // skl02c-mz p.428
-		case 0x9134: return measured && cfg.device == 0x3e92 ? 0x00800000 : cfg.euOff[0] * 0x01010101u;
-		case 0x9138: return cfg.euOff[1] * 0x01010101u;
-		case 0x913c: return cfg.euOff[2] * 0x01010101u;
+		case 0x9120: case 0x9134: case 0x9138: case 0x913c: return fuse(r);
+		case R_TIMESTAMP + 4: return (uint32_t)(timestamp() >> 32);
+		case 0xa26c: return cfg.ctcMode;
+		case 0x44074: return cfg.tsDivide;
 		}
 		return regValue(r);
 	}
@@ -1167,7 +1188,7 @@ private:
 			return;
 		}
 		case R_ACK_RENDER: case R_ACK_MEDIA: case R_ACK_GT: case R_ELSTAT: case R_ELSTAT + 4:
-		case 0x911c: case 0x9120: case 0x9134: case 0x9138: case 0x913c:
+		case 0x911c: case 0x9120: case 0x9134: case 0x9138: case 0x913c: case 0xa26c: case 0x44074:
 			violate("write of the read only register %x", r);
 			return;
 		case R_ELSP:
@@ -1250,8 +1271,8 @@ private:
 		}
 		if (r >= R_NONPRIV && r < R_NONPRIV + 48) {       // skl02c-al p.674-679; opening anything else would end isolation
 			uint32_t a = v & 0x3fffffc;
-			if (a != R_NOPID && a != 0x2248 && a != 0x2580 && a != 0x7014 && a != 0x7304 && a != R_L3SQC4 && !(a >= 0x2348 && a <= 0x2354))
-				violate("FORCE_TO_NONPRIV opens register %x to clients", a);
+			uint32_t i = (r - R_NONPRIV) / 4;
+			if (!slotMayOpen(i, a)) violate("FORCE_TO_NONPRIV opens register %x to clients in slot %u", a, i);
 		}
 		for (auto &x : slots())
 			if (x.first == r) { counts["mmio-context-register"]++; break; }   // H.9 says by commands, F.L6 by MMIO

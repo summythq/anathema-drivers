@@ -223,3 +223,5 @@ L15 (40, 41, 42, 43). Which workarounds for the render engine and memory apply t
     and which registers and values implement: mid-thread preemption control, sampler power bypass, the gather reset in the
     indirect context, and the two settings in register 7300h?
 L16 (44). Which PCI device ids belong to Amber Lake and Whiskey Lake, with their GT level?
+L17 (17). At what frequency does the render engine's timestamp (2358h) count on each of these chips, and how is it found at run time?
+L18. What is register 20D8h on these chips, and which of its bits can be changed without harm while the 3D pipeline is idle?

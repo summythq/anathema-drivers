@@ -56,8 +56,9 @@ g9Sleep runs the current turn out (1 s at most, then it is reset and its client 
 global entries again, wakes, resets, programs the registers. Queued jobs stay. Unmap and close answer EAGAIN while asleep.
 
 ## Isolation
-Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. No FORCE_TO_NONPRIV
-register is opened. A missing page faults and ends in a reset (no scratch page inside a client's space). Around jobs: write caches
+Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. One register is
+opened, 7014h (SPEC D10): it lies in each context's image (measured), so it stays the client's own. g9GetInfo gives the fuses and the
+render timestamp; its frequency is read once at start from A26Ch and 44074h (FACTS L17). A missing page faults and ends in a reset (no scratch page inside a client's space). Around jobs: write caches
 flushed, read caches and TLBs invalidated. At each context restore: coherent L3 lines flushed, L3SQCREG4, 2B00h and 91B8h-91C4h put
 back. New contexts copy a first context that started from reset. Global entries from the border on only, 64 pages behind it, a scratch
 page behind every object of ours.

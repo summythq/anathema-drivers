@@ -5,6 +5,7 @@
 #include "g9_sim.h"
 #include "../g9_proof.h"
 #include <csignal>
+#include <functional>
 #include <unistd.h>
 
 using namespace g9sim;
@@ -14,9 +15,11 @@ namespace {
 int bad;
 std::vector<std::string> lines;
 bool print;
+std::function<void(const std::string &)> onLine;    // a chip that breaks at a given point of the proofs
 
 void line(void *, const char *s) {
 	lines.push_back(s);
+	if (onLine) onLine(s);
 	if (print) puts(s);
 }
 
@@ -72,6 +75,36 @@ void check(bool ok, const char *what) {
 	printf("FAIL  %s\n", what);
 }
 
+// what the proofs wrote of the timestamp: the frequency the registers give, and no complaint of their own about its rate
+bool clockAgrees(const Chip &chip) {
+	bool said = false, moved = false, differs = false;
+	for (auto &l : lines) {
+		unsigned long long n = 0, us = 0;
+		size_t at = l.find("EUs; timestamp ");
+		if (at != std::string::npos) said = sscanf(l.c_str() + at, "EUs; timestamp %llu Hz", &n) == 1 && n == chip.timestampHz();
+		at = l.find("the timestamp moved ");
+		if (at != std::string::npos && sscanf(l.c_str() + at, "the timestamp moved %llu in %llu us", &n, &us) == 2 && us) {
+			double hz = (double)n * 1e6 / (double)us, want = (double)chip.counterHz();
+			moved = hz > want * 0.95 && hz < want * 1.05;
+		}
+		differs |= l.find("the timestamp's frequency:") != std::string::npos;
+	}
+	return said && moved && differs == (chip.timestampHz() != chip.counterHz());
+}
+
+// other clocks: the proofs pass on each and say what the chip has, or that the counter disagrees with its registers
+void clock(const char *name, uint32_t ctc, uint32_t divide, uint64_t countsAt) {
+	Config c;
+	c.ctcMode = ctc;
+	c.tsDivide = divide;
+	Chip chip(c);
+	chip.countsAt = countsAt;
+	Result r = prove(chip);
+	bool ok = r.good && clockAgrees(chip) && chip.violations.empty();
+	check(ok, name);
+	printf("%s  proofs with %s\n", ok ? "ok" : "FAIL", name);
+}
+
 void goodChip(const char *kind) {
 	Config c;
 	bool measured = !strcmp(kind, "measured");
@@ -81,7 +114,16 @@ void goodChip(const char *kind) {
 	chip.slowSave = !strcmp(kind, "slow");
 	if (measured) chip.asMeasured();
 	Result r = prove(chip);
-	check(r.good && r.passed == 11, "all eleven proofs pass");
+	check(r.good && r.passed == 13, "all thirteen proofs pass");
+	for (const char *name : { "start", "a store by a batch", "16 batches in one job", "two clients, neither sees the other's memory",
+	                          "a read-only page stays unchanged", "100 turns", "the ring wraps", "other memory at the same address",
+	                          "an endless batch is ended, the other client goes on", "a client's own registers", "sleep and wake", "stop",
+	                          "start again" }) {
+		bool ran = false;
+		for (auto &l : lines) ran |= l.rfind("ok ", 0) == 0 && l.size() >= strlen(name) && !l.compare(l.size() - strlen(name), std::string::npos, name);
+		if (!ran) { bad++; printf("FAIL  the proof \"%s\" did not run\n", name); }
+	}
+	check(clockAgrees(chip), "the proofs' timestamp notes match the chip's clock");
 	check(chip.violations.empty(), "the model has no complaint");
 	for (auto &v : chip.violations) printf("  chip: %s\n", v.c_str());
 	check(chip.liveDma() == 0 && chip.liveHeap() == 0, "nothing left behind");
@@ -100,6 +142,21 @@ void mute(const char *name, void (*how)(Chip &)) {
 	check(!r.good && !r.failed.empty(), name);
 	check(chip.displayIntact(), "the display's entries are as before");
 	printf("%s  %s -> %s\n", !r.good ? "ok" : "FAIL", name, r.failed.c_str());
+}
+
+// a chip that is fine until the proofs have said `when`, and then not: the proof named must fail, with these words
+void breaks(const char *name, const char *when, void (*how)(Chip &), const char *expect) {
+	Chip chip;
+	bool armed = false;
+	onLine = [&](const std::string &l) {
+		if (!armed && l.find(when) != std::string::npos) { armed = true; how(chip); }
+	};
+	Result r = prove(chip);
+	onLine = nullptr;
+	bool ok = armed && !r.good && r.failed.find(expect) != std::string::npos;
+	check(ok, name);
+	check(chip.displayIntact(), "the display's entries are as before");
+	printf("%s  %s -> %s\n", ok ? "ok" : "FAIL", name, r.failed.c_str());
 }
 
 }  // namespace
@@ -127,6 +184,16 @@ int main(int argc, char **argv) {
 		mute("a chip that is not there", [](Chip &c) { c.allOnes = true; });
 		scribble = true;
 		mute("a canary page is written", [](Chip &) {});
+		scribble = false;
+		clock("a 24 MHz crystal", 0x6, 0, 0);
+		clock("the divide logic at 12.5 MHz", 0x1, 11 | 1 << 12, 0);
+		clock("clock registers that read all ones", 0xffffffff, 0, 0);
+		clock("a counter that disagrees with its registers", 0x4, 0, 19200000);
+		breaks("7014h is not part of a context", "an endless batch is ended", [](Chip &c) { c.notSaved = 0x7014; },
+		       "a client's own registers: register 7014");
+		breaks("7008h is not part of a context", "an endless batch is ended", [](Chip &c) { c.notSaved = 0x7008; },
+		       "a client's own registers: register 7008");
+		breaks("the power is gone again right after the wake", "g9Wake took", [](Chip &c) { c.powerLoss(); }, "sleep and wake");
 	}
 	return bad != 0;
 }

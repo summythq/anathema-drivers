@@ -65,3 +65,15 @@ Where FACTS.md marks something as only what another driver does ([D]), the manua
 - D9: "the picture stayed" can't tell a right picture from a black one. For tests the argument is given for one start only (the loader can do
   that), so that any failure ends with the next start. Before anybody else gets it, a person has to confirm once that they see the
   desktop, and without that the note doesn't become "good". (Later.)
+
+## The apps' side (what Mesa's Vulkan driver needs, 2026-12-25)
+
+- D10: a client's batch may write 7014h (FACTS L12; the report of 3e92 shows that it lies in the saved image, so it stays the client's own). No
+  other register is opened that isn't open by the chip's own rules. Which of 20D8h, 7004h, 7008h, 7014h and 7034h a client's batch can write is
+  measured on the chip by the proofs (a client writes, reads back, and another client doesn't see it).
+- D11: numbers for the shared interface: `AGPU_DRIVER_GEN9` 9; parameters 0x120 slice mask, 0x121 subslice mask (the same for every slice),
+  0x122 enabled EUs, 0x123 frequency of the render engine's timestamp in Hz, 0x124 that timestamp now, 0x125 0 while the connection is fine,
+  else 1. The core says what the fuses say (g9.h gets a call for it).
+- D12: when a connection has lost its device, every wait on a point of its channels ends, and the program can tell loss from success.
+- D13: the second GDRST write (FACTS L6 step 8) stays, although `ready` has dropped by then: the real chip took it twice in every reset of the first
+  report without harm, and the source gives a reason for it (engine state still changing after the first).

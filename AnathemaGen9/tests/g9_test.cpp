@@ -1106,6 +1106,154 @@ void a_hostile_client_cannot_forge_status() {
 	}
 }
 
+// SPEC D10, skl06 p.49-50: 7004h, 7008h and 7034h are open to any batch, 7014h by slot 0 alone, and all four are saved with the
+// context. Everything else of a context's workaround registers is privileged: the write is dropped
+void own_registers_are_a_clients_own() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	const struct { uint32_t reg, bit; } own[] = { { 0x7014, 8 }, { 0x7004, 12 }, { 0x7008, 15 }, { 0x7034, 32 } };
+	const uint32_t closed[] = { 0x20d4, 0x20d8, 0x20e0, 0x20e4, 0x2248, 0x2580, 0x7300, 0x7304, 0xe100, 0xe180, 0xe184, 0xe188, 0xe194,
+	                            0xe4f0 };
+	auto look = [&](Cl &c) {
+		Cmds k;
+		uint32_t at = 0;
+		for (auto &r : own) k.srm(r.reg, DATA + 4 * at++);
+		for (uint32_t r : closed) k.srm(r, DATA + 4 * at++);
+		k.end();
+		CHECK(c.run(k) && c.wait());
+		return std::vector<uint32_t>(c.pages[DATA].cpu, c.pages[DATA].cpu + at);
+	};
+	Cl a(e), b(e);
+	a.map(DATA);
+	b.map(DATA);
+	std::vector<uint32_t> def = look(b), mine = look(a);
+	CHECK(mine == def);
+	Cmds w;
+	for (size_t i = 0; i < 4; i++) {
+		uint32_t bit = own[i].bit;
+		mine[i] = bit == 32 ? 0x80000040u : def[i] ^ 1u << bit;
+		w.lri(own[i].reg, bit == 32 ? mine[i] : 1u << (16 + bit) | (mine[i] & 1u << bit));
+	}
+	for (size_t i = 0; i < sizeof closed / sizeof *closed; i++) w.lri(closed[i], 0xffff0000u | (~def[4 + i] & 0xffff));
+	w.end();
+	uint64_t dropped = e.chip.count("dropped-privileged");
+	CHECK(a.run(w) && a.wait());
+	CHECK(e.chip.count("dropped-privileged") == dropped + sizeof closed / sizeof *closed);
+	auto same = [&](const std::vector<uint32_t> &got, const std::vector<uint32_t> &want, const char *who) {
+		for (size_t i = 0; i < got.size(); i++)
+			if (got[i] != want[i]) {
+				CHECK(got[i] == want[i]);
+				printf("  %s, register %x\n", who, i < 4 ? own[i].reg : closed[i - 4]);
+				return;
+			}
+		CHECK(got == want);
+	};
+	same(look(a), mine, "the writer");
+	same(look(b), def, "another client");
+	{
+		Cl c(e);
+		c.map(DATA);
+		same(look(c), def, "a new client");
+		CHECK(c.submit({ c.loop() }) == G9_OK);
+		CHECK(pumpUntilDead(c));
+		CHECK(c.close() == G9_OK);
+	}
+	same(look(a), mine, "the writer after a hang");
+	same(look(b), def, "another client after a hang");
+	e.chip.call();
+	CHECK(g9Sleep(e.h));
+	e.chip.powerLoss();
+	e.chip.call();
+	CHECK(g9Wake(e.h));
+	same(look(a), mine, "the writer after sleep");
+	same(look(b), def, "another client after sleep");
+}
+
+// SPEC D11: what g9GetInfo says of the chip is what its fuses say (skl02c-mz p.423-428)
+void info_follows_the_fuses() {
+	struct F { uint8_t slices, ssOff; uint32_t eu[3]; };
+	const F fuses[] = {
+		{ 1, 8, { 0, 0, 0 } }, { 1, 8, { 0x00800000, 0, 0 } }, { 1, 0xc, { 0x0000c0c0, 0, 0 } }, { 1, 9, { 0, 0, 0 } },
+		{ 1, 0xa, { 0x00010000, 0, 0 } }, { 3, 8, { 0x00010300, 0x00800001, 0 } }, { 7, 8, { 0, 0, 0 } }, { 7, 8, { 0x10, 0x00020100, 0x00818181 } },
+		{ 2, 8, { 0xffffffff, 0x00000004, 0 } }, { 5, 0xc, { 0x0101, 0, 0x8080 } },
+	};
+	for (auto &f : fuses) {
+		Config c = kindConfig();
+		c.slices = f.slices;
+		c.subslicesOff = f.ssOff;
+		for (int i = 0; i < 3; i++) c.euFuse[i] = f.eu[i];
+		Env e(c);
+		if (!e.start()) return;
+		uint32_t slices = e.chip.fuse(0x9120) >> 25 & 7, subs = ~(e.chip.fuse(0x9120) >> 20) & 0xf, eus = 0;
+		for (int s = 0; s < 3; s++)
+			for (int n = 0; n < 4; n++)
+				if ((slices >> s & 1) && (subs >> n & 1)) eus += 8 - __builtin_popcount(e.chip.fuse(0x9134 + 4 * s) >> 8 * n & 0xff);
+		G9Info i{};
+		e.chip.call();
+		g9GetInfo(e.h, &i);
+		CHECK(i.sliceMask == slices);
+		CHECK(i.subsliceMask == subs);
+		CHECK(i.eus == eus);
+		if (bad) { printf("  slices %x, subslices off %x: said %x %x %u, expected %x %x %u\n", f.slices, f.ssOff, i.sliceMask, i.subsliceMask,
+		                  i.eus, slices, subs, eus); return; }
+	}
+}
+
+// the timestamp: all 36 bits, moving at the rate the chip's clock registers give (FACTS L17); 0 while asleep or lost
+void info_timestamp_moves() {
+	const struct { uint32_t ctc, divide; uint64_t hz; } clocks[] = {
+		{ 0x4, 0, 12000000 }, { 0x6, 0, 24000000 }, { 0x2, 0, 6000000 }, { 0x0, 0, 3000000 }, { 0x1, 11 | 1 << 12, 12500000 },
+		{ 0x1, 23, 25000000 }, { 0xffffffff, 0, 0 }, { 0x1, 0xffffffff, 0 },        // nonsense: the frequency is not known
+	};
+	for (auto &k : clocks) {
+		Config c = kindConfig();
+		c.ctcMode = k.ctc;
+		c.tsDivide = k.divide;
+		Env e(c);
+		e.chip.timestampBase = 0xffffffffull - 1000;            // the low dword wraps during the test
+		if (!e.start()) return;
+		auto ask = [&] {
+			G9Info i{};
+			e.chip.call();
+			g9GetInfo(e.h, &i);
+			return i;
+		};
+		auto moves = [&] {
+			uint64_t at = e.chip.time();
+			G9Info a = ask();
+			e.chip.idle(10000);
+			G9Info b = ask();
+			uint64_t ns = e.chip.time() - at, d = b.timestamp - a.timestamp;
+			CHECK(a.timestamp != 0 && b.timestamp > a.timestamp && b.timestamp < 1ull << 36);
+			uint64_t rate = k.hz ? k.hz : 12000000;          // the counter runs on where nothing can be said of it
+			CHECK(d >= 10000 * (rate / 1000000) && d <= ns * (rate / 1000) / 1000000 + 10);
+			CHECK(a.timestampHz == k.hz && b.timestampHz == k.hz);
+		};
+		moves();
+		CHECK(ask().timestamp >> 32 == 1);
+		e.chip.call();
+		CHECK(g9Sleep(e.h));
+		CHECK(ask().timestamp == 0);
+		e.chip.powerLoss();
+		e.chip.call();
+		CHECK(g9Wake(e.h));
+		moves();
+		if (&k == clocks) {                                     // once: a lost chip
+			e.lost = true;
+			limit(e, 20);
+			Cl a(e);
+			a.map(DATA);
+			e.chip.neverReady = true;
+			CHECK(a.submit({ a.loop() }) == G9_OK);
+			for (int i = 0; i < 5000 && !g9Lost(e.h); i++) e.pump(1000);
+			CHECK(g9Lost(e.h));
+			CHECK(ask().timestamp == 0);
+		}
+		if (bad) { printf("  clock %x %x: the core says %llu Hz\n", k.ctc, k.divide, (unsigned long long)ask().timestampHz); return; }
+	}
+}
+
 #define T(f) { #f, f }
 const struct { const char *name; void (*fn)(); } tests[] = {
 	T(probe_table), T(unknown_chip_untouched), T(start_stop_nothing_left), T(one_job), T(room_514_batches), T(ring_wraps),
@@ -1116,6 +1264,7 @@ const struct { const char *name; void (*fn)(); } tests[] = {
 	T(reset_never_completes), T(chip_vanishes), T(sleep_and_wake), T(status_buffer_wraps), T(every_chip_and_stepping),
 	T(workarounds_in_force), T(random_run), T(close_across_sleep), T(batch_ranges), T(odd_states_at_start_and_wake), T(nothing_left_after_hang_or_wake),
 	T(a_successor_gets_nothing), T(a_failed_map_keeps_nothing), T(unknown_revisions), T(a_hostile_client_cannot_forge_status),
+	T(own_registers_are_a_clients_own), T(info_follows_the_fuses), T(info_timestamp_moves),
 };
 
 }  // namespace

@@ -50,6 +50,11 @@ struct G9;                              // the core, opaque
 struct G9Client;                        // opaque
 struct G9Batch { uint64_t va; uint32_t bytes; };        // 8 byte aligned; ends itself
 struct G9Stats { uint64_t jobs, switches, hangs, resets, tlbs, statusEntries; };
+struct G9Info {
+	uint32_t sliceMask, subsliceMask, eus;              // as the fuses say; subslices are the same in every slice; eus: enabled ones in all
+	uint64_t timestampHz;                               // of the render engine's timestamp; 0: not known
+	uint64_t timestamp;                                 // that timestamp now; 0 while asleep or lost
+};
 
 G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err);   // nullptr: err says why, and the chip is as good as untouched
 // Engine off, our global entries cleared, all memory given back; h is gone. If the chip doesn't answer: G9_ELOST, the memory it might still
@@ -60,6 +65,7 @@ bool g9Idle(const G9 *h);
 bool g9Lost(const G9 *h);
 void g9SetLimit(G9 *h, uint64_t ns);                    // how long one job may run. 2 s unless set
 void g9GetStats(const G9 *h, G9Stats *out);
+void g9GetInfo(G9 *h, G9Info *out);                     // reads registers: under the lock like the rest
 
 G9Client *g9Open(G9 *h, int *err);
 void g9Leave(G9 *h, G9Client *c);                       // takes nothing more; waiting jobs never run; what runs is ended after 200 ms. Returns at once
