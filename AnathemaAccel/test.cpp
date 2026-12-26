@@ -28,6 +28,11 @@ int main()
 	assert(anaPipeOpenLooksForLayer(4, true, false));
 	assert(!anaPipeOpenLooksForLayer(4, true, true) && !anaPipeOpenLooksForLayer(4, false, false));
 	assert(!anaPipeOpenLooksForLayer(0, true, false) && !anaPipeOpenLooksForLayer(2, true, false));
+	// an Intel chip only with its driver's mark, and the mark means nothing on another maker's card
+	assert(anaGen9Desktop(0x3e928086, true) && !anaGen9Desktop(0x3e928086, false));
+	assert(!anaGen9Desktop(0x10501af4, true) && !anaGen9Desktop(0x1f0210de, true));
+	assert(anaGen9Takes(true, true, false, 0) && anaGen9Takes(true, true, true, 2));
+	assert(!anaGen9Takes(true, false, false, 0) && !anaGen9Takes(true, true, true, 0) && !anaGen9Takes(false, true, false, 0));
 	puts("metal policy: ok");
 	return 0;
 }
