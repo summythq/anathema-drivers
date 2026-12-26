@@ -7,7 +7,7 @@ using namespace g9sim;
 namespace {
 
 int failures = 0, mistake = 0;
-bool tlbRegOnly = false, slowSave = false, measured = false;
+bool tlbRegOnly = false, slowSave = false, measured = false, tables = false;
 bool M(int n) { return mistake == n; }
 
 struct Hand {
@@ -20,7 +20,8 @@ struct Hand {
 	Buf batch, data, spill;
 	static constexpr uint64_t VA = 0x10000;        // batch, data at +1000h
 
-	Hand() : o(c.ops), next(c.cfg.border + 16) { c.tlbRegOnly = tlbRegOnly; c.slowSave = slowSave; if (measured) c.asMeasured(); }
+	// the tables are left alone unless a check is about them: this sequence doesn't set them
+	Hand() : o(c.ops), next(c.cfg.border + 16) { c.cfg.keepCacheTables = !(mistake == 54 || mistake == 57) && !tables; c.tlbRegOnly = tlbRegOnly; c.slowSave = slowSave; if (measured) c.asMeasured(); }
 	uint32_t rd(uint32_t r) { return o.rd(o.ctx, r); }
 	void wr(uint32_t r, uint32_t v) { o.wr(o.ctx, r, v); }
 	void wait(uint32_t us) { o.delay(o.ctx, us); }
@@ -30,6 +31,11 @@ struct Hand {
 		for (uint32_t i = 0; i < mapped; i++) o.wrPte(o.ctx, next + i, m.bus[i] | 1);
 		next += pages + 1;
 		return at;
+	}
+	void setTables() {
+		for (uint32_t n = 0; n < 62; n++) wr(0xc800 + 4 * n, n == 1 ? 0x38 : n == 2 ? 0x3b : 0x01);
+		for (uint32_t n = 0; n < 31; n++) wr(0xb020 + 4 * n, n == 0 ? 0x00300010 : n == 1 ? 0x00100030 : 0x00100010);
+		wr(0xb09c, 0x00000010);                        // entry 63 keeps its default
 	}
 	void readOnly() { ((uint64_t *)pt[3].cpu)[VA / PAGE + 1] &= ~2ull; }
 	void wake() {
@@ -122,6 +128,7 @@ struct Hand {
 	uint32_t done() { return ((uint32_t *)hws.cpu)[0x40]; }
 	void run() {
 		start();
+		if (M(57)) setTables();
 		job(a, 1);
 		elsp(&a, nullptr);
 		if (M(45) || M(46)) {                          // the batch is done, the engine is still saving
@@ -197,6 +204,9 @@ struct Hand {
 		if (M(43)) { reset(); wr(0x20d0, 0x00010000); wr(0x941c, 2); }
 		if (M(44)) { reset(); wr(0x941c, 2); wait(50); wr(0x941c, 2); }
 		if (M(47) || M(48)) stop();
+		if (M(55)) wr(0xc8f8, 1);
+		if (M(56)) wr(0xc800, 1);
+		if (M(57)) { wr(0xb020, 0x00300011); job(a, 4); elsp(&a, nullptr); wait(1000); }
 		if (M(52)) wr(0x24d4, 0x7014);
 		if (M(53)) wr(0x24d0, 0x7304);
 		if (M(51)) { wait(1000); wr(0x20d0, 0x00010001); wait(20); wr(0x941c, 2); }
@@ -257,6 +267,10 @@ const struct { int n; const char *name, *expect; } mistakes[] = {
 	{ 51, "busy engine reset without stopping", "busy engine" },
 	{ 52, "7014h opened in another slot than 0", "in slot 1" },
 	{ 53, "7304h opened in slot 0", "FORCE_TO_NONPRIV opens" },
+	{ 54, "client batch with the cache tables as reset left them", "cache table: LLC entry 0" },
+	{ 55, "reserved cache table entry written", "reserved for the hardware" },
+	{ 56, "cache table written although it is to be left alone", "left alone" },
+	{ 57, "skip caching in a cache table", "L3 entry 0" },
 };
 
 void report(const char *name, int checks, int bad) {
@@ -355,6 +369,19 @@ int main() {
 		h.wait(1000);
 		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
 		report("model accepts 7014h opened in slot 0", 2, (h.done() != 1) + !h.c.violations.empty());
+	}
+	{
+		mistake = 0;
+		tables = true;
+		Hand h;
+		h.start();
+		h.setTables();
+		h.job(h.a, 1);
+		h.elsp(&h.a, nullptr);
+		h.wait(1000);
+		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
+		report("model accepts the cache tables of SPEC D14", 2, (h.done() != 1) + !h.c.violations.empty());
+		tables = false;
 	}
 	for (auto &m : mistakes) {
 		mistake = m.n;

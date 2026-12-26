@@ -17,7 +17,7 @@ From reading the public sources (`gen9-public`); paths are relative to it. Nothi
 WindowServer draws with Metal (our bundle, on Vulkan, on a Vulkan driver for the AnathemaGPU interface), hands a surface to the
 accelerator's display pipe, and the pipe copies it by processor into the framebuffer (`dp_show`, `GA:1169`).
 
-Conditions on the way, in order:
+Conditions on the way, in order, as the public code stands (the drafts below change 4, 7, 8, 11 and 12):
 
 | # | Condition | Where | On an Intel chip today |
 |---|---|---|---|
@@ -52,67 +52,48 @@ Also:
 
 ## What the kext publishes
 
-Always (with `anxgen9` 2 or 3, once the core runs): `AGPU_SERVICE_PROPERTY` on the service. With 3 also `AnathemaGPU3D` on the
-service and `AnathemaGen9Desktop` on the PCI device, then `registerService` on the PCI device so that personalities waiting for the
-mark match. The log says how many ms after the boot that was. Taking the chip away: refuse WindowServer's opens, set
-`AnathemaMetalOff` = true (read by `GA:165`, which stops the pipes) and `AnathemaMetal` = false, drop the two marks, remove
-`MetalPluginName`, `MetalPluginClassName` and `IOAccelDisplayPipeCapabilities` from `AnathemaGA` under the device, and kill
-WindowServer (not after "no Vulkan", below).
+Always (with `anxgen9` 2 or 3, once the core runs): `AGPU_SERVICE_PROPERTY` on the service. With 3 the PCI device carries
+`AnathemaGen9Offer` = "pending" from the kext's start and then "offered" or "refused" (also after an offer is taken back).
+AnathemaFB, on a Gen9 chip, holds the window server's open of the screen while it is pending (10 s at most, once).
 
-**"No Vulkan".** The Metal layer, in WindowServer or a root program, finding no usable Vulkan device opens `AnathemaGen9` with
-user client type `0x6e6f566b` ('noVk'). For users 0 and 88 only, and only while the chip is offered to the desktop: the chip is
+The offer is made only if AnathemaFB has started on the same PCI device and `anametal` isn't 0 (SPEC D15), and the window server's
+open is refused if the framebuffer isn't there. Offering: `AnathemaGPU3D` on the service; `AnathemaVRAMBytes` (a quarter of
+memory) and `AnathemaGen9Desktop` on the PCI device; `registerService`; then "offered". The log says how many ms after the boot.
+Taking the chip away: refuse opens, set `AnathemaMetalOff` = true (read by `GA:165`, which stops the pipes) and `AnathemaMetal` =
+false, drop the marks, remove `MetalPluginName`, `MetalPluginClassName` and `IOAccelDisplayPipeCapabilities` from `AnathemaGA`
+under the device, and kill WindowServer (not after "no Vulkan").
+
+**"A frame on the screen".** AnathemaFB's `opFlush`, which the display pipe calls after each frame it has copied to the screen,
+counts on Gen9 into `AnathemaFramesShown` on the PCI device. That alone is a "picture" for the safe start: a finished job is not.
+
+**"No Vulkan".** WindowServer's Metal gate, finding no usable Vulkan device (none, no 1.3, or one without the features of
+`vkneed.h`), opens `AnathemaGen9` with user client type `0x6e6f566b` ('noVk'). For WindowServer only, and only while the chip is
+offered to the desktop: the chip is
 taken away before the answer, the first caller gets `kIOReturnOffline` (WindowServer exits on that by itself and comes back on the
 processor), every other call gets `kIOReturnNotReady`, so nothing loops. No client is ever made. It counts as a failed start.
 
 ## Changes to shared files
 
-1 to 4 are draft changes to the shared files, as proposed here (not on main, not seen by this kext's tests). Without them the
-desktop stays on the processor, which is safe. The former wish 5 is replaced by "no Vulkan" above, whose Metal side is on a draft
-branch too. 6 is still a wish.
+Drafts, in the coordinator's copies (not on main). They are built, and their host tests pass; `gate.m` and `vk.mm` are only
+syntax checked. Without them the desktop stays on the processor.
 
-1. `AnathemaAccel/Info.plist`: two more personalities, copies of `AnathemaAccelVirtio` and `AnathemaAGDCVirtio` with
-   ```
-   +<key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
-   +<key>IOPCIMatch</key><string>0x00008086&amp;0x0000ffff</string>
-   +<key>IOPropertyExistsMatch</key><string>AnathemaGen9Desktop</string>
-   ```
-   The mark keeps an accelerator away until the start note allowed the chip. `OSBundleLibraries` needs nothing new.
-2. `GA:332`, `338`, `352`:
-   ```
-   -	const bool path = virtio || nouveau;
-   +	const bool gen9 = (pciID & 0xffff) == 0x8086 && pci->getProperty("AnathemaGen9Desktop");
-   +	const bool path = virtio || nouveau || gen9;
-   -	... gpu3DUnder(pci, render || (virtio && !(has3DArg && anvgpu3d == 0)));
-   +	... gpu3DUnder(pci, render || gen9 || (virtio && !(has3DArg && anvgpu3d == 0)));
-   -	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || ...
-   +	st.pipes = anaPipesOn(metal, virtio || gen9, hasIop, anaiop) || ...
-   ```
-3. `FB:71`:
-   ```
-   -	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && ... }
-   +	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelGen9) && hw.pci && ... }
-   ```
-4. `FB:785` (`opScanoutMemory`): for Gen9 hand out the aperture; `getApertureRange` returns a reference of its own.
-   ```
-    	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
-   +	if (fb && out && fb->hw.kind == kFBIntelGen9) {
-   +		*out = fb->getApertureRange(kIOFBSystemAperture);
-   +		return *out ? kIOReturnSuccess : kIOReturnNoMemory;
-   +	}
-   ```
-   It also needs a second ops table with `kAnaScanoutDeviceMemory`, so that the pipe maps it write-combined (`GA` `dp_mapVRAM`).
-6. A real "first picture": `dp_show` says once per WindowServer that a frame reached the framebuffer (for instance
-   `fb->getProvider()->setProperty("AnathemaPipeShown", ++n, 32)`). Until then the kext takes "a job of WindowServer's finished"
-   for it, which does not prove that anything is on the screen.
+- `AnathemaAccel`: personalities for 8086 behind `AnathemaGen9Desktop`; Gen9 takes the display path and pipes; accelerator and AGDC
+  only with AnathemaFB started on the device (waited for 3 s), not with `anametal=0`, not after `AnathemaMetalOff` (looked at
+  again after the plugin is named).
+- `AnathemaFB`: Gen9 accepts the accelerated state, hands the aperture to the pipe (`scanoutOpsGen9`, write-combined), counts the
+  frames, and waits for the kext's answer before the window server's open.
+- `gate.m`, `vkneed.h`, `vk.mm`: the report to `AnathemaGen9`, from WindowServer alone; on such a PC a device lacking a feature
+  counts as none; the feature list is in one place. virtio-gpu and NVIDIA behave as before.
 
-Also CLIENT-WISHES 1 (a lost chip's pages): the kext built from the unchanged client still gives them back.
+Not changed: frames are copied without waiting for the vertical blank (tearing). Still open: CLIENT-WISHES 1 (a lost chip's
+pages): the kext built from the unchanged client still gives them back.
 
 ## The safe start (D6 to D8, `start_record.h`)
 
 The note `/private/var/db/anathema-gen9.state` (48 bytes: magic, version, build, start counter, state, failures, flags, CRC-32) is
 "trying" on the drive before the first register is written, in every mode. It stops being "trying" when the proofs fail with the PC
 still going ("refused": with 3 the same build does not run them again; 1 and 2 do), when nothing more is done with the chip
-(mode 1, VT-d), when the use stayed 2 minutes (a picture with 3, the running core with 2), or at a clean shutdown with nothing
+(mode 1, VT-d), when the use stayed 2 minutes (a frame on the screen with 3, the running core with 2 or with 3 without our framebuffer), or at a clean shutdown with nothing
 against it. A start that finds "trying" leaves the chip alone and counts it. One clean start later it tries again, since one power
 cut may be nobody's fault; after two in a row the build stays off. A damaged note costs one start. Another build, or deleting the
 file, starts fresh. The log says why the chip was left alone and how to try again. `flags` is zero today and kept while the build
@@ -120,12 +101,14 @@ is the same, for D9's confirmation.
 
 ## How it fails
 
-| What | What happens now (with the wishes applied) | Black screen left? |
+| What | What happens now (with the draft changes) | Black screen left? |
 |---|---|---|
 | Chip lost | Work ends with an error; kext takes the chip away and restarts WindowServer on the processor; note "trying" | No, if MMIO of the render engine alone is dead: the display engine keeps scanning. A dead whole device: only a real PC shows |
-| WindowServer asks, no job finishes in 3 min | Taken away, restarted | Black for up to 3 min |
-| Jobs finish, screen black or garbage | Nothing can tell. A hard power off within 2 min of the picture leaves "trying" | **Yes if the user waits longer**: the note turns good and every start is black until `anxgen9=0` |
-| A frame never comes (pipe) | The family's watchdog waits for the transaction interrupt; the poll has no limit of its own (`GA:1393`). If jobs still finish, this is the row above | Possibly; real PC only |
+| WindowServer asks, no frame reaches the screen in 3 min | Taken away, restarted | Black for up to 3 min |
+| IONDRV has the screen (no `anfb=1`), or `anametal=0` | No offer, no accelerator, no AGDC | No |
+| `anametal=1` or `2` and no usable Vulkan | The gate does not look for a device in these modes, so nothing is reported. If WindowServer opened the chip, taken after 3 min | Possible, under a tester's boot-arg |
+| Frames are copied, but black or garbage | Nothing can tell. A hard power off within 2 min of the picture leaves "trying" | **Yes if the user waits longer**: the note turns good and every start is black until `anxgen9=0` |
+| A frame never comes (pipe) | The family's watchdog waits for the transaction interrupt; the poll has no limit of its own (`GA:1393`). Without a copied frame the row of 3 min applies | Possibly; real PC only |
 | Kext missing or not loaded | No marks, no accelerator: processor | No |
 | Proofs or `g9Start` fail, VT-d on | No service, no marks; the note says so | No |
 | The chip hangs the PC from the first register write on | "trying": the next start does not touch it | No |

@@ -10,7 +10,7 @@ namespace g9start {
 struct Host {
 	void *ctx;
 	bool (*isWindowServer)(void *ctx, int pid);	// alive and it
-	void (*watch)(void *ctx, int pid);		// count its finished jobs from now
+	void (*watch)(void *ctx);			// count the frames that reach the screen from now
 	uint32_t (*watched)(void *ctx);
 	void (*offer)(void *ctx);
 	void (*takeAway)(void *ctx, const char *why);

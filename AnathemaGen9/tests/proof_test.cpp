@@ -114,11 +114,11 @@ void goodChip(const char *kind) {
 	chip.slowSave = !strcmp(kind, "slow");
 	if (measured) chip.asMeasured();
 	Result r = prove(chip);
-	check(r.good && r.passed == 13, "all thirteen proofs pass");
+	check(r.good && r.passed == 14, "all fourteen proofs pass");
 	for (const char *name : { "start", "a store by a batch", "16 batches in one job", "two clients, neither sees the other's memory",
 	                          "a read-only page stays unchanged", "100 turns", "the ring wraps", "other memory at the same address",
 	                          "an endless batch is ended, the other client goes on", "a client's own registers", "sleep and wake", "stop",
-	                          "start again" }) {
+	                          "the cache tables", "start again" }) {
 		bool ran = false;
 		for (auto &l : lines) ran |= l.rfind("ok ", 0) == 0 && l.size() >= strlen(name) && !l.compare(l.size() - strlen(name), std::string::npos, name);
 		if (!ran) { bad++; printf("FAIL  the proof \"%s\" did not run\n", name); }
@@ -185,6 +185,16 @@ int main(int argc, char **argv) {
 		scribble = true;
 		mute("a canary page is written", [](Chip &) {});
 		scribble = false;
+		breaks("a cache table entry that does not hold", "running: the cache tables", [](Chip &c) { c.stuckReg = 0xc808; }, "the cache tables");
+		{
+			Config c;
+			c.keepCacheTables = true;
+			Chip chip(c);
+			Result r = prove(chip);
+			bool ok = r.good && r.passed == 14 && chip.violations.empty();
+			check(ok, "the proofs with the cache tables left alone");
+			printf("%s  proofs with the cache tables left alone\n", ok ? "ok" : "FAIL");
+		}
 		clock("a 24 MHz crystal", 0x6, 0, 0);
 		clock("the divide logic at 12.5 MHz", 0x1, 11 | 1 << 12, 0);
 		clock("clock registers that read all ones", 0xffffffff, 0, 0);

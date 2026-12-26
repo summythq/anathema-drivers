@@ -146,7 +146,7 @@ struct G9 {
 	uint16_t step;
 	uint32_t base;					// first entry of our window
 	bool lost, asleep, draining, exposed;		// exposed: the chip has been given addresses of our memory
-	bool idleSeen;
+	bool idleSeen, keepTables;
 	G9Mem scratch, hwsp, wa, empty;			// empty: page tables of the contexts that have none
 	Context golden, kernel;
 	G9Client *clients[G9_CLIENTS];
@@ -443,6 +443,9 @@ void statusReset(G9 *h) {
 	h->csbRead = CSB_ENTRIES - 1;
 }
 
+// entry 62 is ours, 63 is the hardware's and keeps what the chip has (both in one register)
+uint32_t mocsL3LastValue(G9 *h) { return (rd(h, MOCS_L3_LAST) & 0xFFFF0000) | mocsL3(62); }
+
 // everything outside the context images, after a reset
 bool engineUp(G9 *h) {
 	uint32_t fuse = rd(h, FUSE2);
@@ -473,6 +476,12 @@ bool engineUp(G9 *h) {
 	for (uint32_t i = 0; i < 12; i++) wr(h, FORCE_TO_NONPRIV + 4 * i, i ? NOPID : CLIENT_CHICKEN);
 	for (uint32_t i = 0; i < 5; i++)				// what a client may have left and no image holds
 		if (h->loose[i] != 0xFFFFFFFF) wr(h, LOOSE_REGS[i], h->loose[i]);
+	// the cache tables: images carry them and every restore loads them, so this only covers what runs without one (the first context)
+	if (!h->keepTables) {
+		for (uint32_t i = 0; i < MOCS_LLC_SET; i++) wr(h, MOCS_LLC + 4 * i, mocsLlc(i));
+		for (uint32_t i = 0; i < MOCS_L3_REGS - 1; i++) wr(h, MOCS_L3 + 4 * i, mocsL3Reg(i));
+		wr(h, MOCS_L3_LAST, mocsL3LastValue(h));
+	}
 	wr(h, HWSTAM, 0xFFFFFFFF);
 	wr(h, IMR, 0xFFFFFFFF);
 	wr(h, EMR, 0xFFFFFFFF);
@@ -777,6 +786,13 @@ void buildSwitchBatch(G9 *h) {
 	flush(h, h->wa.cpu, PAGE);
 }
 
+void loadRegister(Context &x, uint32_t reg, uint32_t v) {
+	emit(x, MI_LOAD_REGISTER_IMM | 1);
+	emit(x, reg);
+	emit(x, v);
+	emit(x, 0);
+}
+
 // The first context sets the registers every image shall hold; once the chip has saved it, it is the pattern for all others
 bool makeGolden(G9 *h) {
 	freshImage(h, h->golden);
@@ -785,12 +801,13 @@ bool makeGolden(G9 *h) {
 	uint32_t head = ringBegin(x);
 	pipeControl(x, PC_CS_STALL | PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH);
 	for (const Wa &w : CONTEXT_WA)
-		if ((w.chips & (1u << h->chip->family)) && h->step >= w.from && h->step < w.until) {
-			emit(x, MI_LOAD_REGISTER_IMM | 1);
-			emit(x, w.reg);
-			emit(x, w.set);
-			emit(x, 0);
-		}
+		if ((w.chips & (1u << h->chip->family)) && h->step >= w.from && h->step < w.until) loadRegister(x, w.reg, w.set);
+	// registers of the image are written by commands of a context (skl-vol07 p.56)
+	if (!h->keepTables) {
+		for (uint32_t i = 0; i < MOCS_LLC_SET; i++) loadRegister(x, MOCS_LLC + 4 * i, mocsLlc(i));
+		for (uint32_t i = 0; i < MOCS_L3_REGS - 1; i++) loadRegister(x, MOCS_L3 + 4 * i, mocsL3Reg(i));
+		loadRegister(x, MOCS_L3_LAST, mocsL3LastValue(h));
+	}
 	fence(h, x, 1);
 	uint64_t first = arm(h, x, head, h->empty.bus[0], CTX_CONTROL_FIRST, false);
 	launch(h, first, CTX_CONTROL_FIRST);
@@ -888,6 +905,7 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 	h->chip = chip;
 	h->step = stepping(chip->family, cfg->revision);
 	h->base = uint32_t(base);
+	h->keepTables = cfg->keepCacheTables;
 	h->limit = NS_LIMIT;
 	for (uint32_t &v : h->loose) v = 0xFFFFFFFF;		// not read yet
 	bool ok = dma(h, 1, &h->scratch) && dma(h, 1, &h->hwsp) && dma(h, 1, &h->wa) && dma(h, 1, &h->empty) &&

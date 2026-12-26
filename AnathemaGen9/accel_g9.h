@@ -25,18 +25,6 @@ void accel_g9_kick(void);
 bool accel_g9_sleep(void);
 bool accel_g9_wake(void);
 
-// For the safe start (start_record.h): has one program's work been finished? who: the calling thread's program (a pid, never 0),
-// asked when a connection gets its address space. watch starts counting anew for that program's connections.
-void accel_g9_who(int (*who)(void));
-void accel_g9_watch(int pid);
-uint32_t accel_g9_watched(void);			// jobs of its that the chip finished, as far as told
-
-// For the safe start (start_record.h): has one program's work been finished? who: the calling thread's program (a pid, never 0),
-// asked when a connection gets its address space. watch starts counting anew for that program's connections.
-void accel_g9_who(int (*who)(void));
-void accel_g9_watch(int pid);
-uint32_t accel_g9_watched(void);			// jobs of its that the chip finished, as far as told
-
 // How long a call of a program waits before its connection is given up (ns); 0 leaves the value. For tests
 void accel_g9_limits(uint64_t unmap, uint64_t push, uint64_t killed);
 

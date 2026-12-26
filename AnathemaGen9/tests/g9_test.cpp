@@ -1254,6 +1254,63 @@ void info_timestamp_moves() {
 	}
 }
 
+// SPEC D14. The model checks both tables at every client batch; here: a client can't write them, every context reads the same, the
+// first one after a hang and after a wake too, and with keepCacheTables they stay as a reset left them
+void cache_tables() {
+	for (int keep = 0; keep < 2; keep++) {
+		Config c = kindConfig();
+		c.keepCacheTables = keep;
+		Env e(c);
+		if (!e.start()) return;
+		limit(e, 20);
+		auto at = [](uint32_t i) { return i < 64 ? 0xc800 + 4 * i : 0xb020 + 4 * (i - 64); };
+		auto look = [&](Cl &a) {
+			Cmds k;
+			for (uint32_t i = 0; i < 96; i++) k.srm(at(i), DATA + 4 * i);
+			k.end();
+			CHECK(a.run(k) && a.wait());
+			return std::vector<uint32_t>(a.pages[DATA].cpu, a.pages[DATA].cpu + 96);
+		};
+		auto fresh = [&] {
+			Cl n(e);
+			n.map(DATA);
+			std::vector<uint32_t> v = look(n);
+			CHECK(n.close() == G9_OK);
+			return v;
+		};
+		Cl a(e);
+		a.map(DATA);
+		std::vector<uint32_t> want = look(a);
+		if (keep)
+			for (uint32_t n = 0; n < 64; n++) CHECK(want[n] == Chip::llcDefault(n));
+		Cmds w;
+		for (uint32_t i = 0; i < 96; i++) w.lri(at(i), 0x5a5a5a5a);
+		w.end();
+		uint64_t dropped = e.chip.count("dropped-privileged");
+		CHECK(a.run(w) && a.wait());
+		CHECK(e.chip.count("dropped-privileged") == dropped + 96);
+		CHECK(look(a) == want);
+		CHECK(fresh() == want);
+		{
+			Cl h(e);
+			h.map(DATA);
+			CHECK(h.submit({ h.loop() }) == G9_OK);
+			CHECK(pumpUntilDead(h));
+			CHECK(h.close() == G9_OK);
+		}
+		CHECK(fresh() == want);
+		CHECK(look(a) == want);
+		e.chip.call();
+		CHECK(g9Sleep(e.h));
+		e.chip.powerLoss();
+		e.chip.call();
+		CHECK(g9Wake(e.h));
+		CHECK(fresh() == want);
+		CHECK(look(a) == want);
+		if (bad) { printf("  keepCacheTables %d\n", keep); return; }
+	}
+}
+
 #define T(f) { #f, f }
 const struct { const char *name; void (*fn)(); } tests[] = {
 	T(probe_table), T(unknown_chip_untouched), T(start_stop_nothing_left), T(one_job), T(room_514_batches), T(ring_wraps),
@@ -1264,7 +1321,7 @@ const struct { const char *name; void (*fn)(); } tests[] = {
 	T(reset_never_completes), T(chip_vanishes), T(sleep_and_wake), T(status_buffer_wraps), T(every_chip_and_stepping),
 	T(workarounds_in_force), T(random_run), T(close_across_sleep), T(batch_ranges), T(odd_states_at_start_and_wake), T(nothing_left_after_hang_or_wake),
 	T(a_successor_gets_nothing), T(a_failed_map_keeps_nothing), T(unknown_revisions), T(a_hostile_client_cannot_forge_status),
-	T(own_registers_are_a_clients_own), T(info_follows_the_fuses), T(info_timestamp_moves),
+	T(own_registers_are_a_clients_own), T(info_follows_the_fuses), T(info_timestamp_moves), T(cache_tables),
 };
 
 }  // namespace

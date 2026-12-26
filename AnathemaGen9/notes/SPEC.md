@@ -77,3 +77,11 @@ Where FACTS.md marks something as only what another driver does ([D]), the manua
 - D12: when a connection has lost its device, every wait on a point of its channels ends, and the program can tell loss from success.
 - D13: the second GDRST write (FACTS L6 step 8) stays, although `ready` has dropped by then: the real chip took it twice in every reset of the first
   report without harm, and the source gives a reason for it (engine state still changing after the first).
+- D14, cache tables: programs name an entry of the chip's cacheability tables (MOCS) in their state, and Mesa's driver, which we use, relies on
+  three of them on this generation: 0 is uncached everywhere; 1 lets the page table decide about the last level cache, 2 is write-back in it;
+  1 and 2 both use the last level cache (and eLLC where there is one) as target, the longest age, and write-back in L3. The core sets the whole
+  of both tables (every entry that isn't 1 or 2 like 0, but entries that the
+  manual reserves for the hardware stay as they are), wherever a reset or a new context would lose them. Which bits that is: from the
+  manuals. A field of G9Config leaves the tables alone, for measuring the difference only.
+- D15, desktop: the chip is offered only if our own framebuffer driver has this chip's screen; that is checked again when the window server
+  opens the chip. Only the window server itself may report that it has no usable Vulkan device; root programs may not.

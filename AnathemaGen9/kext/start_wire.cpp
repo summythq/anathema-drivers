@@ -77,7 +77,7 @@ bool wireStep(Wire *w, const Host &h, int pid, uint64_t now, bool chipLost, bool
 		if (m->asked && pid != w->wsPid) apply(w, h, died(m));
 		const bool anew = !m->asked || pid != w->wsPid;
 		w->wsPid = pid;
-		if (anew) h.watch(h.ctx, pid);
+		if (anew) h.watch(h.ctx);
 		apply(w, h, asked(m));
 	}
 	if (chipLost) apply(w, h, lost(m));

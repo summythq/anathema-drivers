@@ -108,12 +108,12 @@ struct Pc {
 	Wire w{};
 	Host h;
 	int alive = 0, offers = 0, takes = 0, kills = 0, watching = 0;
-	uint32_t jobs = 0;
+	uint32_t jobs = 0;	// frames on the screen since watch
 	bool touch = false;
 	explicit Pc(uint32_t mode = 3)
 	{
 		h = Host{this, [](void *c, int pid) { return pid == static_cast<Pc *>(c)->alive; },
-		         [](void *c, int pid) { static_cast<Pc *>(c)->watching = pid; static_cast<Pc *>(c)->jobs = 0; },
+		         [](void *c) { static_cast<Pc *>(c)->watching++; static_cast<Pc *>(c)->jobs = 0; },
 		         [](void *c) { return static_cast<Pc *>(c)->jobs; }, [](void *c) { static_cast<Pc *>(c)->offers++; },
 		         [](void *c, const char *) { static_cast<Pc *>(c)->takes++; },
 		         [](void *c, int pid) { static_cast<Pc *>(c)->kills++; static_cast<Pc *>(c)->alive = 0; (void)pid; }};
@@ -175,7 +175,7 @@ int main()
 		pc.proofs(true, USE_DESKTOP);
 		CHECK(pc.offers == 1);
 		pc.ask(100);
-		CHECK(pc.watching == 100 && !pc.w.machine.picture);
+		CHECK(pc.watching == 1 && !pc.w.machine.picture);
 		pc.jobs = 1;
 		pc.step();
 		CHECK(pc.w.machine.picture);
@@ -245,6 +245,16 @@ int main()
 		CHECK(pc.takes == 1 && !mayOpen(&pc.w.machine) && onDisk().state == TRYING);
 		pc.ask(300);		// one that had its pipes open already
 		CHECK(pc.kills == 1);
+	});
+	// jobs finish and no frame reaches the screen: never settled, taken after the limit
+	fresh();
+	start("no frame", [] {
+		Pc pc;
+		CHECK(pc.boot());
+		pc.proofs(true, USE_DESKTOP);
+		pc.ask(100);
+		for (int i = 0; i < 4; i++) pc.later(60);
+		CHECK(pc.takes == 1 && pc.kills == 1 && onDisk().state == TRYING);
 	});
 	fresh();
 	start("no Vulkan", [] {

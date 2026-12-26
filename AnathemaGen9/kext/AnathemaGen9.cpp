@@ -236,9 +236,10 @@ void opLog(void *, const char *fmt, ...)
 }
 
 constexpr uid_t WINDOWSERVER_UID = 88;
+// on the PCI device with anxgen9=3, for AnathemaFB, whose open of the screen waits while it is pending
+const char OFFER_KEY[] = "AnathemaGen9Offer";
 // what the Metal layer opens when it finds no usable Vulkan device ('noVk'); no client comes of it
 constexpr UInt32 NO_VULKAN_TYPE = 0x6e6f566b;
-int callerPid() { return proc_selfpid(); }
 // what bringUp() came to: the proofs or g9Start failed; nothing further is done with the chip; the core runs
 enum Brought { FAILED_PROOFS, NO_SERVICE, RUNS };
 bool isWindowServer(int pid)
@@ -274,11 +275,17 @@ class AnathemaGen9 : public NVCleanGPU {
 	uint32_t offered;			// the window server may open
 	uint32_t askedPid;			// one that tried to, not yet seen by the worker
 	uint32_t noVk;				// the Metal layer found no Vulkan device
+	uint32_t pending;			// OFFER_KEY says "pending"
+	uint64_t framesAt;			// the worker's: frames shown when the watch began
 	uint32_t downWant, downDone;		// shutting down
 	// the worker's alone:
 	g9start::Wire wire;
 
 	g9start::Host host();
+	void answer(const char *what);
+	bool ownScreen();
+	bool waitForScreen();
+	uint64_t frames();
 	void offer();
 	void takeAway(const char *why);
 
@@ -341,9 +348,14 @@ bool AnathemaGen9::start(IOService *provider)
 	PMinit();
 	dev->joinPMtree(this);
 	registerPowerDriver(this, const_cast<IOPMPowerState *>(states), 2);
+	if (mode == 3) {
+		pending = 1;
+		dev->setProperty(OFFER_KEY, "pending");
+	}
 	retain();		// the worker's
 	if (mk_thread_start(worker, this)) {
 		release();
+		answer("refused");
 		PMstop();
 		OSSafeReleaseNULL(bar);
 		IOService::stop(provider);
@@ -381,7 +393,6 @@ void AnathemaGen9::power()
 
 void AnathemaGen9::work()
 {
-	accel_g9_who(callerPid);
 	// with 3 the window server's first start is what counts (SPEC D8); else the system comes up first
 	const uint64_t due = mk_now_ns() + (mode == 3 ? 0 : 20000000000ull);
 	const g9start::Host h = host();
@@ -398,10 +409,17 @@ void AnathemaGen9::work()
 		const bool none = __atomic_exchange_n(&noVk, 0, __ATOMIC_ACQ_REL);
 		if (!asleep && g9start::wireStep(&wire, h, (int)pid, mk_now_ns(), attached && !nvc_accel_ready(), none)) {
 			const Brought b = bringUp();
-			g9start::wireProofs(&wire, h, b != FAILED_PROOFS,
-			                    b != RUNS ? g9start::USE_NONE : mode == 3 ? g9start::USE_DESKTOP : g9start::USE_ROOT, mk_now_ns());
+			const bool screen = b == RUNS && mode == 3 && waitForScreen();
+			if (b == RUNS && mode == 3 && !screen)
+				mk_log("the window server draws on the processor: AnathemaFB doesn't drive this chip's screen (anfb=1), or anametal=0");
+			g9start::wireProofs(&wire, h, b != FAILED_PROOFS, b != RUNS ? g9start::USE_NONE : g9start::useFor(mode, screen),
+			                    mk_now_ns());
 			continue;
 		}
+		// every way that can't end in an offer any more: AnathemaFB need not wait
+		if (begun && (wire.stage == 0 || (wire.stage == 2 && (wire.machine.phase == g9start::OFF ||
+		                                                      (g9start::running(&wire.machine) && !wire.machine.desktop)))))
+			answer("refused");
 		if (__atomic_load_n(&downWant, __ATOMIC_ACQUIRE) && !__atomic_load_n(&downDone, __ATOMIC_ACQUIRE)) {
 			g9start::wireShutdown(&wire, h);
 			__atomic_store_n(&downDone, 1, __ATOMIC_RELEASE);
@@ -409,6 +427,7 @@ void AnathemaGen9::work()
 		// while the note is under way the answer is wanted soon
 		accel_g9_idle(busy || wire.stage == 1 || wire.machine.phase == g9start::ARMING);
 	}
+	answer("refused");
 	if (attached && accel_g9_detach() != G9_OK) mk_log("the chip is lost: its memory is kept");
 	power();
 }
@@ -490,21 +509,62 @@ g9start::Host AnathemaGen9::host()
 	return g9start::Host{
 		this,
 		[](void *, int pid) { return isWindowServer(pid); },
-		[](void *, int pid) { accel_g9_watch(pid); },
-		[](void *) { return accel_g9_watched(); },
+		[](void *c) { AnathemaGen9 *me = static_cast<AnathemaGen9 *>(c); me->framesAt = me->frames(); },
+		// AnathemaFB counts each frame the display pipe copied to the screen: only that is a picture
+		[](void *c) -> uint32_t { AnathemaGen9 *me = static_cast<AnathemaGen9 *>(c); return me->frames() > me->framesAt; },
 		[](void *c) { static_cast<AnathemaGen9 *>(c)->offer(); },
 		[](void *c, const char *why) { static_cast<AnathemaGen9 *>(c)->takeAway(why); },
 		[](void *, int pid) { proc_signal(pid, SIGKILL); },
 	};
 }
 
+// the pending answer, once; "refused" also after an offer is taken back
+void AnathemaGen9::answer(const char *what)
+{
+	if (__atomic_exchange_n(&pending, 0, __ATOMIC_ACQ_REL)) dev->setProperty(OFFER_KEY, what);
+}
+
+// SPEC D15: AnathemaFB has started on this device (its start publishes "AnathemaFBModes")
+bool AnathemaGen9::ownScreen()
+{
+	bool found = false;
+	if (OSIterator *it = dev->getChildIterator(gIOServicePlane)) {
+		while (OSObject *o = it->getNextObject())
+			if (IOService *s = OSDynamicCast(IOService, o))
+				found = found || (s->metaCast("AnathemaFB") && s->getProperty("AnathemaFBModes"));
+		it->release();
+	}
+	return found;
+}
+
+// on the worker, before the offer; bounded
+bool AnathemaGen9::waitForScreen()
+{
+	uint32_t metal = 0;
+	if (PE_parse_boot_argn("anametal", &metal, sizeof(metal)) && !metal) return false;
+	for (int i = 0; i < 50 && !ownScreen(); i++) IOSleep(100);
+	return ownScreen();
+}
+
+uint64_t AnathemaGen9::frames()
+{
+	OSObject *o = dev->copyProperty("AnathemaFramesShown");
+	OSNumber *n = OSDynamicCast(OSNumber, o);
+	const uint64_t v = n ? n->unsigned64BitValue() : 0;
+	OSSafeReleaseNULL(o);
+	return v;
+}
+
 // the registry is how the desktop learns of the chip: AnathemaAccel's personality for it waits for the mark on the PCI device
 void AnathemaGen9::offer()
 {
 	setProperty("AnathemaGPU3D", true);
+	// what AnathemaGA reports as video memory: a quarter of the machine's, as much as one program may take
+	dev->setProperty("AnathemaVRAMBytes", mk_memory_size() / 4, 64);
 	dev->setProperty("AnathemaGen9Desktop", true);
 	__atomic_store_n(&offered, 1, __ATOMIC_RELEASE);
 	dev->registerService();
+	answer("offered");		// after registerService: an open that waited now finds matching under way
 	// for a real PC: was this before the window server started?
 	mk_log("the window server may use the chip, %llu ms after the boot", (unsigned long long)(mk_now_ns() / 1000000));
 }
@@ -515,6 +575,7 @@ void AnathemaGen9::takeAway(const char *why)
 {
 	__atomic_store_n(&offered, 0, __ATOMIC_RELEASE);
 	dev->setProperty("AnathemaMetalOff", true);
+	dev->setProperty(OFFER_KEY, "refused");
 	dev->setProperty("AnathemaMetal", false);
 	dev->removeProperty("AnathemaGen9Desktop");
 	removeProperty("AnathemaGPU3D");
@@ -548,7 +609,8 @@ IOReturn AnathemaGen9::newUserClient(task_t owningTask, void *securityID, UInt32
 {
 	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
 	if (type == NO_VULKAN_TYPE) {
-		if (uid != 0 && uid != WINDOWSERVER_UID) return kIOReturnNotPrivileged;
+		// the window server alone speaks for the desktop (SPEC D15)
+		if (uid != WINDOWSERVER_UID || !isWindowServer(proc_selfpid())) return kIOReturnNotPrivileged;
 		// kIOReturnOffline to one caller only: the window server restarts itself on it, and must not do so again and again
 		uint32_t was = 1;
 		if (!__atomic_compare_exchange_n(&offered, &was, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
@@ -564,7 +626,7 @@ IOReturn AnathemaGen9::newUserClient(task_t owningTask, void *securityID, UInt32
 		// told also when refused: one that opened its display pipes before the chip was taken away is restarted
 		__atomic_store_n(&askedPid, (uint32_t)pid, __ATOMIC_RELEASE);
 		accel_g9_kick();
-		if (!__atomic_load_n(&offered, __ATOMIC_ACQUIRE)) return kIOReturnNotPrivileged;
+		if (!__atomic_load_n(&offered, __ATOMIC_ACQUIRE) || !ownScreen()) return kIOReturnNotPrivileged;
 	}
 	return NVCleanGPU::newUserClient(owningTask, securityID, type, properties, handler);
 }

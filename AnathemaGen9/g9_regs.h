@@ -89,6 +89,26 @@ constexpr uint32_t PC_RT_FLUSH = 1u << 12, PC_WRITE_IMM = 1u << 14, PC_TLB_INV =
 constexpr uint32_t PC_STORE_INDEX = 1u << 21, PC_GGTT = 1u << 24;
 constexpr uint32_t PC_L3_CLEAR_SLM = 1u << 27;		// reserved in the manual; FACTS L12 (WaClearSlmSpaceAtContextSwitch)
 
+// Cache tables, MOCS (SPEC D14). Both lie in the render context image (skl-vol07 p.60-63) and neither is writable from a client's batch
+// (skl-vol06 p.45-47). Programs use entries 0 (uncached), 1 (the page table decides about the last level cache) and 2 (write-back);
+// every other entry is like 0, except those the manual reserves for the hardware, which stay as the chip has them: 62 and 63 of the
+// LLC table (skl-vol05 p.156), only 63 of the L3 one (p.154).
+constexpr uint32_t MOCS_LLC = 0xC800, MOCS_LLC_ENTRIES = 64;		// one per register (skl-vol05 p.156-158, kbl-vol05 p.158-160)
+constexpr uint32_t MOCS_L3 = 0xB020, MOCS_L3_REGS = 32;			// two 16 bit entries per register (skl-vol05 p.154-155)
+constexpr uint32_t MOCS_LLC_SET = 62;					// registers written whole
+constexpr uint32_t MOCS_L3_LAST = MOCS_L3 + 4 * 31;			// entry 62 low, the reserved 63 high
+
+// LLC/eLLC control. 1:0 cacheability: 00 from the page table, 01 uncached, 11 write-back. 3:2 target: 10 LLC and eLLC, 00 for the
+// uncached ones. 5:4 age: 11 is age 3, which stays longest; 00 for the uncached ones. 6 allocate on miss: 0. 7 reverse skip and
+// 10:8 skip caching: 0 (WaDisableSkipCaching, FACTS L15). 13:11 fault mode: 000, the only one. 14 snoop: 0, "should NOT" be set on
+// client parts. 16:15 class of service: 00, as the private PAT says.
+constexpr uint32_t mocsLlc(uint32_t i) {
+	return i == 1 ? (0u << 0) | (2u << 2) | (3u << 4) : i == 2 ? (3u << 0) | (2u << 2) | (3u << 4) : (1u << 0);
+}
+// L3 control. 0 skip caching enable and 3:1 its address bits: 0 (WaDisableSkipCaching). 5:4 cacheability: 01 uncached, 11 write-back.
+constexpr uint32_t mocsL3(uint32_t i) { return i == 1 || i == 2 ? 3u << 4 : 1u << 4; }
+constexpr uint32_t mocsL3Reg(uint32_t n) { return mocsL3(2 * n) | (mocsL3(2 * n + 1) << 16); }	// the even entry in the low half
+
 // page tables: global entries are present + address (skl-vol05 p.89); per process: HW 6, FACTS L10
 constexpr uint64_t PTE_PRESENT = 1u << 0, PTE_WRITE = 1u << 1;
 constexpr uint64_t PTE_UNCACHED = (1u << 3) | (1u << 4);	// PWT, PCD: PAT entry 3

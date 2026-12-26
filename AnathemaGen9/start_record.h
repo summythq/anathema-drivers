@@ -84,6 +84,10 @@ struct Machine {
 	uint32_t waitMs, stayMs, deaths, deathMs;
 };
 
+// What a core that runs is for, by anxgen9 (1, 2, 3). ownScreen: our framebuffer drives this chip's screen and anametal isn't 0;
+// without that the desktop is not offered the chip (SPEC D15)
+inline Use useFor(uint32_t mode, bool ownScreen) { return mode < 2 ? USE_NONE : mode == 3 && ownScreen ? USE_DESKTOP : USE_ROOT; }
+
 void encode(const Note &n, uint8_t out[sizeof(Note)]);		// fills in the checksum
 bool decode(const void *p, size_t n, Note *out);
 const char *whyText(Why w);

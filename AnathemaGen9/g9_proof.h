@@ -285,6 +285,12 @@ struct Proofs {
 	uint32_t nbufs;
 	bool gone;					// the core gave the engine up
 	char why[200];
+	// The batch being written: too large for a kernel stack, and one is enough, as each is submitted before the next is begun
+	Cmds scratch;
+	Cmds &fresh() {
+		scratch.n = 0;
+		return scratch;
+	}
 
 	// ---- output
 
@@ -519,7 +525,7 @@ struct Proofs {
 	}
 	// what a client's own batch reads of its registers
 	bool registers(Cl &c, uint32_t *got) {
-		Cmds k{};
+		Cmds &k = fresh();
 		for (uint32_t i = 0; i < SEEN; i++) k.save(CTX_SEEN[i], DATA_VA + 0x800 + 4 * i);
 		k.end();
 		if (!submit(c, k) || !finished(c, "reading registers from a batch")) return false;
@@ -573,9 +579,9 @@ struct Proofs {
 	bool ownRegisters() {
 		Cl a, b;
 		if (!open(a) || !open(b)) return false;
-		Cmds before{};
+		Cmds &before = fresh();
 		if (!ownRead(b, before, 0)) return false;
-		Cmds w{};
+		Cmds &w = fresh();
 		// the pipeline is idle and flushed before L3 and cache modes change (skl-vol07 p.747-749)
 		w.pipe(PC_CS_STALL | PC_DC_FLUSH | PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_INSTR_INV | PC_TEXTURE_INV | PC_CONST_INV | PC_STATE_INV);
 		w.pipe(PC_CS_STALL | PC_DC_FLUSH);
@@ -592,8 +598,7 @@ struct Proofs {
 			}
 		}
 		if (!ownRead(a, w, 1)) return false;				// in the same job
-		Cmds later{}, other{};
-		if (!ownRead(b, other, 2) || !ownRead(a, later, 3)) return false;
+		if (!ownRead(b, fresh(), 2) || !ownRead(a, fresh(), 3)) return false;
 		for (uint32_t i = 0; i < OWN; i++) {
 			uint32_t reg = OWN_REGS[i].reg, def = ownValue(b, 0, i), seen = ownValue(b, 2, i);
 			line("note", "[D10] %04x: default %08x, written %08x, read in that job %08x, in a later one %08x, by another client %08x", reg, def,
@@ -613,11 +618,65 @@ struct Proofs {
 		line("note", "g9Wake took %llu us; force wake with the chip warm answered in %llu us", static_cast<unsigned long long>(us(t)),
 		     static_cast<unsigned long long>(trace.wakeNs / 1000));
 		earlyNote("after a sleep");
-		Cmds k{};
+		Cmds &k = fresh();
 		k.store(DATA_VA, 0x51EE9);
 		k.end();
 		if (!submit(a, k) || !finished(a, "a store after a sleep") || !expect(a.data, 0, 0x51EE9, "a store after a sleep")) return false;
 		return close(a);
+	}
+
+	// ---- the cache tables (SPEC D14)
+
+	static constexpr uint32_t TABLE_REGS = MOCS_LLC_ENTRIES + MOCS_L3_REGS;
+	static uint32_t tableReg(uint32_t i) { return i < MOCS_LLC_ENTRIES ? MOCS_LLC + 4 * i : MOCS_L3 + 4 * (i - MOCS_LLC_ENTRIES); }
+	static uint32_t tableValue(uint32_t i) { return i < MOCS_LLC_ENTRIES ? mocsLlc(i) : mocsL3Reg(i - MOCS_LLC_ENTRIES); }
+	// as the registers read now, and as a batch of this client reads them
+	bool tables(Cl &c, const char *when) {
+		for (uint32_t at = 0; at < TABLE_REGS; at += 48) {		// a batch holds that many reads
+			Cmds &k = fresh();
+			for (uint32_t i = at; i < at + 48; i++) k.save(tableReg(i), DATA_VA + 0xA00 + 4 * i);
+			k.end();
+			if (!submit(c, k) || !finished(c, "reading the cache tables from a batch")) return false;
+		}
+		for (uint32_t i = 0; i < TABLE_REGS; i++) {
+			uint32_t here = trace.rd(tableReg(i)), there = read(c.data, 0x280 + i), want = tableValue(i);
+			// what is the chip's own is only noted
+			uint32_t mask = i < MOCS_LLC_ENTRIES ? (i < MOCS_LLC_SET ? 0xFFFFFFFF : 0)
+			                                     : (tableReg(i) == MOCS_L3_LAST ? 0x0000FFFF : 0xFFFFFFFF);
+			if (cfg.keepCacheTables) continue;
+			if ((here ^ want) & mask) return fail("%s: register %04x reads %08x, written %08x", when, tableReg(i), here, want);
+			if ((there ^ want) & mask) return fail("%s: a client's context has %08x in register %04x, not %08x", when, there, tableReg(i), want);
+		}
+		line("note", "[D14] %s%s: c800 %08x %08x %08x %08x, b020 %08x %08x; a client's l3cntlreg (7034) reads in the register %08x", when,
+		     cfg.keepCacheTables ? " (left alone)" : "", read(c.data, 0x280), read(c.data, 0x281), read(c.data, 0x282), read(c.data, 0x283),
+		     read(c.data, 0x280 + MOCS_LLC_ENTRIES), read(c.data, 0x281 + MOCS_LLC_ENTRIES), trace.rd(0x7034));
+		constexpr uint32_t LLC = MOCS_LLC_SET, L3 = MOCS_LLC_ENTRIES + MOCS_L3_REGS - 1;
+		line("note", "[D14] %s, reserved entries: c800[62] %08x, [63] %08x, b09c %08x; in a client's context %08x %08x %08x", when,
+		     trace.rd(tableReg(LLC)), trace.rd(tableReg(LLC + 1)), trace.rd(tableReg(L3)), read(c.data, 0x280 + LLC),
+		     read(c.data, 0x281 + LLC), read(c.data, 0x280 + L3));
+		return true;
+	}
+	bool cacheTables() {
+		Cl a, b;
+		if (!open(a) || !open(b) || !tables(a, "before a hang")) return false;
+		Cmds &l3 = fresh();
+		l3.save(0x7034, DATA_VA + 0x800);
+		l3.end();
+		if (!submit(a, l3) || !finished(a, "reading 7034h")) return false;
+		line("note", "[D14] a client's batch reads 7034 = %08x", read(a.data, 0x200));
+		g9SetLimit(h, HANG_MS * NS_MS);
+		Cmds &loop = fresh();
+		uint32_t at = b.at;
+		loop.jump(BATCH_VA + at);				// to itself, for ever
+		loop.dw(0);
+		if (!submit(b, loop)) return false;
+		if (wait(b) != DEAD) {
+			write(b.batch, at / 4, MI_BATCH_BUFFER_END);
+			return fail("an endless batch was not ended");
+		}
+		g9SetLimit(h, 2000 * NS_MS);
+		if (!tables(a, "after a hang's reset")) return false;
+		return close(a) && close(b);
 	}
 
 	// ---- the proofs, in order
@@ -643,7 +702,7 @@ struct Proofs {
 	bool storeByBatch() {
 		Cl a;
 		if (!open(a)) return false;
-		Cmds k{};
+		Cmds &k = fresh();
 		k.store(DATA_VA, 0x600D0001);
 		k.end();
 		uint64_t t = now();
@@ -661,7 +720,7 @@ struct Proofs {
 		if (!open(a)) return false;
 		G9Batch b[G9_JOB_BATCHES];
 		for (uint32_t i = 0; i < G9_JOB_BATCHES; i++) {
-			Cmds k{};
+			Cmds &k = fresh();
 			k.store(DATA_VA + 4 * i, 0x16000000 + i);
 			k.end();
 			b[i] = batch(a, k);
@@ -678,7 +737,7 @@ struct Proofs {
 		Cl *both[2] = {&a, &b};
 		for (uint32_t round = 0; round < 2; round++)
 			for (uint32_t i = 0; i < 2; i++) {		// b right after a: what a left in a TLB would show
-				Cmds k{};
+				Cmds &k = fresh();
 				if (!round) k.store(DATA_VA, 0xA0000000 + i);
 				else k.copy(DATA_VA, DATA_VA + 8);	// reads what it finds at that address
 				k.end();
@@ -698,13 +757,13 @@ struct Proofs {
 		if (!ro) return false;
 		write(ro, 0, 0x600D600D);
 		if (!map(a, DATA_VA + PAGE, ro, G9_MAP_READONLY)) return false;
-		Cmds k{};
+		Cmds &k = fresh();
 		k.copy(DATA_VA + PAGE, DATA_VA);			// the page is there and can be read
 		k.end();
 		if (!submit(a, k) || !finished(a, "reading a read-only page") || !expect(a.data, 0, 0x600D600D, "what was read there"))
 			return false;
 		g9SetLimit(h, HANG_MS * NS_MS);
-		Cmds w{};
+		Cmds &w = fresh();
 		w.store(DATA_VA + PAGE, 0xBAD0BAD0);
 		w.end();
 		uint32_t resets = trace.reset.count;
@@ -723,14 +782,14 @@ struct Proofs {
 	bool hundredTurns() {
 		Cl gate, a, b;
 		if (!open(gate) || !open(a) || !open(b)) return false;
-		Cmds w{};
+		Cmds &w = fresh();
 		w.waitFor(DATA_VA, 1);					// holds the engine until both queues are full
 		w.end();
 		if (!submit(gate, w)) return false;
 		Cl *both[2] = {&a, &b};
 		G9Stats before = stats();
 		for (uint32_t i = 0; i < 100; i++) {
-			Cmds k{};
+			Cmds &k = fresh();
 			k.store(DATA_VA + 4 * (i / 2), 0x100000 * (1 + i % 2) + i / 2);
 			k.end();
 			if (!submit(*both[i % 2], k)) return false;
@@ -752,7 +811,7 @@ struct Proofs {
 		if (!open(a)) return false;
 		G9Batch b[32];
 		for (uint32_t i = 0; i < 32; i++) {
-			Cmds k{};
+			Cmds &k = fresh();
 			k.store(DATA_VA + 4 * i, i + 1);
 			k.end();
 			b[i] = batch(a, k);
@@ -780,7 +839,7 @@ struct Proofs {
 			Buf *m = round & 1 ? q : p;
 			uint32_t mark = round & 1 ? 0x22220002 : 0x11110001;
 			if (!map(a, va, m)) return false;
-			Cmds k{};
+			Cmds &k = fresh();
 			k.copy(va, DATA_VA + 4 * round);
 			k.store(va + 4 + 4 * round, mark + 0x100 * round);
 			k.end();
@@ -811,7 +870,7 @@ struct Proofs {
 		uint32_t resets = trace.reset.count;
 		g9SetLimit(h, HANG_MS * NS_MS);
 		uint32_t at = a.at;
-		Cmds loop{};
+		Cmds &loop = fresh();
 		loop.jump(BATCH_VA + at);				// to itself, for ever
 		loop.dw(0);
 		uint64_t t = now();
@@ -820,7 +879,7 @@ struct Proofs {
 			g9Pump(h);
 			delay(20);
 		}
-		Cmds k{};
+		Cmds &k = fresh();
 		k.store(DATA_VA, 0x1AB0C3A7);
 		k.end();
 		if (!submit(b, k)) return false;
@@ -866,7 +925,7 @@ struct Proofs {
 		if (!h) return fail("g9Start after g9Stop: %d", err);
 		Cl a;
 		if (!open(a)) return false;
-		Cmds k{};
+		Cmds &k = fresh();
 		k.store(DATA_VA, 0x2000D);
 		k.end();
 		if (!submit(a, k) || !finished(a, "a store after the second start") || !expect(a.data, 0, 0x2000D, "a store after the second start"))
@@ -882,6 +941,7 @@ struct Proofs {
 			{"100 turns", &Proofs::hundredTurns}, {"the ring wraps", &Proofs::ringWraps},
 			{"other memory at the same address", &Proofs::remap}, {"an endless batch is ended, the other client goes on", &Proofs::endless},
 			{"a client's own registers", &Proofs::ownRegisters}, {"sleep and wake", &Proofs::sleepWake},
+			{"the cache tables", &Proofs::cacheTables},
 			{"stop", &Proofs::stop}, {"start again", &Proofs::startAgain},
 		};
 		bool good = true;

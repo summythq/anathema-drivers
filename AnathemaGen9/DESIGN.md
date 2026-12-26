@@ -56,12 +56,15 @@ g9Sleep runs the current turn out (1 s at most, then it is reset and its client 
 global entries again, wakes, resets, programs the registers. Queued jobs stay. Unmap and close answer EAGAIN while asleep.
 
 ## Isolation
-Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. One register is
-opened, 7014h (SPEC D10): it lies in each context's image (measured), so it stays the client's own. g9GetInfo gives the fuses and the
-render timestamp; its frequency is read once at start from A26Ch and 44074h (FACTS L17). A missing page faults and ends in a reset (no scratch page inside a client's space). Around jobs: write caches
-flushed, read caches and TLBs invalidated. At each context restore: coherent L3 lines flushed, L3SQCREG4, 2B00h and 91B8h-91C4h put
-back. New contexts copy a first context that started from reset. Global entries from the border on only, 64 pages behind it, a scratch
-page behind every object of ours.
+Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. One
+register is opened, 7014h (SPEC D10): it lies in each context's image (measured), so it stays the client's own. Both cache tables
+(MOCS, SPEC D14; derivation in g9_regs.h) are loaded by the first context, so every image holds them, and written by the CPU after
+each reset; no client can write them; G9Config.keepCacheTables leaves them alone. g9GetInfo gives the fuses and the render
+timestamp; its frequency is read once at start from A26Ch and 44074h (FACTS L17). A missing page faults and ends in a reset (no
+scratch page inside a client's space). Around jobs: write caches flushed, read caches and TLBs invalidated. At each context
+restore: coherent L3 lines flushed, L3SQCREG4, 2B00h and 91B8h-91C4h put back. New contexts copy a first context that started from
+reset. Global entries from the border on only, 64 pages behind it, a scratch page behind every object of ours. The entries the
+manual reserves for the hardware (62 and 63 of the LLC table, 63 of the L3 one) are left as the chip has them.
 
 ## Every wait
 Force wake 50 ms per step (plus at most ten recovery passes); parser idle 100 ms; reset ready, GDRST, TLB invalidation 10 ms; first
@@ -71,5 +74,5 @@ context 1 s; sleep 1 s; client job 2 s; leaving 200 ms. Register waits count ste
 - SPEC 9: EU registers, shared local memory and URB are **not** wiped between clients (stage 2, marked in startTurn). Sampler and other
   internal buffers: nothing documented. A batch can read any register with MI_STORE_REGISTER_MEM (the chip allows it).
 - SPEC 11: not applied: 0703 (L3CNTLREG bit 9), 0803 (full reset after a GAM fault), 0875 (no lite restore happens), the display-matched
-  hashing bits (7014h bit 13, E194h bit 8, 4DDCh, 7008h), and the batch-writer's rules (HARDWARE 13b). MOCS tables stay at reset values.
+  hashing bits (7014h bit 13, E194h bit 8, 4DDCh, 7008h), and the batch-writer's rules (HARDWARE 13b).
 - No interrupts; the caller polls with g9Pump.

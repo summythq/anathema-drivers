@@ -120,3 +120,13 @@ The model's timestamp has 36 bits and counts at the rate of A26Ch and 44074h as 
 to 25 MHz are tried); the manuals here give no rate (GAPS 17), so this rests on one source. All ones in A26Ch, or in 44074h
 with the divide logic chosen, is taken to mean "not known" (g9GetInfo says 0 Hz; ASSUMED, L17 does not say). The measured chip's
 A26Ch = 4 (12 MHz) is a GUESS: the report did not print it.
+
+## Cache tables (SPEC D14, skl05 p.154-158, kbl05 p.170-172)
+
+Read as: LLC table entry 0 = cacheability 01b; entries 1 and 2 = 00b and 11b with target 1xb and age 11b (skl05 p.158: age "3"
+stays longest); L3 entry 0 = 01b, 1 and 2 = 11b; no other bit set; every other entry equal to entry 0; LLC 62, 63 and L3 63
+unchanged. ASSUMED: the LLC table's values after a reset (no manual default), and that a reset loses both tables.
+
+Open (2026-12-25): the core never writes B09Ch, so L3 entry 62 stays at its reset value. The manuals reserve only entry 63 for L3
+(skl05 p.154), but 62 and 63 share that register. The model follows D14 as written and fails this. If leaving B09Ch alone is meant
+(to not write 63 at all), D14 should say so, and checkTables' L3 loop then ends at 62 (with that, everything passes).

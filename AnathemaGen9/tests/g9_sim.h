@@ -36,6 +36,7 @@ struct Config {
 	uint8_t revision = 7;
 	uint16_t ggc = 1 << 6;              // 2 MB of global table
 	uint32_t border = 2048;             // the display's entries
+	bool keepCacheTables = false;       // SPEC D14: the core is told to leave the MOCS tables alone
 	uint8_t slices = 1;                 // 9120h 27:25, enable
 	uint8_t subslicesOff = 8;           // 9120h 23:20, disable
 	uint8_t euOff[3] = { 0, 0, 0 };     // per slice, replicated to its subslices
@@ -105,6 +106,7 @@ public:
 		display = ggtt;
 		verbose = getenv("G9_SIM_LOG") != nullptr;
 		regs[R_L3SQC4] = 0x40400000;                                // skl02c-al p.1118
+		tableDefaults();
 	}
 	~Chip() {
 		for (auto &a : allocs) { ::free(a.second.cpu); ::free(a.second.bus); }
@@ -113,7 +115,15 @@ public:
 	}
 	Chip(const Chip &) = delete;
 
-	G9Config g9cfg() const { return { cfg.device, cfg.revision, entries, cfg.border }; }
+	G9Config g9cfg() const { return { cfg.device, cfg.revision, entries, cfg.border, cfg.keepCacheTables }; }
+	uint32_t stuckReg = 0;              // a broken chip: this register reads 0 whatever was written
+	// the two cache tables as a reset leaves them: L3 by skl05 p.155-156; for the other no default is given (ASSUMED)
+	static uint32_t l3Default(uint32_t n) {
+		static const uint8_t e[16] = { 0x00, 0x10, 0x13, 0x17, 0x1f, 0x20, 0x13, 0x17, 0x1f, 0x30, 0x13, 0x17, 0x1f, 0, 0, 0 };
+		return e[n % 16];
+	}
+	static uint32_t llcDefault(uint32_t n) { return 0x3b | (n & 7) << 8; }
+	static bool isTableReg(uint32_t r) { return (r >= 0xc800 && r <= 0xc8fc) || (r >= 0xb020 && r <= 0xb09c); }
 	uint64_t time() const { return t; }
 	// Start of one call into the core: a wait without limit shows as simulated time running away inside it
 	void call() { callStart = t; callOps = 0; }
@@ -185,6 +195,7 @@ public:
 		if (running) violate("power went away while a context was running");
 		regs.clear();
 		regs[R_L3SQC4] = 0x40400000;
+		tableDefaults();
 		if (measured) measuredDefaults();               // ASSUMED: power brings the same values as a reset
 		for (auto &d : fw) d = Fw{};
 		junkSlots();                                    // ASSUMED: firmware may leave anything in them
@@ -247,6 +258,36 @@ private:
 	std::vector<uint64_t> switchPages, switchRing;
 	std::map<uint32_t, std::vector<uint32_t>> images;      // by context address: the image as the engine last saved it
 
+	void tableDefaults() {
+		for (uint32_t n = 0; n < 64; n++) regs[0xc800 + 4 * n] = llcDefault(n);
+		for (uint32_t n = 0; n < 32; n++) regs[0xb020 + 4 * n] = l3Default(2 * n) | l3Default(2 * n + 1) << 16;
+	}
+	// a write to a table register by the core. skl05 p.154, p.156: entry 63, and 62 of the LLC table, are the hardware's
+	void tableWrite(uint32_t r, uint32_t v) {
+		if (!isTableReg(r)) return;
+		if (cfg.keepCacheTables) violate("cache table register %x written although the tables are to be left alone", r);
+		if (r == 0xc8f8 || r == 0xc8fc) violate("write to a cache table entry reserved for the hardware (%x)", r);
+		if (r == 0xb09c && v >> 16 != l3Default(63)) violate("write changes the L3 table entry reserved for the hardware (63)");
+	}
+	// SPEC D14, at a client's batch: entry 0 uncached, 1 the page table's choice for the LLC, 2 write back, every other like 0
+	void checkTables() {
+		auto llc = [&](uint32_t n) { return reg(0xc800 + 4 * n); };
+		auto l3 = [&](uint32_t n) { return reg(0xb020 + 4 * (n / 2)) >> 16 * (n & 1) & 0xffff; };
+		// skl05 p.156-158: 1:0 cacheability (0 page table, 1 uncached, 3 write back), 3:2 target (2, 3 LLC and eLLC), 5:4 age (3 longest)
+		uint32_t a = llc(0), b = llc(1), c = llc(2);
+		if ((a & 3) != 1 || (a & ~0x3fu)) violate("cache table: LLC entry 0 is not uncached (%x)", a);
+		if ((b & 3) != 0 || (b & 0x38) != 0x38 || (b & ~0x3fu)) violate("cache table: LLC entry 1 (%x)", b);
+		if ((c & 3) != 3 || (c & 0x38) != 0x38 || (c & ~0x3fu)) violate("cache table: LLC entry 2 (%x)", c);
+		// skl05 p.154-155: 5:4 L3 (1 uncached, 3 write back), 3:0 skip caching, which F.L15 forbids
+		if ((l3(0) & ~0x30u) || (l3(0) >> 4 & 3) != 1) violate("cache table: L3 entry 0 is not uncached without skip caching (%x)", l3(0));
+		if (l3(1) != 0x30 || l3(2) != 0x30) violate("cache table: L3 entries 1 and 2 are not write back without skip caching (%x %x)", l3(1), l3(2));
+		for (uint32_t n = 3; n < 62; n++)
+			if (llc(n) != a) violate("cache table: LLC entry %u is not like entry 0 (%x)", n, llc(n));
+		for (uint32_t n = 3; n < 63; n++)
+			if (l3(n) != l3(0)) violate("cache table: L3 entry %u is not like entry 0 (%x)", n, l3(n));
+		if (llc(62) != llcDefault(62) || llc(63) != llcDefault(63) || l3(63) != l3Default(63))
+			violate("cache table: an entry reserved for the hardware was changed");
+	}
 	void junkSlots() {
 		static const uint32_t junk[] = { R_GDRST, R_HWS_PGA, R_GFX_MODE, R_RESET_CTRL, R_ELSP, R_FAULT, 0x4260, 0x40e0, 0x9400, 0x7300, 0x20e0, R_NONPRIV };
 		for (uint32_t i = 0; i < 12; i++) regs[R_NONPRIV + 4 * i] = junk[i];
@@ -669,6 +710,7 @@ private:
 			privRegCheck(r);
 			if (r == R_TAIL || r == R_HEAD || r == R_START || r == R_CTL || r == R_ELSP || r == R_GFX_MODE || r == R_GDRST)
 				violate("command writes register %x", r);
+			tableWrite(r, v);
 		}
 		setReg(r, v);
 	}
@@ -869,6 +911,7 @@ private:
 		if (needRoCtx) violate("client batch without a read-only cache invalidate since its context came in");  // skl07 p.48
 		if (!(reg(R_GFX_MODE) & 0x8000)) violate("client batch without execlists");
 		lastClientRoot = ring.root;
+		if (!cfg.keepCacheTables) checkTables();
 		for (uint32_t i = 0; i < 12; i++) {             // skl02c-al p.674-679: each slot opens one more register to this batch
 			uint32_t a = reg(R_NONPRIV + 4 * i) & 0x3fffffc;
 			if (!slotMayOpen(i, a)) violate("client batch runs with FORCE_TO_NONPRIV opening register %x in slot %u", a, i);
@@ -927,7 +970,7 @@ private:
 		regs[0x7034] = 0x60000060;
 		regs[R_L3SQC4] = 0x40400000;
 	}
-	uint32_t regValue(uint32_t r) const { return measured && r == 0xe4f0 ? 0xffff0000u | reg(r) : reg(r); }
+	uint32_t regValue(uint32_t r) const { return r == stuckReg ? 0 : measured && r == 0xe4f0 ? 0xffff0000u | reg(r) : reg(r); }
 
 	// ---- the engine in time ----
 	bool step() {
@@ -1027,6 +1070,7 @@ private:
 			i = engine ? regs.erase(i) : std::next(i);
 		}
 		junkSlots();                                    // ASSUMED: nothing says what a reset leaves in them (H.16.5)
+		tableDefaults();
 		clearEngine();
 		csbWrite = (uint32_t)(t >> 7) % 6;              // F.L3: the value after a reset isn't stated
 		if (measured) {
@@ -1274,6 +1318,7 @@ private:
 			uint32_t i = (r - R_NONPRIV) / 4;
 			if (!slotMayOpen(i, a)) violate("FORCE_TO_NONPRIV opens register %x to clients in slot %u", a, i);
 		}
+		tableWrite(r, v);
 		for (auto &x : slots())
 			if (x.first == r) { counts["mmio-context-register"]++; break; }   // H.9 says by commands, F.L6 by MMIO
 		setReg(r, v);

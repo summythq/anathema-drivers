@@ -39,6 +39,7 @@ struct G9Config {
 	uint8_t revision;                   // PCI revision
 	uint32_t entries;                   // size of the global table, from the PCI config word the manual names (g9Entries)
 	uint32_t border;                    // entries below this are the display's: never written
+	bool keepCacheTables = false;       // leave the cacheability tables (MOCS) as reset left them. For measuring only; false: set them
 };
 uint32_t g9Entries(uint16_t ggc);                       // 0: no global table
 

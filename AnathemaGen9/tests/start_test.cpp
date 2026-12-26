@@ -483,6 +483,8 @@ void builds()
 
 void limits()
 {
+	CHECK(useFor(3, true) == USE_DESKTOP && useFor(3, false) == USE_ROOT);
+	CHECK(useFor(2, true) == USE_ROOT && useFor(1, true) == USE_NONE);
 	Pc pc;
 	CHECK(pc.offer(0));
 	CHECK(!asked(&pc.m));
