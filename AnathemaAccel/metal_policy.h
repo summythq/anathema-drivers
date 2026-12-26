@@ -16,6 +16,10 @@
 // on the PCI device of a GPU without outputs whose driver runs it for GPU work only (NVClean's NVCleanRender)
 #define kAnaRenderKey "AnathemaRender"
 
+// on the PCI device of an Intel chip whose driver (AnathemaGen9, only with its boot-arg) offers it to the desktop for this start
+#define kAnaGen9DesktopKey "AnathemaGen9Desktop"
+static inline bool anaGen9Desktop(uint32_t pciID, bool marked) { return (pciID & 0xffff) == 0x8086 && marked; }
+
 enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on
 	kAnaMetalArg,      // anametal other than 0 on a device that can take it: on
