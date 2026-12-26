@@ -42,3 +42,8 @@ static inline FB3DWay fb3DWay(bool hasArg, uint32_t value, bool offered)
 }
 
 static inline bool fb3DOn(FB3DWay w) { return w == kFB3DDefault || w == kFB3DArg; }
+
+// Intel Gen9 with AnathemaGen9 loaded (anxgen9=3): it says on the PCI device whether the chip is offered to the desktop
+// ("AnathemaGen9Offer": "pending", "offered", "refused"). The window server's open of the screen makes the accelerator look for
+// framebuffers once, so it waits while the answer is pending; nothing else waits.
+static inline bool fbWaitsForGen9(bool gen9, bool serverOpen, bool pending) { return gen9 && serverOpen && pending; }
