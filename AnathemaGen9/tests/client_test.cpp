@@ -8,6 +8,13 @@
 #include "kext.h"
 #undef private
 #include "gpuclient_patched.cpp"
+#ifdef G9_WISHES		// the two patches: our driver's number, and a wait that says the device is lost
+#define LOST_WAIT kIOReturnNoDevice
+#define DRIVER ANX_DRIVER_GEN9
+#else
+#define LOST_WAIT kIOReturnSuccess
+#define DRIVER AGPU_DRIVER_NVCLEAN
+#endif
 
 using namespace host;
 using g9sim::Cmds;
@@ -221,6 +228,12 @@ void refusals(Machine &m)
 	CHECK(p.chanAlloc(&ch, AGPU_ENGINE_RUNLIST_CE) == kIOReturnUnsupported);
 	CHECK(p.chanAlloc(&ch, AGPU_ENGINE_RUNLIST_GR, 1) == kIOReturnUnsupported);
 	CHECK(p.exec(p.ch, { { BATCH + 4, 8, 0 } }) == kIOReturnBadArgument);
+	agpu_exec_push odd = p.store(5, 55);
+	odd.va_len -= 4;		// a multiple of 4 is enough
+	CHECK(!p.draw({ odd }) && !p.finish() && p.at(5) == 55);
+	CHECK(p.param(AGPU_PARAM_DRIVER) == DRIVER);
+	CHECK(p.param(ANX_PARAM_SLICE_MASK) == 1 && p.param(ANX_PARAM_SUBSLICE_MASK) == 7 && p.param(ANX_PARAM_EUS) == 24);
+	CHECK(p.param(ANX_PARAM_TIMESTAMP_HZ) > 1000000 && p.param(ANX_PARAM_TIMESTAMP) != 0 && p.param(ANX_PARAM_DEVICE_LOST) == 0);
 	test_uid = 501;
 	test_console = false;
 	Program q(m);
@@ -274,7 +287,8 @@ void hangs(Machine &m)
 	g9SetLimit(m.core, 100000000);
 	Drawer a(m), b(m);
 	CHECK(!a.draw({ a.endless() }) && !a.draw({ a.store(1, 2) }) && !b.draw({ b.store(1, 7) }));
-	CHECK(a.finish() == kIOReturnSuccess);		// the client's fences end a wait also for a lost channel (CLIENT-WISHES 3)
+	CHECK(a.finish() == LOST_WAIT);		// the wait ends, and does not pass for success (CLIENT-WISHES 3)
+	CHECK(a.param(ANX_PARAM_DEVICE_LOST) == 1 && b.param(ANX_PARAM_DEVICE_LOST) == 0);
 	CHECK(a.at(1) == 0);
 	CHECK(a.exec(a.ch, { a.store(1, 3) }) == kIOReturnNoDevice);
 	CHECK(!b.finish() && b.at(1) == 7 && !b.draw({ b.store(2, 8) }) && !b.finish() && b.at(2) == 8);
@@ -311,6 +325,22 @@ void killed_programs(Machine &m)
 		p.close();		// IOKit closes what the dead program had
 		CHECK(!other.draw({ other.store(0, where + 1) }) && !other.finish() && other.at(0) == uint32_t(where + 1));
 	}
+}
+
+// a channel freed while a thread waits for its work, which will never finish: the wait ends, and says so
+void freed_channel(Machine &m)
+{
+#ifdef G9_WISHES		// the unchanged client drops the point without a signal
+	Drawer p(m);
+	CHECK(!p.draw({ p.gate(0) }));
+	std::atomic<IOReturn> rc{1};
+	std::thread t([&] { rc = p.wait(p.syncH, p.point, UINT64_MAX); });
+	usleep(10000);
+	CHECK(rc == 1);
+	CHECK(!p.one(AGPU_CHANNEL_FREE, p.ch));
+	t.join();
+	CHECK(rc == kIOReturnNoDevice && p.param(ANX_PARAM_DEVICE_LOST) == 1);
+#endif
 }
 
 // close with everything in use and work that would never end
@@ -504,7 +534,8 @@ void lost(Machine &m, long &kept)
 		m.chip.resetStuck = true;
 	}
 	CHECK(!p.draw({ p.endless() }));
-	CHECK(p.finish() == kIOReturnSuccess);
+	CHECK(p.finish() == LOST_WAIT);
+	CHECK(p.param(ANX_PARAM_DEVICE_LOST) == 1);
 	CHECK(p.exec(p.ch, {}) == kIOReturnNoDevice);
 	CHECK(p.bind(AGPU_VM_BIND_OP_UNMAP, 0, DATA, PAGE) == kIOReturnNoDevice);
 	p.unmap(p.batch);
@@ -517,7 +548,7 @@ void lost(Machine &m, long &kept)
 
 struct Test { const char *name; void (*fn)(Machine &); };
 #define T(n) { #n, n }
-const Test tests[] = { T(refusals), T(two_programs), T(many_entries), T(hangs), T(killed_programs), T(close_under_load), T(hostile),
+const Test tests[] = { T(refusals), T(two_programs), T(many_entries), T(hangs), T(killed_programs), T(freed_channel), T(close_under_load), T(hostile),
                        T(limits), T(sleeps) };
 
 }

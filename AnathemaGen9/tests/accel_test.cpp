@@ -169,7 +169,9 @@ void arguments() {
 	CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_NVDEC, nullptr, nullptr, 0, &ch) == AGPU_ENOSYS);
 	CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, cls, 1, &ch) == AGPU_ENOSYS && !ch);
 	CHECK(p.push({ { BATCH + 4, 8, 0 } }) == AGPU_EINVAL);		// 8 byte alignment
-	CHECK(p.push({ { BATCH, 12, 0 } }) == AGPU_EINVAL);
+	CHECK(p.push({ { BATCH, 10, 0 } }) == AGPU_EINVAL && p.push({ { BATCH, 2, 0 } }) == AGPU_EINVAL);		// multiples of 4
+	CHECK(p.push({ { BATCH, 0xfffffffc, 0 } }) == AGPU_EINVAL);		// would round to nothing
+	CHECK(p.push({ { (1ull << 48) - 8, 12, 0 } }) == AGPU_EINVAL);
 	CHECK(p.push({ { BATCH, 0, 0 } }) == AGPU_EINVAL);
 	CHECK(p.push({ { 1ull << 48, 8, 0 } }) == AGPU_EINVAL);
 	CHECK(p.push({ { BATCH, 8, 4 } }) == AGPU_EINVAL);
@@ -209,6 +211,62 @@ void basics() {
 	nvc_accel_set_notify(nullptr);
 	p.end();
 	CHECK(m.stop() == G9_OK);
+	m.verify();
+}
+
+// va_len is any multiple of 4: what a user space driver rounds to
+void odd_lengths() {
+	Machine m;
+	if (!m.start()) return;
+	Prog p(m);
+	std::vector<agpu_exec_push> v;
+	for (uint32_t i = 0; i < 20; i++) {
+		agpu_exec_push e = p.store(i, i + 1);
+		e.va_len -= 4;				// without the padding behind its end
+		CHECK(e.va_len % 8 == 4);
+		v.push_back(e);
+	}
+	CHECK(p.push(v) == AGPU_OK && p.wait());
+	CHECK(p.at(0) == 1 && p.at(19) == 20);
+	agpu_exec_push four = p.store(20, 21);
+	four.va_len = 4;				// shorter than the batch, which ends itself
+	CHECK(p.push({ four }) == AGPU_OK && p.wait() && p.at(20) == 21);
+	p.end();
+	CHECK(m.stop() == G9_OK);
+	m.verify();
+}
+
+// SPEC D11: the chip's numbers, and whether this connection has lost its device
+void params() {
+	Machine m;
+	if (!m.start(100)) return;
+	Prog a(m), b(m);
+	auto get = [](nvc_accel_conn *c, uint64_t p) {
+		uint64_t v = ~0ull;
+		return nvc_accel_getparam(c, p, &v) == AGPU_OK ? v : ~0ull;
+	};
+	CHECK(get(a.c, AGPU_PARAM_DRIVER) == 9);
+	CHECK(get(a.c, ANX_PARAM_SLICE_MASK) == 1 && get(a.c, ANX_PARAM_SUBSLICE_MASK) == 7 && get(a.c, ANX_PARAM_EUS) == 24);
+	const uint64_t hz = get(a.c, ANX_PARAM_TIMESTAMP_HZ), t0 = get(a.c, ANX_PARAM_TIMESTAMP);
+	CHECK(hz > 1000000 && hz < 100000000);
+	usleep(2000);
+	CHECK(get(a.c, ANX_PARAM_TIMESTAMP) > t0);
+	uint64_t v = 0;
+	CHECK(nvc_accel_getparam(a.c, ANX_PARAM_DEVICE_LOST + 1, &v) == AGPU_EINVAL);
+	CHECK(get(a.c, ANX_PARAM_DEVICE_LOST) == 0);
+	m.power(1);
+	CHECK(get(a.c, ANX_PARAM_TIMESTAMP) == 0 && get(a.c, ANX_PARAM_EUS) == 24 && get(a.c, ANX_PARAM_DEVICE_LOST) == 0);
+	m.power(2);
+	CHECK(a.push({ a.endless() }) == AGPU_OK && a.dead());
+	CHECK(get(a.c, ANX_PARAM_DEVICE_LOST) == 1 && get(b.c, ANX_PARAM_DEVICE_LOST) == 0);
+	b.ch = (nvc_accel_chan_free(b.c, b.ch), nullptr);
+	CHECK(b.push({}, b.ch = b.channel()) == AGPU_OK && get(b.c, ANX_PARAM_DEVICE_LOST) == 0);
+	CHECK(m.stop() == G9_OK);
+	CHECK(get(b.c, ANX_PARAM_DEVICE_LOST) == 1 && get(b.c, AGPU_PARAM_DRIVER) == 9);
+	CHECK(nvc_accel_getparam(b.c, ANX_PARAM_EUS, &v) == AGPU_ENODEV && nvc_accel_getparam(b.c, ANX_PARAM_TIMESTAMP, &v) == AGPU_ENODEV);
+	for (Prog *x : { &a, &b }) {
+		x->end();
+	}
 	m.verify();
 }
 
@@ -600,7 +658,7 @@ void border() {
 
 struct Test { const char *name; void (*fn)(); };
 #define T(n) { #n, n }
-const Test tests[] = { T(without_a_core), T(arguments), T(basics), T(entries_512), T(all_or_nothing), T(free_busy_channel), T(close_asleep),
+const Test tests[] = { T(without_a_core), T(arguments), T(basics), T(odd_lengths), T(params), T(entries_512), T(all_or_nothing), T(free_busy_channel), T(close_asleep),
                        T(full_queue), T(hang), T(unmap_under_load),
                        T(close_under_load), T(sleep_and_wake), T(lost_chip), T(core_goes_away), T(border) };
 

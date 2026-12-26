@@ -5,6 +5,17 @@
 #include "accel.h"		// NVClean/src, unchanged
 #include "g9.h"
 
+// What the shared interface's header does not have yet (SPEC D11): numbers of nvc_accel_getparam, and our driver's number
+enum {
+	ANX_PARAM_SLICE_MASK = 0x120,
+	ANX_PARAM_SUBSLICE_MASK,		// the same for every slice
+	ANX_PARAM_EUS,				// enabled, in all
+	ANX_PARAM_TIMESTAMP_HZ,			// of the render engine's timestamp; 0: not known
+	ANX_PARAM_TIMESTAMP,			// that timestamp now; 0 while asleep or lost
+	ANX_PARAM_DEVICE_LOST,			// 0 while the connection is fine, else 1
+	ANX_DRIVER_GEN9 = 9,			// AGPU_PARAM_DRIVER
+};
+
 struct AccelG9Info {
 	uint16_t vendor, device, subvendor, subdevice;
 	uint8_t bus, dev, fn, revision;

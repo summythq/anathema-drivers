@@ -36,11 +36,21 @@ if [ "$what" = accel ]; then
 	wait $p_g9; wait $p_accel_g9; wait $p_host
 	$cc $san "$out/main.o" "$out/g9.o" "$out/accel_g9.o" "$out/host.o" -o "$out/test" -lpthread
 else
-	# The one change to the client that the test needs (notes/CLIENT-WISHES.md 1), in a copy
+	# The changes to the client that the test needs, in a copy: the two patches of notes/CLIENT-WISHES.md 3 and 4 where they are there
+	# (G9_WISHES; without them, or a client that has them already, the test expects what the client does), and one line for 1
+	mkdir -p "$out/nv"
+	cp -R "$P/src/kext" "$P/src/uapi" "$P/src/accel.h" "$P/src/mk.h" "$out/nv/"
+	chmod -R u+w "$out/nv"
+	wishes=${G9_WISHES:-$t/client-wishes}
+	for p in "$wishes"/*.patch; do
+		[ ! -f "$p" ] || grep -q AGPU_PARAM_DEVICE_LOST "$out/nv/kext/gpuclient.cpp" || patch -s -p2 -d "$out/nv" <"$p"
+	done
+	! grep -q AGPU_PARAM_DEVICE_LOST "$out/nv/kext/gpuclient.cpp" || flags="$flags -DG9_WISHES"
+	flags="-I$out/nv -I$out/nv/kext $flags"
 	awk '/^    nvc_accel_bo_free\(conn, b->nv\);$/ { print "    if (b->buf && nvc_accel_bo_keep(b->nv)) b->buf->retain();" } { print }' \
-	    "$P/src/kext/gpuclient.cpp" >"$out/gpuclient_patched.cpp"
+	    "$out/nv/kext/gpuclient.cpp" >"$out/gpuclient_patched.cpp"
 	grep -q nvc_accel_bo_keep "$out/gpuclient_patched.cpp"
-	for f in gpusync gpulimit surffence; do build "$P/src/kext/$f.cpp" "$f" & eval "p_$f=\$!"; done
+	for f in gpusync gpulimit surffence; do build "$out/nv/kext/$f.cpp" "$f" & eval "p_$f=\$!"; done
 	$cc $flags -I"$out" -c "$t/client_test.cpp" -o "$out/main.o"
 	wait $p_g9; wait $p_accel_g9; wait $p_host; wait $p_gpusync; wait $p_gpulimit; wait $p_surffence
 	$cc $san "$out/main.o" "$out/g9.o" "$out/accel_g9.o" "$out/host.o" "$out/gpusync.o" "$out/gpulimit.o" "$out/surffence.o" -o "$out/test" -lpthread

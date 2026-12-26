@@ -89,6 +89,11 @@ struct State {
 
 bool lost() { return g.unsafe || (g.core && g9Lost(g.core)); }
 
+// lock held: the connection has lost its device: the core is gone or lost, or it was given up, or it hung the engine
+bool gone(const nvc_accel_conn *n) {
+	return !g.core || lost() || n->left || (n->client && g9Dead(n->client));
+}
+
 void wake() { IOLockWakeup(g.lock, &g.event, false); }
 
 // lock held, released while asleep. false: the thread is to abort (the program is being killed, or a signal came)
@@ -100,7 +105,7 @@ bool nap(uint32_t us, bool abortable) {
 
 // lock held: the jobs the chip finished become the channels' numbers. true: something the client watches changed
 bool refresh(nvc_accel_conn *n) {
-	const bool bad = !g.core || g9Lost(g.core) || n->left || (n->client && g9Dead(n->client));
+	const bool bad = gone(n);
 	const uint64_t done = g.core && n->client ? g9Finished(n->client) : 0;
 	bool changed = false;
 	for (nvc_accel_chan *h = n->chans; h; h = h->next) {
@@ -355,8 +360,22 @@ int nvc_accel_getparam(nvc_accel_conn *c, uint64_t param, uint64_t *value) {
 	if (!c || !value) return AGPU_EINVAL;
 	IOLockLock(g.lock);
 	const AccelG9Info i = g.info;
+	int rc = AGPU_OK;
+	if (param == ANX_PARAM_DEVICE_LOST)
+		*value = gone(c);
+	else if (param >= ANX_PARAM_SLICE_MASK && param <= ANX_PARAM_TIMESTAMP) {
+		if (!g.core) rc = AGPU_ENODEV;
+		else {
+			G9Info info;
+			g9GetInfo(g.core, &info);		// reads registers: under the lock
+			const uint64_t v[] = { info.sliceMask, info.subsliceMask, info.eus, info.timestampHz, info.timestamp };
+			*value = v[param - ANX_PARAM_SLICE_MASK];
+		}
+	}
 	IOLockUnlock(g.lock);
+	if (param >= ANX_PARAM_SLICE_MASK && param <= ANX_PARAM_DEVICE_LOST) return rc;
 	switch (param) {
+	case AGPU_PARAM_DRIVER: *value = ANX_DRIVER_GEN9; break;
 	case AGPU_PARAM_PCI_VENDOR: *value = i.vendor; break;
 	case AGPU_PARAM_PCI_DEVICE:
 	case AGPU_PARAM_CHIPSET_ID: *value = i.device; break;
@@ -601,9 +620,10 @@ uint32_t nvc_accel_chan_room(nvc_accel_chan *ch) {
 
 int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq) {
 	if (!ch || !seq || (n && !p) || n > G9_IDLE_ROOM) return AGPU_EINVAL;
-	// checked before anything is queued: the core takes 8 byte aligned batches
+	// Checked before anything is queued. A length is any multiple of 4 (the batch ends itself; it only serves the range check): the core
+	// takes multiples of 8, and with the address 8 byte aligned the rounding stays inside the same page. No length may round to 0
 	for (uint32_t i = 0; i < n; i++)
-		if ((p[i].flags & ~uint32_t(AGPU_EXEC_PUSH_NO_PREFETCH)) || (p[i].va & 7) || (p[i].va_len & 7) || !p[i].va_len ||
+		if ((p[i].flags & ~uint32_t(AGPU_EXEC_PUSH_NO_PREFETCH)) || (p[i].va & 7) || (p[i].va_len & 3) || !p[i].va_len || p[i].va_len > UINT32_MAX - 7 ||
 		    p[i].va >= SPACE || p[i].va_len > SPACE - p[i].va)
 			return AGPU_EINVAL;
 	IOLockLock(g.lock);
@@ -622,7 +642,7 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 	for (uint32_t i = 0; !rc && i < n; i += G9_JOB_BATCHES) {
 		G9Batch b[G9_JOB_BATCHES];
 		const uint32_t m = n - i < G9_JOB_BATCHES ? n - i : uint32_t(G9_JOB_BATCHES);
-		for (uint32_t k = 0; k < m; k++) b[k] = G9Batch{p[i + k].va, p[i + k].va_len};
+		for (uint32_t k = 0; k < m; k++) b[k] = G9Batch{p[i + k].va, (p[i + k].va_len + 7) & ~7u};
 		// room and arguments are checked: it fails only if the client died or the chip was lost just now, and then
 		// none of the jobs before runs either
 		rc = fromG9(g9Submit(g.core, c->client, b, m, &job));

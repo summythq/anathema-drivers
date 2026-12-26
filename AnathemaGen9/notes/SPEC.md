@@ -29,7 +29,7 @@ Later, not now: display, more engines, power saving beyond the hardware's defaul
 
 ## Stages
 
-`g9.h` is the interface; it stays as it is, a wish for a change goes into the report. Stage 1 is everything above except wiping EU
+`src/g9.h` is the interface; it stays as it is, a wish for a change goes into the report. Stage 1 is everything above except wiping EU
 registers, shared local memory and URB between clients with a kernel of our own (notes/SCRUB.md). That is stage 2: until it exists, the
 driver says so in a comment at the place where it belongs, and item 9 counts as **not met**. What the notes give without a kernel
 (flushes, invalidations, the steps at a context switch, register state that a client could leave behind) belongs to stage 1.
