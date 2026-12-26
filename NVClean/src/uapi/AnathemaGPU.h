@@ -94,9 +94,15 @@ enum agpu_param {
     AGPU_PARAM_BIND_OPS_MAX     = 0x108,/* most ops in one VM_BIND (4096) */
     AGPU_PARAM_SURFACE_FENCE_BUDGET_NS  = 0x109, /* 1.1: longest a frame waits for its surface's write fences */
     AGPU_PARAM_SURFACE_FENCE_PENALTY_NS = 0x10a, /* 1.1: a late writer is then not waited for this long */
+    /* AnathemaGen9: what the chip's fuses left on, and its clock */
+    AGPU_PARAM_GEN_SLICE_MASK   = 0x120,
+    AGPU_PARAM_GEN_SUBSLICE_MASK = 0x121, /* of every slice, the same for all */
+    AGPU_PARAM_GEN_EU_TOTAL     = 0x122,
+    AGPU_PARAM_GEN_TIMESTAMP_FREQUENCY = 0x123, /* Hz; 0: unknown */
+    AGPU_PARAM_GEN_TIMESTAMP    = 0x124, /* the render engine's timestamp now, in ticks */
 };
 
-enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
+enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2, AGPU_DRIVER_GEN9 = 9 /* AnathemaGen9: Intel Skylake to Comet Lake */ };
 
 /* Feature bits: a bit is set only when the call or behaviour works on this device and driver. User space checks
  * them instead of the driver or the ABI minor. Bits are never reused. */
