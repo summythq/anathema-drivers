@@ -231,6 +231,77 @@ void entries_512() {
 	m.verify();
 }
 
+// a push of several jobs with a bad batch in a later one: nothing of it is queued, and the channel goes on
+void all_or_nothing() {
+	Machine m;
+	if (!m.start()) return;
+	Prog p(m);
+	std::vector<agpu_exec_push> v;
+	for (uint32_t i = 0; i < 40; i++) v.push_back(p.store(1, 5));
+	v[20].va += 4;
+	CHECK(p.push(v) == AGPU_EINVAL);
+	CHECK(p.push({ p.store(0, 1) }) == AGPU_OK && p.last == 1 && p.wait());
+	CHECK(p.at(0) == 1 && p.at(1) == 0 && m.count("client-batch") == 1);
+	p.end();
+	CHECK(m.stop() == G9_OK);
+	m.verify();
+}
+
+// A channel freed with work still out. The program may rely on this: its other channels show the error at once and take nothing more,
+// and its memory can be unmapped and freed, long before the limit of an unmap
+void free_busy_channel() {
+	Machine m;
+	if (!m.start(100000)) return;
+	Prog p(m);
+	nvc_accel_chan *other = p.channel();
+	CHECK(p.push({ p.gate(0) }) == AGPU_OK);
+	nvc_accel_chan_free(p.c, p.ch);
+	p.ch = nullptr;
+	CHECK(nvc_accel_chan_error(other));
+	CHECK(p.push({}, other) == AGPU_ENODEV);
+	const uint64_t at = mk_now_ns();
+	p.drop(*p.batch, BATCH);
+	p.drop(*p.data, DATA);
+	CHECK(mk_now_ns() - at < 5000000000ull);
+	nvc_accel_chan_free(p.c, other);
+	nvc_accel_bo_free(p.c, p.batch->bo);
+	nvc_accel_bo_free(p.c, p.data->bo);
+	nvc_accel_close(p.c);
+	CHECK(m.stop() == G9_OK);
+	m.verify();
+}
+
+// closed while asleep, with work queued: after the wake the worker gives back the core's slot and all its memory
+void close_asleep() {
+	Machine m;
+	if (!m.start()) return;
+	auto dma = [&] {
+		std::lock_guard<std::recursive_mutex> l(m.m);
+		return m.chip.liveDma();
+	};
+	const size_t before = dma();
+	{
+		Prog p(m);
+		m.power(1);
+		CHECK(p.push({ p.store(0, 1) }) == AGPU_OK);
+		nvc_accel_close(p.c);
+		m.power(2);
+		for (Buf &b : p.batch->pages) m.release(b.bus);
+		m.release(p.data->pages[0].bus);
+		nvc_accel_bo_free(nullptr, p.batch->bo);
+		nvc_accel_bo_free(nullptr, p.data->bo);
+	}
+	for (int i = 0; i < 20000 && dma() != before; i++) usleep(100);
+	CHECK(dma() == before);
+	std::vector<nvc_accel_conn *> all(G9_CLIENTS);
+	for (nvc_accel_conn *&c : all) CHECK(nvc_accel_open(&c) == AGPU_OK && nvc_accel_vm_init(c, 1ull << 40, 4096) == AGPU_OK);
+	for (nvc_accel_conn *c : all) nvc_accel_close(c);
+	for (int i = 0; i < 20000 && dma() != before; i++) usleep(100);
+	CHECK(dma() == before);
+	CHECK(m.stop() == G9_OK);
+	m.verify();
+}
+
 void full_queue() {
 	Machine m;
 	if (!m.start(100000)) return;
@@ -251,8 +322,11 @@ void full_queue() {
 	});
 	usleep(20000);
 	CHECK(rc == 100);
+	accel_g9_limits(0, 10000000000ull, 0);
+	const uint64_t at = mk_now_ns();
 	kill = true;
 	t.join();
+	CHECK(mk_now_ns() - at < 3000000000ull);		// at the abort, not at the push's limit
 	CHECK(rc == AGPU_EBUSY && seen == UINT32_MAX);
 	// and it gives up after its limit
 	accel_g9_limits(0, 5000000, 0);
@@ -526,7 +600,8 @@ void border() {
 
 struct Test { const char *name; void (*fn)(); };
 #define T(n) { #n, n }
-const Test tests[] = { T(without_a_core), T(arguments), T(basics), T(entries_512), T(full_queue), T(hang), T(unmap_under_load),
+const Test tests[] = { T(without_a_core), T(arguments), T(basics), T(entries_512), T(all_or_nothing), T(free_busy_channel), T(close_asleep),
+                       T(full_queue), T(hang), T(unmap_under_load),
                        T(close_under_load), T(sleep_and_wake), T(lost_chip), T(core_goes_away), T(border) };
 
 }
