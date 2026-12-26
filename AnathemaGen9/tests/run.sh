@@ -10,6 +10,18 @@ out=$(mktemp -d) || exit 1
 trap 'rm -rf "$out"' EXIT
 flags="-std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I."
 status=0
+# accel_g9 and the shared user client on it (run_accel.sh), beside everything else: address and undefined behaviour, and the threaded
+# test once more with the thread sanitizer
+# the shared client: beside this folder in the repository, or where G9_PUBLIC says
+[ -d ../../NVClean/src ] && : "${G9_PUBLIC:=$PWD/../..}" || : "${G9_PUBLIC:=$PWD/../../../gen9-public}"; export G9_PUBLIC
+if [ $# = 0 ] && [ -d "$G9_PUBLIC" ]; then
+	for k in accel client tsan; do
+		{
+			sh run_accel.sh "$out/$k.d" $k && TSAN_OPTIONS="suppressions=$PWD/tsan.supp" "$out/$k.d/test"
+			echo $? >"$out/$k.status"
+		} >"$out/$k.log" 2>&1 &
+	done
+fi
 ${CXX:-c++} $flags selfcheck.cpp -o "$out/selfcheck" &
 a=$!
 ${CXX:-c++} $flags g9_test.cpp ${G9_DRIVER:-../g9.cpp} -o "$out/g9_test" || status=1
@@ -75,6 +87,17 @@ cat "$out"/*/result
 
 echo "-- kit script"
 sh test_kit.sh || status=1
+
+if [ -d "$G9_PUBLIC" ]; then
+	wait
+	for k in accel client tsan; do
+		echo "-- user client: $k"
+		cat "$out/$k.log"
+		[ "$(cat "$out/$k.status" 2>/dev/null)" = 0 ] || status=1
+	done
+else
+	echo "skipped: accel_g9 and the user client need the public sources (G9_PUBLIC)"
+fi
 
 if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
 	${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -Werror -I.. ../g9_vfio.cpp ../g9.cpp -o "$out/gen9-vfio" && echo "ok  g9_vfio.cpp compiles" ||

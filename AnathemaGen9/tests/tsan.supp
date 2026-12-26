@@ -1,0 +1,8 @@
+# Races inside the shared client itself (notes/CLIENT-WISHES.md 6), by the function that accesses; nothing of ours is suppressed
+race_top:NVCleanGPUClient::execOn
+race_top:NVCleanGPUClient::teardown
+race_top:pollThread
+race_top:gsync_wait
+# The model, told that a page was given back, looks through the page tables, which the core writes under its own lock: the test harness
+# holds only the model's there
+race_top:g9sim::Chip::tableReaches

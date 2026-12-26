@@ -9,6 +9,7 @@
 // Build on Linux x86-64: g++ -std=c++17 -O2 -Wall -Wextra -static g9_vfio.cpp g9.cpp -o gen9-vfio
 // SPDX-License-Identifier: MIT
 #include "g9.h"
+#include "g9_border.h"
 #include "g9_proof.h"
 #include "g9_regs.h"
 #include <cstdarg>
@@ -23,7 +24,6 @@ int main() {
 }
 #else
 
-#include <algorithm>
 #include <csignal>
 #include <dirent.h>
 #include <emmintrin.h>
@@ -45,18 +45,12 @@ namespace {
 const char *const SYSFS = "/sys/bus/pci/devices/" DEVICE;
 
 constexpr uint32_t PAGE = 4096;
-constexpr uint64_t BAR0_SIZE = 16u << 20;		// GTTMMADR: registers in the first 2 MB (skl-vol02c, GTTMMADR)
-constexpr uint64_t REGISTERS = 2u << 20, GTT_AT = 8u << 20;	// the global table from 8 MB on (same page)
-// PCI config (skl-vol02c p.528-529 command, p.759 graphics control)
-constexpr uint32_t PCI_ID = 0x00, PCI_COMMAND = 0x04, PCI_REVISION = 0x08, PCI_GGC = 0x50;
+// where the table is, and the rules for our part of it: g9_border.h, shared with the kext
+using g9border::BAR0_SIZE; using g9border::REGISTERS; using g9border::GTT_AT; using g9border::OURS;
+// PCI config (skl-vol02c p.528-529 command)
+constexpr uint32_t PCI_ID = 0x00, PCI_COMMAND = 0x04, PCI_REVISION = 0x08;
+using g9border::PCI_GGC;
 constexpr uint16_t CMD_MEMORY = 1u << 1, CMD_MASTER = 1u << 2, CMD_NO_INTX = 1u << 10;
-// The global table (skl-vol05 p.89): 8 bytes a page. The firmware's picture is read through it, by the display and by the CPU through
-// the aperture, which is 256 MB unless the BIOS was set otherwise. We never go below that, whatever the entries say.
-constexpr uint32_t FLOOR = (256u << 20) / PAGE;
-constexpr uint32_t ROUND = (16u << 20) / PAGE;
-constexpr uint32_t OURS = 8192;				// entries the core may write from the border on; it needs about 4000
-constexpr uint32_t RING_REACH = (512u << 20) / PAGE;	// ring starts must lie below 512 MB (skl-vol02c p.781)
-constexpr uint32_t FILLER = 1024;			// one page in this many entries is a filler, not a picture
 constexpr uint64_t IOVA_FIRST = 1ull << 36;		// 64 GB: no address of the firmware's, so a fault there is ours
 constexpr unsigned WATCHDOG_S = 60;
 
@@ -350,35 +344,17 @@ void outLine(void *, const char *s) { say(s); }
 
 // ---- the global table
 
-// Where our part begins: behind the last entry the firmware uses, and never below FLOOR. A filler (one page named by very many entries,
-// as a firmware may fill what it does not need) doesn't count; a picture names every page once.
+// Where our part begins (g9_border.h says by which rules)
 void chooseBorder() {
-	std::vector<uint64_t> table(entries), present;		// read once: each read is a trip to the chip
-	for (uint32_t i = 0; i < entries; i++) {
-		table[i] = pteRead(i);
-		if (table[i] == ~0ull) refuse("the global table reads all ones: the chip does not answer");
-		if (table[i] & PTE_PRESENT) present.push_back(table[i]);
-	}
-	std::sort(present.begin(), present.end());
-	std::vector<uint64_t> fillers;
-	for (size_t i = 0, j = 0; i < present.size(); i = j) {
-		while (j < present.size() && present[j] == present[i]) j++;
-		if (j - i >= FILLER) fillers.push_back(present[i]);
-	}
-	uint32_t used = 0, pictures = 0, filled = 0;
-	for (uint32_t i = 0; i < entries; i++) {
-		if (!(table[i] & PTE_PRESENT)) continue;
-		if (std::binary_search(fillers.begin(), fillers.end(), table[i])) filled++;
-		else {
-			pictures++;
-			used = i + 1;
-		}
-	}
-	border = (std::max(used, FLOOR) + ROUND - 1) / ROUND * ROUND;
-	sayf("note    global table: %u entries; present: %u (and %u filler), the highest at %u", entries, pictures, filled, used ? used - 1 : 0);
+	std::vector<uint64_t> work(2 * size_t(entries));
+	g9border::Found f;
+	const g9border::Why why = g9border::choose(entries, pteRead, work.data(), f);
+	if (why == g9border::MUTE) refuse("the global table reads all ones: the chip does not answer");
+	border = f.border;
+	sayf("note    global table: %u entries; present: %u (and %u filler), the highest at %u", entries, f.pictures, f.filled,
+	     f.used ? f.used - 1 : 0);
 	sayf("note    our part of it begins at entry %u (%u MB); nothing below is written", border, border / 256);
-	if (uint64_t(border) + OURS > entries || uint64_t(border) + OURS > RING_REACH)
-		refuse("the firmware uses too much of the global table: no safe place for ours");
+	if (why == g9border::FULL) refuse("the firmware uses too much of the global table: no safe place for ours");
 }
 
 }
