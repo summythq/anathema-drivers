@@ -30,6 +30,8 @@ int main()
 	assert(fb3DWay(false, 0, false) == kFB3DNone);
 	assert(fb3DWay(true, 1, false) == kFB3DNone);
 	assert(fb3DOn(kFB3DDefault) && fb3DOn(kFB3DArg) && !fb3DOn(kFB3DOff) && !fb3DOn(kFB3DNone));
+	assert(fbWaitsForGen9(true, true, true));
+	assert(!fbWaitsForGen9(false, true, true) && !fbWaitsForGen9(true, false, true) && !fbWaitsForGen9(true, true, false));
 	puts("probe policy: ok");
 	return 0;
 }

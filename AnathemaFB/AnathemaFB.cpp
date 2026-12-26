@@ -138,6 +138,10 @@ public:
 
 	// the display pipe's contract (AnaScanout.h); the "AnathemaFB*" platform functions run the same code
 	static const AnaScanoutOps scanoutOps, scanoutOpsGen9;
+	uint64_t framesShown;          // Gen9: frames the display pipe has copied to the screen
+	bool gen9Waited;               // the wait for AnathemaGen9's answer ran out once: never again
+	bool gen9Pending();
+	void waitForGen9();
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);
 	static bool opDone(IOService *s, uint64_t seq);
@@ -513,9 +517,32 @@ IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService
 
 // IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
 // system sleep: the device loses its power, so the mode is set again on the way out of it.
+bool AnathemaFB::gen9Pending()
+{
+	OSObject *o = hw.pci ? hw.pci->copyProperty("AnathemaGen9Offer") : nullptr;
+	OSString *s = OSDynamicCast(OSString, o);
+	const bool pending = s && s->isEqualTo("pending");
+	OSSafeReleaseNULL(o);
+	return pending;
+}
+
+// Before the family's open, as NVCleanFB waits for its card: an accelerator that comes after it gets no display pipe
+void AnathemaFB::waitForGen9()
+{
+	uint32_t ms = 0;
+	while (ms < 10000 && !gen9Waited && gen9Pending()) {
+		IOSleep(50);
+		ms += 50;
+	}
+	if (ms >= 10000) gen9Waited = true;
+	if (ms) FB_LOG("output %u: waited %u ms for AnathemaGen9's answer%s", hw.head, ms, gen9Waited ? ": none" : "");
+}
+
 // The display server's connection: its task may give display surfaces twins (ANVGPU_SURFACE_TWIN).
 IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client)
 {
+	if (fbWaitsForGen9(hw.kind == kFBIntelGen9, type == kIOFBServerConnectType, hw.kind == kFBIntelGen9 && gen9Pending()))
+		waitForGen9();
 	const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
 	return rc;
@@ -742,6 +769,8 @@ const AnaScanoutOps AnathemaFB::scanoutOpsGen9 = {
 IOReturn AnathemaFB::opFlush(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	// Gen9: nothing to push, but AnathemaGen9's safe start counts these as "a frame reached the screen"
+	if (fb && fb->hw.kind == kFBIntelGen9 && fb->hw.pci) fb->hw.pci->setProperty("AnathemaFramesShown", ++fb->framesShown, 64);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }
