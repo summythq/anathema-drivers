@@ -17,6 +17,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
@@ -35,6 +37,7 @@
 #include "g9_border.h"
 #include "g9_proof.h"
 #include "g9_regs.h"
+#include "irq_line.h"
 #include "start_store.h"
 #include "start_wire.h"
 
@@ -249,6 +252,28 @@ bool isWindowServer(int pid)
 	return !strcmp(name, "WindowServer");
 }
 
+// Is the machine on its battery? No power source (a desktop PC, or nothing that reports one): mains
+bool onBattery()
+{
+	OSDictionary *match = IOService::serviceMatching("IOPMPowerSource");
+	if (!match) return false;
+	bool seen = false, plugged = false;
+	if (OSIterator *it = IOService::getMatchingServices(match)) {
+		while (OSObject *o = it->getNextObject()) {
+			IOService *s = OSDynamicCast(IOService, o);
+			OSObject *v = s ? s->copyProperty("ExternalConnected") : nullptr;
+			if (OSBoolean *b = OSDynamicCast(OSBoolean, v)) {
+				seen = true;
+				plugged = plugged || b->isTrue();
+			}
+			OSSafeReleaseNULL(v);
+		}
+		it->release();
+	}
+	match->release();
+	return seen && !plugged;
+}
+
 void proofLine(void *ctx, const char *text)
 {
 	IOLog("anathema-gen9: proof: %s\n", text);
@@ -280,6 +305,16 @@ class AnathemaGen9 : public NVCleanGPU {
 	uint32_t downWant, downDone;		// shutting down
 	// the worker's alone:
 	g9start::Wire wire;
+	// the completion interrupt, with anxg9irq=1
+	G9 *core;
+	IOWorkLoop *irqLoop;
+	IOFilterInterruptEventSource *irqSource;
+	g9irq::Line line;
+
+	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *src);
+	static void irqAction(OSObject *owner, IOInterruptEventSource *src, int count);
+	bool irqSetup();
+	void irqRemove();
 
 	g9start::Host host();
 	void answer(const char *what);
@@ -391,12 +426,65 @@ void AnathemaGen9::power()
 	acknowledgeSetPowerState();
 }
 
+// ---- the completion interrupt (irq_line.h) ----------------------------------------------------------------------------------
+bool AnathemaGen9::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
+{
+	g9irq::handle(&static_cast<AnathemaGen9 *>(owner)->line);
+	return false;			// all is done here: nothing for the work loop
+}
+void AnathemaGen9::irqAction(OSObject *, IOInterruptEventSource *, int) {}
+
+// The line's means, and the handler on the device's MSI; never on a pin, which others share. false: polling
+bool AnathemaGen9::irqSetup()
+{
+	line.h = g9irq::Host{
+		this,
+		[](void *c, uint32_t r) { return opRd(&static_cast<AnathemaGen9 *>(c)->hw, r); },
+		[](void *c, uint32_t r, uint32_t v) { opWr(&static_cast<AnathemaGen9 *>(c)->hw, r, v); },
+		[](void *c) { return g9Interrupt(static_cast<AnathemaGen9 *>(c)->core); },
+		[](void *) { accel_g9_irq_wake(); },
+		[](void *) { IODelay(1); },
+		[](void *c) { static_cast<AnathemaGen9 *>(c)->irqSource->enable(); },
+		[](void *c) { static_cast<AnathemaGen9 *>(c)->irqSource->disable(); },
+		[](void *c) { static_cast<AnathemaGen9 *>(c)->irqRemove(); },
+		[](void *, g9irq::Why why, uint32_t reg, uint32_t value) {
+			if (why == g9irq::ENABLED_ELSEWHERE) mk_log("no completion interrupt, polling: %s (%05x = %08x)", g9irq::whyText(why), reg, value);
+			else mk_log("no completion interrupt, polling: %s", g9irq::whyText(why));
+		},
+	};
+	int msi = -1, type = 0;
+	for (int i = 0; msi < 0 && dev->getInterruptType(i, &type) == kIOReturnSuccess; i++)
+		if (type & kIOInterruptTypePCIMessaged) msi = i;
+	if (msi < 0) {
+		g9irq::say(&line, g9irq::NO_MSI);
+		return false;
+	}
+	irqLoop = IOWorkLoop::workLoop();
+	irqSource = irqLoop ? IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, dev, msi) : nullptr;
+	if (!irqSource || irqLoop->addEventSource(irqSource) != kIOReturnSuccess) {
+		g9irq::say(&line, g9irq::NO_SOURCE);
+		OSSafeReleaseNULL(irqSource);
+		OSSafeReleaseNULL(irqLoop);
+		return false;
+	}
+	irqSource->disable();		// until the line is switched on
+	return true;
+}
+
+void AnathemaGen9::irqRemove()
+{
+	if (irqSource) irqLoop->removeEventSource(irqSource);
+	OSSafeReleaseNULL(irqSource);
+	OSSafeReleaseNULL(irqLoop);
+}
+
 void AnathemaGen9::work()
 {
 	// with 3 the window server's first start is what counts (SPEC D8); else the system comes up first
 	const uint64_t due = mk_now_ns() + (mode == 3 ? 0 : 20000000000ull);
 	const g9start::Host h = host();
 	bool begun = false;
+	uint64_t powerLooked = 0;
 	while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
 		power();
 		if (!begun && !asleep && mk_now_ns() >= due) {
@@ -404,7 +492,13 @@ void AnathemaGen9::work()
 			clientThreads = true;		// the note's thread runs for ever: the code must stay
 			g9start::wireBegin(&wire, h, G9_BUILD_ID, mode);
 		}
+		// mains or battery, for the core's clock: looked at now and then, told when it changes
+		if (!powerLooked || mk_now_ns() - powerLooked >= 2000000000ull) {
+			powerLooked = mk_now_ns();
+			accel_g9_battery(onBattery());
+		}
 		const bool busy = accel_g9_pump();
+		if (g9irq::storm(&line)) g9irq::say(&line, g9irq::STORM);
 		const uint32_t pid = __atomic_exchange_n(&askedPid, 0, __ATOMIC_ACQ_REL);
 		const bool none = __atomic_exchange_n(&noVk, 0, __ATOMIC_ACQ_REL);
 		if (!asleep && g9start::wireStep(&wire, h, (int)pid, mk_now_ns(), attached && !nvc_accel_ready(), none)) {
@@ -421,6 +515,7 @@ void AnathemaGen9::work()
 		                                                      (g9start::running(&wire.machine) && !wire.machine.desktop)))))
 			answer("refused");
 		if (__atomic_load_n(&downWant, __ATOMIC_ACQUIRE) && !__atomic_load_n(&downDone, __ATOMIC_ACQUIRE)) {
+			accel_g9_line_off();		// the master as it was found
 			g9start::wireShutdown(&wire, h);
 			__atomic_store_n(&downDone, 1, __ATOMIC_RELEASE);
 		}
@@ -479,9 +574,12 @@ Brought AnathemaGen9::bringUp()
 		return NO_SERVICE;
 	}
 
+	// Off unless asked for (SPEC D20). Without a handler the core is not asked to raise anything
+	cfg.interrupts = mk_boot_arg("anxg9irq", 0) == 1 && irqSetup();
 	int err = 0;
-	G9 *core = g9Start(&ops, &cfg, &err);
+	core = g9Start(&ops, &cfg, &err);
 	if (!core) {
+		irqRemove();
 		mk_log("g9Start: %d: no service", err);
 		return FAILED_PROOFS;
 	}
@@ -492,6 +590,11 @@ Brought AnathemaGen9::bringUp()
 	};
 	accel_g9_attach(core, &info);
 	attached = true;
+	if (cfg.interrupts) {
+		const AccelG9Line l = { &line, g9irq::lineOn, g9irq::lineOff, g9irq::lineGone };
+		accel_g9_line(&l);
+		if (line.on) mk_log("completion interrupt in use (MSI)");
+	}
 	if (!gpuclient_init()) {
 		mk_log("the user client could not be set up: no service");
 		return NO_SERVICE;

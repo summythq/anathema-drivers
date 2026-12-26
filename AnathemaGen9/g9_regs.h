@@ -51,6 +51,15 @@ constexpr uint32_t CLOCK_LIMIT_SANE = 60;		// 3 GHz: anything above is not a lim
 constexpr uint32_t PCODE_BOX = 0x138124, PCODE_DATA = 0x138128, PCODE_DATA1 = 0x13812C;
 constexpr uint32_t PCODE_BUSY = 0x80000000, PCODE_STATUS = 0xFF, PCODE_RING_TABLE = 0x08;
 
+// completion interrupt (SPEC D19): GT interrupt 0, bits 15:0 the render engine's, 31:16 the blitter's (skl-vol02c-al p.943,
+// kbl-vol02c-al p.952). ISR, IMR (1 = masked), IIR (sticky, write 1 to clear, keeps a second event: skl-vol12 p.153), IER. They need no
+// force wake (FACTS L5). The master control at 44200h is the display's too and is only ever read (skl-vol02c-mz p.35-37)
+constexpr uint32_t GT0_IMR = 0x44304, GT0_IIR = 0x44308, GT0_IER = 0x4430C;
+constexpr uint32_t MASTER_INT = 0x44200, MASTER_INT_ENABLE = 1u << 31;
+constexpr uint32_t GT0_OTHERS = 0xFFFF0000, GT0_RENDER = 0x0000FFFF;
+constexpr uint32_t IRQ_NOTIFY = 1u << 4, IRQ_CONTEXT_SWITCH = 1u << 8;	// PIPE_CONTROL notify; the list left or changed
+constexpr uint32_t IRQ_OURS = IRQ_NOTIFY | IRQ_CONTEXT_SWITCH;		// not the user interrupt, which a batch can raise at will
+
 // global
 constexpr uint32_t FAULT_REG = 0x4094;			// skl-vol02c p.106
 constexpr uint32_t TLB_CTRL = 0x4260;			// skl-vol02c p.741
@@ -95,6 +104,7 @@ constexpr uint32_t MI_LOAD_REGISTER_IMM = 0x22u << 23;			// p.958-959; length 2n
 constexpr uint32_t MI_BATCH_BUFFER_START_PPGTT = (0x31u << 23) | (1u << 8) | 1;	// p.926-930
 constexpr uint32_t PIPE_CONTROL = 0x7A000004;				// p.1057-1064
 constexpr uint32_t PC_DEPTH_FLUSH = 1u << 0, PC_STATE_INV = 1u << 2, PC_CONST_INV = 1u << 3, PC_VF_INV = 1u << 4;
+constexpr uint32_t PC_NOTIFY = 1u << 8;
 constexpr uint32_t PC_DC_FLUSH = 1u << 5, PC_FLUSH_ENABLE = 1u << 7, PC_TEXTURE_INV = 1u << 10, PC_INSTR_INV = 1u << 11;
 constexpr uint32_t PC_RT_FLUSH = 1u << 12, PC_WRITE_IMM = 1u << 14, PC_TLB_INV = 1u << 18, PC_CS_STALL = 1u << 20;
 constexpr uint32_t PC_STORE_INDEX = 1u << 21, PC_GGTT = 1u << 24;

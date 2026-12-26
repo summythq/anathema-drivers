@@ -57,7 +57,7 @@ global entries again, wakes, resets, programs the registers. Queued jobs stay. U
 
 ## Render clock (SPEC D16, D17)
 The limits are read once at start (145998h); if they make no sense nothing is ever asked. Default policy: the highest is asked before a
-turn is launched and held while a job runs or waits; T1 after the last job the efficient one, T2 after it the lowest (mains 5 s and 30 s,
+turn is launched and held while a job runs or waits; T1 after the last job the efficient one, T2 after it the lowest (mains 1 s and 5 s,
 battery 100 ms and 1 s; g9SetBattery, g9SetClockTimes). Decided in g9Pump and at launch, written only on a change, no waits.
 
 | State | The clock |
@@ -71,6 +71,29 @@ battery 100 ms and 1 s; g9SetBattery, g9SetClockTimes). Decided in g9Pump and at
 
 The hardware's up and down logic, its thresholds, its interrupts and render standby are not used. The ring clock table (G9Config.ringClock,
 off) goes through the power controller's mailbox at start and wake: 2 ms per wait, and the first timeout or error ends its use for good.
+
+## Completion interrupt (SPEC D19, G9Config.interrupts, off by default)
+With the field off no register and no ring dword differs. With it on, each job fence and the kernel fence raise "PIPE_CONTROL notify",
+and a context switch raises its own (needed: a turn ends only when the engine has gone idle). The core programs the render half of GT
+interrupt 0 (IMR, IIR, IER; the blitter's half is kept) and the engine's IMR. It never writes the master control 44200h or any display
+register. Off before every reset (so also in sleep and stop) and re-armed after the run that follows it.
+
+g9Interrupt reads IIR, writes back our bits, and repeats up to three times, so an event held back during the clear is taken too. g9Pump
+clears a bit that stayed over two calls (it would block every further edge of the MSI). Off for good: 4096 interrupts with no g9Pump
+between, more than 20000 in 100 ms, or bits that don't clear more than 64 times. A client can raise the notify from a batch, so a hostile
+one can cost everybody the interrupt, and only that: completion is still found by polling.
+
+What the caller (kext) has to do:
+1. g9Start with `interrupts`. Then register the handler; it calls g9Interrupt and, on true, wakes the pump thread. No lock in the handler.
+2. Have the master control's bit 31 (44200h) set by whoever owns the PCI interrupt and the display's sources (DRIVER-QUESTIONS 20).
+3. Keep pumping on a timer. Lengthen its step only while g9GetStats().interrupts has moved since the last step; shorten it at once when not.
+4. g9Sleep, g9Wake: nothing to do. A handler may still be called; it returns false while the core is disarmed.
+5. Before g9Stop: unregister the handler and wait until none runs (g9InterruptOff first is fine). g9Stop frees what the handler reads.
+
+What the simulated chip has to model: 44304h (IMR), 44308h (IIR: write 1 to clear, one further event held back and shown after the
+clear), 4430Ch (IER), upper halves preserved; 20A8h gating bits 4 and 8 on the way to IIR; the notify of PIPE_CONTROL bit 8 (bit 4) and
+a context status event (bit 8); 44200h read only (bit 31 set or not, pending bit 0); an edge to the line when (IIR & IER) | others goes
+from zero to non-zero with bit 31 set; no force wake needed for 4xxxxh; reset values IMR all ones, IER 0, or firmware leftovers.
 
 ## Isolation
 Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. One
@@ -92,4 +115,3 @@ context 1 s; sleep 1 s; client job 2 s; leaving 200 ms. Register waits count ste
   internal buffers: nothing documented. A batch can read any register with MI_STORE_REGISTER_MEM (the chip allows it).
 - SPEC 11: not applied: 0703 (L3CNTLREG bit 9), 0803 (full reset after a GAM fault), 0875 (no lite restore happens), the display-matched
   hashing bits (7014h bit 13, E194h bit 8, 4DDCh, 7008h), and the batch-writer's rules (HARDWARE 13b).
-- No interrupts; the caller polls with g9Pump.

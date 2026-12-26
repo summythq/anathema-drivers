@@ -3,7 +3,17 @@
 // the core linked in has a fault planted (run.sh does that), and a proof must fail; which one and why is printed.
 // SPDX-License-Identifier: MIT
 #include "g9_sim.h"
+// the proofs hold the core's handle themselves; the owner of the interrupt line needs it too
+namespace {
+G9 *held;
+G9 *heldStart(const G9Ops *ops, const G9Config *cfg, int *err) { return held = g9Start(ops, cfg, err); }
+int heldStop(G9 *h) { if (held == h) held = nullptr; return g9Stop(h); }
+}
+#define g9Start heldStart
+#define g9Stop heldStop
 #include "../g9_proof.h"
+#undef g9Start
+#undef g9Stop
 #include <csignal>
 #include <functional>
 #include <unistd.h>
@@ -60,7 +70,16 @@ Result prove(Chip &chip) {
 			delay(c, us);
 		};
 	}
+	if (chip.cfg.interrupts)		// the owner of the line (SPEC D20)
+		chip.onEdge = [&chip] {
+			chip.setMaster(false);
+			if (held) g9Interrupt(held);
+			chip.setMaster(true);
+		};
+	chip.setMaster(chip.cfg.interrupts);
 	bool good = g9proof::run(ops, cfg, { nullptr, line });
+	chip.onEdge = nullptr;
+	held = nullptr;
 	Result r{ good, first("FAILED"), 0, 0 };
 	for (auto &l : lines) {
 		r.passed += l.rfind("ok ", 0) == 0;
@@ -109,6 +128,7 @@ void goodChip(const char *kind) {
 	Config c;
 	bool measured = !strcmp(kind, "measured");
 	if (measured) { c.device = 0x3e92; c.revision = 0; c.ggc = 0x01c1; c.border = 65536; }     // as the report of 3e92 has it
+	c.interrupts = !strcmp(kind, "irq");
 	Chip chip(c);
 	chip.tlbRegOnly = !strcmp(kind, "tlb");
 	chip.slowSave = !strcmp(kind, "slow");
@@ -189,6 +209,19 @@ int main(int argc, char **argv) {
 		breaks("a cache table entry that does not hold", "running: the cache tables", [](Chip &c) { c.stuckReg = 0xc808; }, "the cache tables");
 		breaks("an engine that stops at the highest clock", "running: the render clock", [](Chip &c) { c.diesAtStep = c.highStep(); },
 		       "the render clock");
+		for (int way = 0; way < 4; way++) {
+			Config c;
+			c.interrupts = true;
+			Chip chip(c);
+			chip.irqSeries = way & 1;
+			chip.irqResetClears = way & 2;
+			Result r = prove(chip);
+			bool ok = r.good && r.passed == 15 && chip.violations.empty() && chip.handled > 20;
+			check(ok, "the proofs with interrupts");
+			for (auto &v : chip.violations) printf("  chip: %s\n", v.c_str());
+			printf("%s  proofs with interrupts (20A8h %s, a reset %s them): %llu taken\n", ok ? "ok" : "FAIL",
+			       way & 1 ? "in series" : "aside", way & 2 ? "clears" : "keeps", (unsigned long long)chip.handled);
+		}
 		{
 			Config c;
 			c.ringClock = true;

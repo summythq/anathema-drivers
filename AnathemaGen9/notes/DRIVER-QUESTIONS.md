@@ -45,3 +45,9 @@ Still open
 18. Render clock: A024h = D92h enables the up and down logic with its interrupts masked; the thresholds (FACTS L22) are not written, which
     FACTS L19 only infers to be allowed. Does a render reset keep A008h-A168h? Everything is written again.
 19. Does "until B0" in kbl-vol16 include B0 for 0581 (83A4h) too, as FACTS L23 says for 9430h? 0581 is left at A0 only.
+20. Who sets the master interrupt enable (44200h bit 31)? It gates the display's interrupts as well: setting it delivers whatever display
+    sources firmware or the framebuffer driver left enabled, clearing it blocks theirs. So the core only reads it. Without it nothing
+    arrives. The owner of the line (kext with the framebuffer driver) has to decide; if the framebuffer driver runs its own service routine
+    on the same line, it should follow skl-vol12 p.153-154 (master off, find, clear, master on), which also gives our pending bit a new edge.
+21. Does a render engine reset change 44304h-4430Ch? Their page says "Reset: soft". The core disarms before and arms after, either way.
+22. Is the engine's IMR (20A8h) in series with the GT IMR (44304h)? Both pages say "masked bits are not reported in the IIR"; both are set.

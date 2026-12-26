@@ -748,3 +748,32 @@ Read each register after wake before changing anything: firmware may already dif
 - Linear surfaces cost more than tiled ones; a linear base not cache-line aligned is "a very large performance hit in
   addition" (kbl-vol07 p.106, sampling section). Render surface base and pitch should be 64-byte aligned (inference for
   writes).
+
+## 18. Routing the render engine's interrupts to the CPU (added by the driver writer for SPEC D19)
+
+| What | Detail | Source |
+|---|---|---|
+| GT interrupt 0 | 44300h ISR, 44304h IMR, 44308h IIR, 4430Ch IER; bits 15:0 render CS, 31:16 blitter CS; reset "soft", power well PG0 | skl02c-al p.943-944; kbl02c-al p.952 |
+| Render bits used | 0 MI user interrupt, 4 PIPE_CONTROL notify, 8 context switch (3 error, 7 page fault, 11 semaphore wait) | same |
+| Engine mask | IMR 20A8h, default FFFFFFFFh; unmasked bits are reported in the IIR and persist until cleared | skl02c-al p.1095; kbl02c-al p.1108 |
+| Flow | event, ISR, AND NOT IMR, rising edge sets sticky IIR (write 1 clears; a second event is queued and sets it again), AND IER, ORed by category into MASTER_INT_CTL, AND bit 31, then PCI device 2 (MSI or line) | skl12 p.153-154 |
+| Service routine | clear master bit 31, read categories, read and clear the IIRs, set bit 31 | skl12 p.154 |
+| Master control 44200h | bit 31 R/W master enable for all graphics interrupts; 30, 24:16 display and PCU pending; 0 render pending; all but bit 31 read only; reset "soft", default 0 | skl02c-mz p.35-37; kbl02c-mz p.37-39 |
+| MSI | one message; "if the device writes the same message multiple times, only one of those messages is guaranteed to be serviced" | skl02c-mz, Message Control (PCI AEh) |
+
+Every enable behind the master (added by the glue writer for SPEC D20; kext/irq_line.h reads them and writes none). Each block is ISR,
+IMR, IIR, IER at +0, +4, +8, +Ch; all "Reset: soft". PDF pages of the register volumes, the same addresses in both:
+
+| IER | Block (MASTER_INT_CTL pending bit, skl02c-mz p.35-37) | skl02c | kbl02c |
+|---|---|---|---|
+| 4430Ch (31:16) | GT 0: render 15:0 (bit 0), blitter 31:16 (bit 1) | al p.943 | al p.952 |
+| 4431Ch | GT 1: VCS1, VCS2 (bits 2, 3) | al p.945 | al p.954 |
+| 4432Ch | GT 2: GTPM (bit 4) | al p.947 | al p.956 |
+| 4433Ch | GT 3: video enhancement (bit 6) | al p.949 | al p.958 |
+| 4440Ch, 4441Ch, 4442Ch | display pipes A, B, C (bits 16-18); pipe A in power well PG1, B and C in PG2 | al p.470 | al p.476 |
+| 4444Ch | display ports (bit 20) | al p.513 | al p.518 |
+| 4446Ch | display miscellaneous (bit 22) | al p.511 | al p.516 |
+| 4448Ch | audio codec (bit 24) | al p.144 | al p.150 |
+| 444ECh | PCU (bit 30) | mz p.541 | mz p.547 |
+| C400Ch | south display / PCH (bit 23), "Always on" | mz p.879 | mz p.902 |
+

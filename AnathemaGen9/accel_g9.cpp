@@ -42,6 +42,8 @@ constexpr uint64_t PAGE = 4096, SPACE = 1ull << 48, HAW = 1ull << 39;		// HAW: w
 constexpr uint32_t MARKS = 1056;		// jobs of a connection that have not finished: its queue (1024) and a turn (16), with room
 constexpr uint32_t ROOM = 512 + 2;		// what the client asks room for at most: 512 pushes and its "+2"
 constexpr uint32_t STEP_US = 200;
+// the pump's sleep while work is out and completion interrupts arrive (SPEC D19): they wake it, this only covers a lost one
+constexpr uint32_t LONG_STEP_US = 2000;
 
 struct Mark { uint64_t job, value; };
 
@@ -85,6 +87,12 @@ struct State {
 	int event, pumpEvent;
 	uint64_t unmapNs, pushNs, killedNs;
 	void (*notify)(void);
+	// the completion interrupt
+	AccelG9Line line;		// all nullptr: polling alone
+	bool battery;
+	uint32_t stepUs;		// the pump's sleep while work is out
+	uint64_t interrupts;		// of the core's, at the last pump
+	uint32_t irqWoke;		// atomic: set by the handler, which takes no lock
 } g;
 
 bool lost() { return g.unsafe || (g.core && g9Lost(g.core)); }
@@ -132,6 +140,7 @@ bool refreshAll() {
 	for (nvc_accel_conn *n = g.conns; n; n = n->next) changed |= refresh(n);
 	if (g.core && g9Lost(g.core) && !g.lostTold) {
 		g.lostTold = true;
+		if (g.line.off) g.line.off(g.line.ctx);
 		mk_log("gen9: the chip is lost: no more work for anyone");
 		changed = true;
 	}
@@ -198,6 +207,7 @@ const char *familyName(int f) {
 bool accel_g9_init(void) {
 	if (g.lock) return true;
 	g.lock = IOLockAlloc();
+	g.stepUs = STEP_US;
 	g.unmapNs = 10000000000ull;
 	g.pushNs = 30000000000ull;		// above unmapNs: a push waits for an unmap of another thread
 	g.killedNs = 2000000000ull;
@@ -218,13 +228,55 @@ void accel_g9_attach(G9 *core, const AccelG9Info *info) {
 	g.info = *info;
 	g.asleep = g.lostTold = g.unsafe = false;
 	g.norphans = 0;
+	g.line = AccelG9Line{};
+	g.stepUs = STEP_US;
+	g.interrupts = 0;
+	g9SetBattery(core, g.battery);
 	IOLockUnlock(g.lock);
+}
+
+void accel_g9_battery(bool battery) {
+	IOLockLock(g.lock);
+	if (battery != g.battery) {
+		g.battery = battery;
+		if (g.core) g9SetBattery(g.core, battery);
+	}
+	IOLockUnlock(g.lock);
+}
+
+void accel_g9_line(const AccelG9Line *line) {
+	IOLockLock(g.lock);
+	g.line = *line;
+	if (g.core && !g.asleep && !lost() && g.line.on) g.line.on(g.line.ctx);
+	IOLockUnlock(g.lock);
+}
+
+void accel_g9_line_off(void) {
+	IOLockLock(g.lock);
+	if (g.line.off) g.line.off(g.line.ctx);
+	IOLockUnlock(g.lock);
+}
+
+void accel_g9_irq_wake(void) {
+	__atomic_store_n(&g.irqWoke, 1, __ATOMIC_RELEASE);
+	// without the lock, which this context can't take. A wake between the pump's last look and its sleep is lost: then the step ends it
+	IOLockWakeup(g.lock, &g.pumpEvent, false);
+}
+
+uint32_t accel_g9_step(void) {
+	IOLockLock(g.lock);
+	const uint32_t us = g.stepUs;
+	IOLockUnlock(g.lock);
+	return us;
 }
 
 int accel_g9_detach(void) {
 	int r = G9_OK;
 	IOLockLock(g.lock);
 	if (g.core) {
+		// first of all: g9Stop frees what a handler reads
+		if (g.line.gone) g.line.gone(g.line.ctx);
+		g.line = AccelG9Line{};
 		g9Pump(g.core);
 		refreshAll();				// what finished in time is told as finished
 		for (nvc_accel_conn *n = g.conns; n; n = n->next) n->left = true;
@@ -251,6 +303,11 @@ bool accel_g9_pump(void) {
 			else g.orphans[i] = g.orphans[--g.norphans];
 		changed = refreshAll();
 		busy = !g.asleep && !g9Lost(g.core) && (!g9Idle(g.core) || g.norphans);
+		// long only while interrupts have arrived since the last pump
+		G9Stats stats;
+		g9GetStats(g.core, &stats);
+		g.stepUs = busy && stats.interrupts != g.interrupts ? LONG_STEP_US : STEP_US;
+		g.interrupts = stats.interrupts;
 		wake();
 	}
 	IOLockUnlock(g.lock);
@@ -261,10 +318,11 @@ bool accel_g9_pump(void) {
 void accel_g9_idle(bool busy) {
 	uint64_t until;
 	IOLockLock(g.lock);
-	if (!g.kicked) {
-		clock_interval_to_deadline(busy ? STEP_US : 100000, kMicrosecondScale, &until);
+	if (!g.kicked && !__atomic_load_n(&g.irqWoke, __ATOMIC_ACQUIRE)) {
+		clock_interval_to_deadline(busy ? g.stepUs : 100000, kMicrosecondScale, &until);
 		IOLockSleepDeadline(g.lock, &g.pumpEvent, until, THREAD_UNINT);
 	}
+	__atomic_store_n(&g.irqWoke, 0, __ATOMIC_RELEASE);		// the pump follows
 	g.kicked = false;
 	IOLockUnlock(g.lock);
 }
@@ -279,6 +337,7 @@ bool accel_g9_sleep(void) {
 	bool ok = true;
 	IOLockLock(g.lock);
 	g.asleep = true;
+	if (g.line.off) g.line.off(g.line.ctx);		// the master as found before the power goes
 	if (g.core) ok = g9Sleep(g.core);
 	const bool changed = refreshAll();
 	IOLockUnlock(g.lock);
@@ -291,6 +350,7 @@ bool accel_g9_wake(void) {
 	IOLockLock(g.lock);
 	if (g.core) ok = g9Wake(g.core);
 	g.asleep = false;
+	if (g.core && ok && g.line.on) g.line.on(g.line.ctx);		// decided anew
 	const bool changed = refreshAll();
 	wake();
 	kickLocked();

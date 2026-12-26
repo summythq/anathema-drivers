@@ -11,6 +11,11 @@ namespace {
 void leftAlone(const Machine &m)
 {
 	mk_log("the chip is left alone: %s", whyText(m.why));
+	if (m.why == UNREADABLE) {
+		// nothing is known of earlier starts, and another build would read it no better
+		mk_log("to try again: restart, which reads it again; if that does not help, remove /private/var/db/anathema-gen9.state and restart");
+		return;
+	}
 	const char *again = m.why == FAILED_LAST && m.note.failures < GIVE_UP ? "the next start tries again" :
 	                    m.why == DOUBT ? "the next start tries again" :
 	                    m.why == PROOFS_FAILED ? "start with anxgen9=1 or 2" : "another build starts fresh";

@@ -141,3 +141,13 @@ Closed: L3 entry 62 (B09Ch) is written by the core now; 3e92 reads B09Ch = 00000
 
 Open (2026-12-25): on a lost chip, g9Stop still writes A008h (the lowest step, 0A800000h). Test clock_of_a_lost_chip_is_left_alone
 asks for no clock register write at all once g9Lost is true, g9Stop included.
+
+## Completion interrupt (SPEC D19, D20; H.18; skl12 p.153-154, skl02c-al p.943-944, p.1095, skl02c-mz p.35-37)
+
+- Open, both run: whether IMR 20A8h gates the CPU path in series with 44304h; whether a render reset clears the render halves of
+  44304h-4430Ch ("Reset: soft"). Also run from firmware leftovers (44304h open, enables and pending bits set).
+- ASSUMED: every status entry raises bit 8 (skl06 p.24); a second event while pending is one deep; the ISR reads 0 (pulses); a warm
+  reset (power) clears everything; a message is delivered late at most, merged, or lost where a test says so.
+- The display is modelled as pipe A's four registers only; the other groups behind 44200h are not.
+- Seen: a job's end raises notify and then a context switch, so two events, and each mishandling of one is covered by the other;
+  only a job followed by another of its client's in the same turn has one (irq_one_event_per_job).

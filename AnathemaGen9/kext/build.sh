@@ -26,7 +26,7 @@ I=("-I$src" "-I$N" "-I$N/kext")
 BID=$(cat "$src"/g9*.cpp "$src"/g9*.h "$src"/accel_g9.* "$src"/start_record.* "$here"/*.cpp "$here"/*.h "$here"/*.c "$N"/kext/gpu{client,sync,limit}.cpp |
 	shasum -a 256 | cut -c1-16)
 # the kernel stack is 16 KiB: no large frames
-for f in "$src/g9" "$src/accel_g9" "$src/start_record" "$here/AnathemaGen9" "$here/start_store" "$here/start_wire"; do
+for f in "$src/g9" "$src/accel_g9" "$src/start_record" "$here/AnathemaGen9" "$here/irq_line" "$here/start_store" "$here/start_wire"; do
 	clang++ "${F[@]}" "${CXX[@]}" "${R[@]}" "${I[@]}" "-DG9_BUILD_ID=\"$BID\"" -Wframe-larger-than=2048 -Werror=frame-larger-than= -c "$f.cpp" -o "$O/$(basename "$f").o"
 done
 for f in gpuclient gpusync gpulimit surffence; do

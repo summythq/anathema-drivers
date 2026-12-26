@@ -117,8 +117,11 @@ constexpr uint32_t WINDOW = AT_IMAGES + SLOTS * (IMAGE_PAGES + 1);
 constexpr uint32_t STEP_US = 10;
 constexpr uint32_t US_WAKE = 50000, US_IDLE = 100000, US_READY = 10000, US_GDRST = 10000, US_TLB = 10000, US_FIRST = 1000000;
 constexpr uint32_t US_SLEEP = 1000000, US_MAILBOX = 2000;
+// a storm: so many interrupts with no g9Pump between, or in NS_IRQ_WINDOW; or acknowledgements that don't take
+constexpr uint32_t IRQ_UNPUMPED = 4096, IRQ_PER_WINDOW = 20000, IRQ_STUCK = 64;
+constexpr uint64_t NS_IRQ_WINDOW = 100000000ull;
 // SPEC D16: T1 and T2 on mains power, then on battery
-constexpr uint64_t NS_CLOCK[2][2] = {{5000000000ull, 30000000000ull}, {100000000ull, 1000000000ull}};
+constexpr uint64_t NS_CLOCK[2][2] = {{1000000000ull, 5000000000ull}, {100000000ull, 1000000000ull}};
 constexpr uint64_t NS_LIMIT = 2000000000ull, NS_LEAVE = 200000000ull;
 
 struct Table {						// one page of a client's tables
@@ -165,6 +168,11 @@ struct G9 {
 	uint32_t loose[5];
 	uint64_t turn, turnLast, progressAt, limit;
 	uint64_t tlbAsked, tlbDone, dmaPages;
+	// completion interrupt. armed, dead, sincePump, stuck and count are also used by the interrupt handler: atomically
+	bool irqWanted, irqStale, irqNoMasterSaid;
+	uint32_t irqArmed, irqDead, irqSincePump, irqStuck;
+	uint32_t irqImrOthers, irqIerOthers;		// the blitter's halves, as read when armed
+	uint64_t irqCount, irqWindowAt, irqWindowCount;
 	Table *limbo;
 	G9Stats stats;
 };
@@ -186,6 +194,84 @@ bool waitReg(G9 *h, uint32_t reg, uint32_t mask, uint32_t want, uint32_t us) {
 		delay(h, STEP_US);
 	}
 	return false;
+}
+
+// ---- completion interrupt (SPEC D19)
+
+template <typename T> T load(const T &v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+template <typename T> void store(T &v, T to) { __atomic_store_n(&v, to, __ATOMIC_RELEASE); }
+template <typename T> T bump(T &v) { return __atomic_add_fetch(&v, T(1), __ATOMIC_ACQ_REL); }
+
+bool irqNotify(const G9 *h) { return h->irqWanted && !load(h->irqDead); }
+
+// Takes our bits out of the identity register. The register holds a second event back and shows it after the clear, hence the loop
+bool irqTake(G9 *h) {
+	uint32_t v = rd(h, GT0_IIR);
+	if (v == 0xFFFFFFFF || !(v & IRQ_OURS)) return false;
+	for (uint32_t i = 0; i < 3 && (v & IRQ_OURS); i++) {
+		wr(h, GT0_IIR, v & IRQ_OURS);
+		v = rd(h, GT0_IIR);
+		if (v == 0xFFFFFFFF) return true;
+	}
+	if (v & IRQ_OURS) bump(h->irqStuck);
+	return true;
+}
+
+// around every reset, sleep and stop: nothing of the render engine reaches the line. The mask in the engine needs force wake
+void irqDisarm(G9 *h) {
+	if (!h->irqWanted || h->lost) return;
+	store(h->irqArmed, 0u);
+	wr(h, GT0_IER, rd(h, GT0_IER) & GT0_OTHERS);
+	wr(h, GT0_IMR, rd(h, GT0_IMR) | GT0_RENDER);
+	wr(h, IMR, 0xFFFFFFFF);
+}
+
+// whatever firmware or a reset left in the render half is replaced; the blitter's half stays as found
+void irqArm(G9 *h) {
+	if (!irqNotify(h) || h->lost || h->asleep) return;
+	uint32_t ier = rd(h, GT0_IER), imr = rd(h, GT0_IMR);
+	if (ier == 0xFFFFFFFF && imr == 0xFFFFFFFF) return;
+	h->irqIerOthers = ier & GT0_OTHERS;
+	h->irqImrOthers = imr & GT0_OTHERS;
+	wr(h, GT0_IER, h->irqIerOthers);
+	wr(h, GT0_IMR, h->irqImrOthers | GT0_RENDER);
+	wr(h, GT0_IIR, GT0_RENDER);			// old events, twice for the one held back
+	wr(h, GT0_IIR, GT0_RENDER);
+	wr(h, IMR, ~IRQ_OURS);
+	wr(h, GT0_IMR, h->irqImrOthers | (GT0_RENDER & ~IRQ_OURS));
+	h->irqStale = false;
+	h->irqWindowAt = now(h);
+	h->irqWindowCount = load(h->irqCount);
+	store(h->irqSincePump, 0u);
+	store(h->irqStuck, 0u);
+	store(h->irqArmed, 1u);
+	wr(h, GT0_IER, h->irqIerOthers | IRQ_OURS);
+	if (!h->irqNoMasterSaid && !(rd(h, MASTER_INT) & MASTER_INT_ENABLE)) {
+		h->irqNoMasterSaid = true;
+		h->ops.log(h->ops.ctx, "g9: the master interrupt control is off and is the line owner's to set: nothing arrives until then\n");
+	}
+}
+
+// From g9Pump: notices a storm, and clears a bit that stayed from one call to the next, as it would let no further edge through
+void irqLook(G9 *h) {
+	if (!load(h->irqArmed)) return;
+	store(h->irqSincePump, 0u);
+	uint64_t t = now(h), n = load(h->irqCount);
+	if (t - h->irqWindowAt >= NS_IRQ_WINDOW) {
+		if (n - h->irqWindowCount > IRQ_PER_WINDOW) {
+			g9InterruptOff(h);
+			h->ops.log(h->ops.ctx, "g9: interrupt storm; polling only from now on\n");
+			return;
+		}
+		h->irqWindowAt = t;
+		h->irqWindowCount = n;
+	}
+	bool pending = rd(h, GT0_IIR) & IRQ_OURS;
+	if (pending && h->irqStale) {
+		irqTake(h);
+		pending = false;
+	}
+	h->irqStale = pending;
 }
 
 // ---- render clock (FACTS L19, L20). Its registers are the power controller's, outside the engine: writes need no force wake
@@ -273,6 +359,7 @@ void ringTable(G9 *h) {
 void lose(G9 *h, const char *why) {
 	if (h->lost) return;
 	h->lost = true;
+	store(h->irqArmed, 0u);				// the handler leaves a lost chip alone too
 	h->ops.log(h->ops.ctx, "g9: %s; the engine is given up, %llu pages may still be in its reach\n", why,
 	           static_cast<unsigned long long>(h->dmaPages));
 }
@@ -500,6 +587,7 @@ bool forceWake(G9 *h) {
 
 // The render engine alone (HW 11, FACTS L6). false: the chip did not answer
 bool reset(G9 *h) {
+	irqDisarm(h);
 	h->stats.resets++;
 	wr(h, MI_MODE, MI_MODE_STOP);
 	waitReg(h, MI_MODE, MI_MODE_IDLE, MI_MODE_IDLE, US_IDLE);		// a hung engine may never say so
@@ -643,7 +731,8 @@ uint32_t ringBegin(Context &x) {
 
 void fence(G9 *h, Context &x, uint64_t value) {
 	pipeControl(x, PC_CS_STALL);			// GPGPU mode wants one before a post-sync write (skl-vol02a p.1057-1064)
-	pipeControl(x, PC_FLUSH_ENABLE | PC_CS_STALL | PC_WRITE_IMM | PC_GGTT, addr(h, fenceAt(x.slot)), value);
+	uint32_t notify = irqNotify(h) ? PC_NOTIFY : 0;
+	pipeControl(x, PC_FLUSH_ENABLE | PC_CS_STALL | PC_WRITE_IMM | PC_GGTT | notify, addr(h, fenceAt(x.slot)), value);
 }
 
 uint64_t readFence(G9 *h, const Context &x) {
@@ -738,7 +827,9 @@ bool settle(G9 *h) {
 	            PC_STORE_INDEX, PPHWSP_SCRATCH);
 	fence(h, h->kernel, ++h->turn);
 	submit(h, arm(h, h->kernel, head, h->empty.bus[0], CTX_CONTROL_RESTORE, false), 0);
-	return finishOwn(h, nullptr);
+	if (!finishOwn(h, nullptr)) return false;
+	irqArm(h);
+	return true;
 }
 
 // ---- turns
@@ -1009,6 +1100,7 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 	h->keepTables = cfg->keepCacheTables;
 	h->clockPolicy = cfg->clock <= G9_CLOCK_HIGH ? cfg->clock : uint8_t(G9_CLOCK_LEAVE);
 	h->ringClock = cfg->ringClock;
+	h->irqWanted = cfg->interrupts;
 	memcpy(h->clockNs, NS_CLOCK, sizeof(NS_CLOCK));
 	h->limit = NS_LIMIT;
 	for (uint32_t &v : h->loose) v = 0xFFFFFFFF;		// not read yet
@@ -1056,6 +1148,7 @@ int g9Stop(G9 *h) {
 
 void g9Pump(G9 *h) {
 	if (h->lost || h->asleep) return;
+	irqLook(h);
 	readStatus(h);
 	if (h->active) poll(h);
 	schedule(h);
@@ -1071,7 +1164,26 @@ bool g9Idle(const G9 *h) {
 
 bool g9Lost(const G9 *h) { return h->lost; }
 void g9SetLimit(G9 *h, uint64_t ns) { h->limit = ns; }
-void g9GetStats(const G9 *h, G9Stats *out) { *out = h->stats; }
+void g9GetStats(const G9 *h, G9Stats *out) {
+	*out = h->stats;
+	out->interrupts = load(h->irqCount);
+}
+
+bool g9Interrupt(G9 *h) {
+	if (!load(h->irqArmed) || !irqTake(h)) return false;
+	bump(h->irqCount);
+	if (bump(h->irqSincePump) > IRQ_UNPUMPED || load(h->irqStuck) > IRQ_STUCK) g9InterruptOff(h);
+	return true;
+}
+
+// writes the two registers from what was read at arming: no read-modify-write beside the core's own
+void g9InterruptOff(G9 *h) {
+	store(h->irqDead, 1u);
+	uint32_t armed = 1;
+	if (!__atomic_compare_exchange_n(&h->irqArmed, &armed, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+	wr(h, GT0_IER, h->irqIerOthers);
+	wr(h, GT0_IMR, h->irqImrOthers | GT0_RENDER);
+}
 
 void g9GetClock(G9 *h, G9Clock *out) {
 	*out = G9Clock{h->low * 50, h->efficient * 50, h->high * 50, h->asked * 50, 0};

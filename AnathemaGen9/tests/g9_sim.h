@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -39,6 +40,7 @@ struct Config {
 	bool keepCacheTables = false;       // SPEC D14: the core is told to leave the MOCS tables alone
 	uint8_t clock = G9_CLOCK_WORK;      // SPEC D16
 	bool ringClock = false;             // SPEC D17
+	bool interrupts = false;            // SPEC D19
 	uint32_t rpCaps = 0x00070917;       // 145998h (F.L20), 50 MHz units: highest 23, efficient 9, lowest 7: 1150, 450, 350 MHz. A GUESS
 	int mailbox = 0;                    // 0 answers, 1 always busy, 2 answers with an error, 3 never answers
 	uint8_t mbEfficient = 10;           // its reply to command 1Ah
@@ -121,7 +123,38 @@ public:
 	}
 	Chip(const Chip &) = delete;
 
-	G9Config g9cfg() const { return { cfg.device, cfg.revision, entries, cfg.border, cfg.keepCacheTables, cfg.clock, cfg.ringClock }; }
+	G9Config g9cfg() const { return { cfg.device, cfg.revision, entries, cfg.border, cfg.keepCacheTables, cfg.clock, cfg.ringClock, cfg.interrupts }; }
+	// ---- interrupts (H.18; skl12 p.153-154, skl02c-al p.943-944, skl02c-mz p.35-37)
+	// Open in the manuals, so both ways are run: does IMR 20A8h gate the CPU path in series with 44304h; does a render reset clear the
+	// render halves of 44304h-4430Ch ("reset: soft")
+	bool irqSeries = true, irqResetClears = true;
+	uint32_t irqImr = IMR_OFF, irqIer = IER_OTHER, irqIir = IIR_OTHER, irqQueued = 0;
+	uint32_t deImr = 0xffffffff, deIer = 0, deIir = 0;      // display pipe A (44400h-4440Ch): another driver's
+	bool master = false;                // 44200h bit 31: the owner of the line sets it
+	// what goes wrong on purpose
+	bool loseEdges = false;             // messages that never arrive
+	bool storm = false;                 // the event is there again the moment it is cleared
+	bool slowAck = false;               // half a millisecond passes after every register access of the handler
+	bool slowIrqRegs = false;           // the same after every access to the interrupt registers, the pump's too
+	uint64_t lateNs = 0;                // how long a message takes to reach the handler
+	uint32_t stuckIir = 0;              // bits that don't clear
+	uint64_t edges = 0, handled = 0;    // messages the chip sent, and how often the handler ran
+	std::function<void()> onEdge;       // the owner's handler
+	// the other owners' bits: the blitter's halves and one of its errors pending but not enabled
+	static constexpr uint32_t IMR_OFF = 0xfffeffff, IER_OTHER = 0x00010000, IIR_OTHER = 0x00080000;
+	void setMaster(bool on) { master = on; line(); }
+	// as firmware or an earlier owner may leave the render engine's halves
+	void leaveInterrupts() { irqImr = 0xfffe0000; irqIer = IER_OTHER | 0x1111; irqIir = IIR_OTHER | 0x0111; }
+	void displayEvent() { deIir |= 1; line(); }
+	// an interrupt event of the render engine, bits of skl02c-al p.944
+	void event(uint32_t bits) {
+		uint32_t mask = irqImr | (irqSeries ? reg(R_IMR) : 0);     // skl02c-al p.1095: masked bits aren't reported in the IIR
+		bits &= ~mask;
+		if (!bits) return;
+		irqQueued |= bits & irqIir;                    // skl12 p.153: a second one is held back
+		irqIir |= bits;
+		line();
+	}
 	// ---- the render clock (F.L19, L20), in steps of 50/3 MHz
 	uint32_t lowStep() const { return (cfg.rpCaps >> 16 & 0xff) * 3; }
 	uint32_t highStep() const { return (cfg.rpCaps & 0xff) * 3; }
@@ -151,7 +184,7 @@ public:
 	// Start of one call into the core: a wait without limit shows as simulated time running away inside it
 	void call() { callStart = t; callOps = 0; }
 	// Time passing while nobody talks to the chip
-	void idle(uint32_t us) { t += (uint64_t)us * 1000; run(); call(); }
+	void idle(uint32_t us) { t += (uint64_t)us * 1000; run(); call(); deliver(); call(); }
 
 	void violate(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
 		char s[256];
@@ -228,6 +261,11 @@ public:
 		for (auto &d : fw) d = Fw{};
 		junkSlots();                                    // ASSUMED: firmware may leave anything in them
 		for (uint32_t i = cfg.border; i < entries; i++) setPte(i, 0);
+		irqImr = IMR_OFF;                               // skl12 p.153: a warm reset resets all interrupt logic
+		irqIer = IER_OTHER;
+		irqIir = IIR_OTHER;
+		irqQueued = deIer = deIir = 0;
+		master = lineUp = edgePending = false;
 		clearEngine();
 		tlb.clear();
 		walkCache.clear();
@@ -288,6 +326,7 @@ private:
 
 	// what reset and power leave in registers the core reads or changes for speed (H.17.7, F.L23); 9424h bit 0 ASSUMED set
 	void speedDefaults() {
+		regs[R_IMR] = 0xffffffff;                       // skl02c-al p.1095
 		regs[0x4a30] = 0x0200fe00;
 		regs[0x9008] = 0x181;
 		regs[0xb100] = 0x00810000;
@@ -488,6 +527,7 @@ private:
 	void fault(uint64_t va, const char *why, Src src) {
 		stuck = true;
 		counts["fault"]++;
+		event(1u << 7);
 		regs[R_FAULT] = 1;
 		regs[R_EIR] |= 0x10;
 		if (src == RING || src == INDIRECT || !quietFaults) violate("page fault in the core's own commands (%s, %llx)", why, (unsigned long long)va);
@@ -718,6 +758,7 @@ private:
 		p[16 + csbWrite * 2] = reason;
 		p[17 + csbWrite * 2] = id;
 		p[31] = csbWrite;
+		event(1u << 8);                                 // skl06 p.24: every entry raises the context switch interrupt
 	}
 	void takePending(uint32_t reason, uint32_t id) {
 		cur[0] = next[0];
@@ -870,7 +911,7 @@ private:
 		if (h >> 29) return bad("unknown command type");
 		switch (op) {
 		case 0x00: break;
-		case 0x02: counts["user-interrupt"]++; break;                                   // skl02a p.1028
+		case 0x02: counts["user-interrupt"]++; event(1); break;                         // skl02a p.1028
 		case 0x05:                                                                      // MI_ARB_CHECK
 			if (src == INDIRECT) violate("MI_ARB_CHECK in an indirect or per context batch");    // skl02c-al p.1083
 			done();
@@ -1031,6 +1072,7 @@ private:
 		if (flushed == 0x1021) dirty = false;
 		if (stall && (f & 1u << 5) && (reg(R_L3SQC4) & 1u << 21) && src == INDIRECT) counts["wa-0572"]++;     // skl16 p.17
 		if (f & 1u << 8) counts["notify"]++;
+		struct Notify { Chip *c; bool on; ~Notify() { if (on) c->event(1u << 4); } } after{ this, (f & 1u << 8) != 0 };   // after the write
 		if (lri) {
 			cmdWrite(src, d[2] & 0x7ffffc, d[4]);
 			return;
@@ -1048,6 +1090,67 @@ private:
 		if (memWrite(src, g, a, (uint32_t)v)) memWrite(src, g, a + 4, (uint32_t)(v >> 32));
 	}
 	bool lastNull = false;
+	bool lineUp = false, edgePending = false, inIsr = false;
+	uint64_t edgeAt = 0;
+	// MSI: one message when the gated sum goes from nothing to something with the master on (skl12 p.154)
+	void line() {
+		bool up = master && ((irqIir & irqIer) != 0 || (deIir & deIer) != 0);
+		if (up && !lineUp) { edgePending = true; edgeAt = t; edges++; }
+		lineUp = up;
+	}
+	void deliver() {
+		if (!edgePending || inIsr || !onEdge || t < edgeAt + lateNs) return;
+		edgePending = false;
+		if (loseEdges) return;
+		inIsr = true;
+		handled++;
+		onEdge();
+		inIsr = false;
+	}
+	static bool isIrqReg(uint32_t r) { return r >= 0x44200 && r <= 0x4430c; }
+	void inIsrNot(const char *what) { if (inIsr) violate("%s in interrupt context", what); }
+	uint32_t irqRead(uint32_t r) {
+		switch (r) {
+		case 0x44200:                                   // skl02c-mz p.35-37
+			return (master ? 1u << 31 : 0) | ((irqIir & irqIer & 0xffff) ? 1 : 0) | ((irqIir & irqIer & 0xffff0000) ? 2 : 0) |
+			       ((deIir & deIer) ? 1u << 16 : 0);
+		case 0x44304: return irqImr;
+		case 0x44308: return irqIir;
+		case 0x4430c: return irqIer;
+		case 0x44400: return 0;
+		case 0x44404: return deImr;
+		case 0x44408: return deIir;
+		case 0x4440c: return deIer;
+		}
+		return 0;                                       // 44300h: live status, pulses are gone
+	}
+	void irqWrite(uint32_t r, uint32_t v) {
+		switch (r) {
+		case 0x44200: violate("the core writes the master interrupt control"); return;        // SPEC D20
+		case 0x44304:
+			if ((v ^ irqImr) >> 16) violate("44304h: the blitter's half changed (%08x)", v);
+			irqImr = v;
+			break;
+		case 0x44308:
+			if (v >> 16) violate("44308h: a blitter interrupt cleared (%08x)", v);
+			{
+				uint32_t cleared = irqIir & v & ~stuckIir;
+				irqIir &= ~cleared;
+				line();
+				uint32_t again = (irqQueued & cleared) | (storm ? cleared : 0);
+				irqQueued &= ~cleared;
+				irqIir |= again;
+			}
+			break;
+		case 0x4430c:
+			if ((v ^ irqIer) >> 16) violate("4430Ch: the blitter's half changed (%08x)", v);
+			irqIer = v;
+			break;
+		case 0x44400: case 0x44404: case 0x44408: case 0x4440c: violate("the core writes a display interrupt register (%x)", r); return;
+		default: violate("write of the read only interrupt register %x", r); return;
+		}
+		line();
+	}
 	uint32_t runStep = 0, mbData = 0, mbData1 = 0, mbCommand = 0, mbStatus = 0;
 	uint64_t clockAt = 0, mbDone = 0, mbFirst = 0;
 	bool mbFailed = false;
@@ -1166,6 +1269,14 @@ private:
 			i = engine ? regs.erase(i) : std::next(i);
 		}
 		junkSlots();                                    // ASSUMED: nothing says what a reset leaves in them (H.16.5)
+		regs[R_IMR] = 0xffffffff;
+		if (irqResetClears) {
+			irqImr = (irqImr & 0xffff0000) | 0xffff;
+			irqIer &= 0xffff0000;
+			irqIir &= 0xffff0000;
+			irqQueued &= 0xffff0000;
+			line();
+		}
 		tableDefaults();
 		clearEngine();
 		csbWrite = (uint32_t)(t >> 7) % 6;              // F.L3: the value after a reset isn't stated
@@ -1236,7 +1347,7 @@ private:
 			{ 0xa188, 0xa188 }, { 0xa270, 0xa278 }, { 0xb004, 0xb11c }, { 0xc800, 0xc8fc }, { 0xe100, 0xe4f0 }, { 0x44200, 0x44310 },
 			{ 0x101008, 0x101008 }, { 0x4a30, 0x4a30 }, { 0x9008, 0x9008 }, { 0x9044, 0x9044 }, { 0x9424, 0x9424 },
 			{ 0xa008, 0xa00c }, { 0xa01c, 0xa01c }, { 0xa024, 0xa030 }, { 0xa068, 0xa070 }, { 0xa168, 0xa168 }, { 0x138124, 0x13812c },
-			{ 0x145998, 0x145998 }, { 0xa26c, 0xa26c }, { 0x44074, 0x44074 }, { 0x108040, 0x108040 }, { 0x130044, 0x130044 },
+			{ 0x145998, 0x145998 }, { 0x44400, 0x4440c }, { 0xa26c, 0xa26c }, { 0x44074, 0x44074 }, { 0x108040, 0x108040 }, { 0x130044, 0x130044 },
 		};
 		if (r & 3) return false;
 		for (auto &x : ranges)
@@ -1259,6 +1370,7 @@ private:
 		return (!(d & D_RENDER) || fw[0].ack) && (!(d & D_MEDIA) || fw[1].ack) && (!(d & D_GT) || fw[2].ack);
 	}
 	void tick(uint64_t ns) {
+		deliver();
 		t += ns;
 		if (t - callStart > 30000000000ull || ++callOps > 20000000) {
 			fprintf(stderr, "sim: VIOLATION a wait without limit (30 s of simulated time or 2e7 operations inside one call)\n");
@@ -1267,10 +1379,24 @@ private:
 		run();
 	}
 
+	// what may be touched: from the handler only the render engine's interrupt path; with the field off none of it at all
+	void irqRules(uint32_t r, bool write, uint32_t v) {
+		if (inIsr && !(isIrqReg(r) || (r == R_IMR))) violate("register %x touched in interrupt context", r);
+		if (!cfg.interrupts) {
+			if (isIrqReg(r)) violate("interrupt register %x touched although no interrupts were asked for", r);
+			if (write && r == R_IMR && v != 0xffffffff) violate("an engine interrupt unmasked although none was asked for (20A8h)");
+		}
+	}
 	uint32_t rd(uint32_t r) {
 		tick(500);
 		regReads++;
+		irqRules(r, false, 0);
 		if (allOnes) return 0xffffffff;
+		if (isIrqReg(r) || (r >= 0x44400 && r <= 0x4440c)) {
+			uint32_t v = irqRead(r);
+			if ((inIsr && slowAck) || slowIrqRegs) { t += 500000; run(); }
+			return v;
+		}
 		if (!known(r)) { violate("read of register %x which the notes don't have", r); return 0; }
 		if (!awake(r)) { violate("read of register %x without force wake", r); return 0x5a5a0000 ^ (uint32_t)t; }
 		switch (r) {
@@ -1317,7 +1443,13 @@ private:
 	void wr(uint32_t r, uint32_t v) {
 		tick(500);
 		regWrites++;
+		irqRules(r, true, v);
 		if (allOnes) return;
+		if (isIrqReg(r) || (r >= 0x44400 && r <= 0x4440c)) {
+			irqWrite(r, v);
+			if ((inIsr && slowAck) || slowIrqRegs) { t += 500000; run(); }
+			return;
+		}
 		if (!known(r)) { violate("write of register %x which the notes don't have", r); return; }
 		if (r >= 0xa008 && r <= 0xa168 && r != R_ACK_GT) clockWrites++;
 		if (!awake(r) && r != 0xa008 && r != 0xa00c) {      // F.L19: the two requests need no force wake
@@ -1514,23 +1646,25 @@ private:
 	static void sWr(void *c, uint32_t r, uint32_t v) { self(c).wr(r, v); }
 	static uint64_t sRdPte(void *c, uint32_t i) {
 		Chip &s = self(c);
+		s.inIsrNot("a global table read");
 		s.tick(200);
 		s.regReads++;
 		if (s.allOnes) return ~0ull;
 		if (i >= s.entries) { s.violate("read of global entry %u beyond the table", i); return 0; }
 		return s.ggtt[i];
 	}
-	static void sWrPte(void *c, uint32_t i, uint64_t v) { self(c).wrPte(i, v); }
+	static void sWrPte(void *c, uint32_t i, uint64_t v) { self(c).inIsrNot("a global table write"); self(c).wrPte(i, v); }
 	static uint64_t sNow(void *c) { self(c).tick(100); return self(c).t; }
-	static void sDelay(void *c, uint32_t us) { self(c).tick((uint64_t)us * 1000 + 1); }
+	static void sDelay(void *c, uint32_t us) { self(c).inIsrNot("a wait"); self(c).tick((uint64_t)us * 1000 + 1); }
 	static void sBarrier(void *c) { self(c).barriers++; }
 	static void sFlush(void *c, const void *, size_t) { self(c).counts["flush"]++; }
-	static bool sAlloc(void *c, uint32_t n, G9Mem *m) { return self(c).alloc(n, m); }
-	static void sFree(void *c, G9Mem *m) { self(c).freeMem(m); }
-	static void *sHeap(void *c, size_t n) { return self(c).heapAlloc(n); }
-	static void sUnheap(void *c, void *p, size_t n) { self(c).heapFree(p, n); }
+	static bool sAlloc(void *c, uint32_t n, G9Mem *m) { self(c).inIsrNot("an allocation"); return self(c).alloc(n, m); }
+	static void sFree(void *c, G9Mem *m) { self(c).inIsrNot("a free"); self(c).freeMem(m); }
+	static void *sHeap(void *c, size_t n) { self(c).inIsrNot("an allocation"); return self(c).heapAlloc(n); }
+	static void sUnheap(void *c, void *p, size_t n) { self(c).inIsrNot("a free"); self(c).heapFree(p, n); }
 	static void sLog(void *c, const char *fmt, ...) {
 		Chip &s = self(c);
+		s.inIsrNot("a log line");
 		char b[256];
 		va_list ap;
 		va_start(ap, fmt);

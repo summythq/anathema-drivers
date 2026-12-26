@@ -53,3 +53,5 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
 - 2026-12-25 second run on the same chip: Mesa's Vulkan driver on this core and the shared client, from Linux, in one program. All 11 steps passed
   (notes/REPORT-3e92-pictures-2026-12-25.txt): compute, textures, depth, blending, a triangle; no colour value of the two pictures is off by more
   than 1 of 255 from those of a software renderer. Speed is far too low, cause not known yet.
+- 2026-12-26 driver writer (completion interrupt), model writer (its simulated chip and tests), glue writer (the line, pump and clock calls).
+  Tool logs checked: our notes and Intel's manuals only; one listing of file names by the glue writer named folders outside, none opened.

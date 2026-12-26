@@ -47,7 +47,7 @@ bool openFile()
 		if (!e) break;
 		const bool hopeless = e == ENOSPC || e == EDQUOT || e == EISDIR || e == EINVAL || e == ELOOP || e == EIO;
 		if (hopeless || mk_now_ns() - start > OPEN_NS - 2000000000ull) {
-			mk_log("start note: %s not writable (error %d)", kPath, e);
+			mk_log("start note: %s cannot be opened for reading and writing (error %d)", kPath, e);
 			return false;
 		}
 		IOSleep(50);			// with anxgen9=3 the window server is about to start

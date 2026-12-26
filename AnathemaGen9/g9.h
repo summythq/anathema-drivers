@@ -35,7 +35,7 @@ enum { G9_SKL = 1, G9_KBL, G9_CFL, G9_CML };
 const G9Chip *g9Probe(uint16_t device);                 // nullptr: not in our table, hands off
 
 // what render clock is asked for. WORK: the highest before a job goes to the chip and while jobs run or wait; T1 after the last one the
-// efficient one, T2 after it the lowest (needs g9Pump). T1 and T2: 5 s and 30 s on mains power, 100 ms and 1 s on battery
+// efficient one, T2 after it the lowest (needs g9Pump). T1 and T2: 1 s and 5 s on mains power, 100 ms and 1 s on battery
 // LEAVE: nothing is written; what was asked before stays
 enum { G9_CLOCK_WORK = 0, G9_CLOCK_LEAVE, G9_CLOCK_LOW, G9_CLOCK_EFFICIENT, G9_CLOCK_HIGH };
 
@@ -47,6 +47,7 @@ struct G9Config {
 	bool keepCacheTables = false;       // leave the cacheability tables (MOCS) as reset left them. For measuring only; false: set them
 	uint8_t clock = G9_CLOCK_WORK;      // the clock policy from the start on
 	bool ringClock = false;             // also ask the power controller, through its mailbox, for a ring clock to match. For measuring
+	bool interrupts = false;            // raise the render engine's interrupt at each job's end; the caller owns the line (g9Interrupt)
 };
 uint32_t g9Entries(uint16_t ggc);                       // 0: no global table
 
@@ -57,7 +58,7 @@ enum { G9_CLIENTS = 127, G9_JOB_BATCHES = 16, G9_IDLE_ROOM = 514 };
 struct G9;                              // the core, opaque
 struct G9Client;                        // opaque
 struct G9Batch { uint64_t va; uint32_t bytes; };        // 8 byte aligned; ends itself
-struct G9Stats { uint64_t jobs, switches, hangs, resets, tlbs, statusEntries; };
+struct G9Stats { uint64_t jobs, switches, hangs, resets, tlbs, statusEntries, interrupts; };      // interrupts: found to be ours
 struct G9Info {
 	uint32_t sliceMask, subsliceMask, eus;              // as the fuses say; subslices are the same in every slice; eus: enabled ones in all
 	uint64_t timestampHz;                               // of the render engine's timestamp; 0: not known
@@ -71,6 +72,10 @@ int g9Stop(G9 *h);
 void g9Pump(G9 *h);                                     // reads status, retires jobs, finds hangs, starts what comes next. From a timer or an interrupt
 bool g9Idle(const G9 *h);
 bool g9Lost(const G9 *h);
+// With G9Config.interrupts. These two alone may be called without the lock and from interrupt context: they take no lock, don't wait,
+// allocate and log nothing, and touch only the render engine's own interrupt registers. No call of either may run during or after g9Stop.
+bool g9Interrupt(G9 *h);                                // was it ours? Then acknowledged: have g9Pump called soon
+void g9InterruptOff(G9 *h);                             // off for good; polling goes on
 void g9SetLimit(G9 *h, uint64_t ns);                    // how long one job may run. 2 s unless set
 void g9GetStats(const G9 *h, G9Stats *out);
 void g9GetInfo(G9 *h, G9Info *out);                     // reads registers: under the lock like the rest

@@ -11,13 +11,52 @@ namespace {
 
 int checks, bad, failedTests;
 bool tlbRegOnly, slowSave, measured;    // this run's kind of chip
+bool withIrq;                           // every test with the completion interrupt and a listening owner
+const char *plant;                      // G9_PLANT: a fault put into the core's register accesses, which the irq_ tests must catch
 
 // A test that names no chip gets the run's: the measured one is that Coffee Lake, the display's part as the report had ours begin
 Config kindConfig() {
 	Config c;
 	if (measured) { c.device = 0x3e92; c.revision = 0; c.border = 65536; }
+	c.interrupts = withIrq;
 	return c;
 }
+
+// Faults of the kind a core could have, made from outside it: what it reads and writes is changed on the way
+struct Plant {
+	static uint32_t (*rd)(void *, uint32_t);
+	static void (*wr)(void *, uint32_t, uint32_t);
+	static bool hung;                   // a reset of a busy engine has gone by
+	static const char *phase;           // "sleep", "stop" or ""
+	static bool is(const char *n) { return plant && !strcmp(plant, n); }
+	static uint32_t read(void *c, uint32_t r) {
+		uint32_t v = rd(c, r);
+		if (is("iir-clear-first") && r == 0x44308) { wr(c, r, v & 0xffff); v = rd(c, r); }
+		return v;
+	}
+	static void write(void *c, uint32_t r, uint32_t v) {
+		if (is("iir-kept") && r == 0x44308) return;
+		if (is("blitter-half") && (r == 0x44304 || r == 0x4430c)) v &= 0xffff;
+		if (r == 0x941c && !((Chip *)c)->engineIdle()) hung = true;
+		if (is("no-rearm") && hung && ((r == 0x4430c && (v & 0xffff)) || (r == 0x44304 && (v & 0xffff) != 0xffff))) return;
+		if (((is("sleep-armed") && !strcmp(phase, "sleep")) || (is("stop-armed") && !strcmp(phase, "stop"))) &&
+		    ((r == 0x4430c && !(v & 0xffff)) || (r == 0x44304 && (v & 0xffff) == 0xffff))) return;
+		wr(c, r, v);
+	}
+	static void put(Chip &on) {
+		if (!plant) return;
+		hung = false;
+		phase = "";
+		rd = on.ops.rd;
+		wr = on.ops.wr;
+		on.ops.rd = read;
+		on.ops.wr = write;
+	}
+};
+uint32_t (*Plant::rd)(void *, uint32_t);
+void (*Plant::wr)(void *, uint32_t, uint32_t);
+bool Plant::hung;
+const char *Plant::phase = "";
 #define CHECK(x) do { checks++; if (!(x)) { bad++; if (bad < 8) printf("  line %d: %s\n", __LINE__, #x); } } while (0)
 
 // H.1, F.L16: the ids the notes have
@@ -49,17 +88,32 @@ struct Env {
 		chip.tlbRegOnly = tlbRegOnly;
 		chip.slowSave = slowSave;
 		if (measured) chip.asMeasured();
+		Plant::put(chip);
 	}
+	bool wake = false;                  // the handler has asked for the pump
+	uint64_t ours = 0;                  // interrupts the core called its own
+	// the owner of the line (SPEC D20): master off, the core's call, master on, wake the pump
+	void listen() {
+		chip.onEdge = [this] {
+			chip.setMaster(false);
+			if (h && g9Interrupt(h)) { wake = true; ours++; }
+			chip.setMaster(true);
+		};
+		chip.setMaster(true);
+	}
+	void deaf() { chip.setMaster(false); chip.onEdge = nullptr; }
 	bool start() {
 		int err = 0;
 		chip.call();
 		h = g9Start(&chip.ops, &cfg, &err);
 		CHECK(h != nullptr);
 		if (!h) printf("  g9Start: %d (%s)\n", err, chip.lastLog.c_str());
+		if (h && cfg.interrupts) listen();
 		return h;
 	}
 	void pump(uint32_t us = 20) { chip.call(); g9Pump(h); chip.idle(us); }
-	int stop() { chip.call(); int r = g9Stop(h); h = nullptr; return r; }
+	int stop() { deaf(); chip.call(); Plant::phase = "stop"; int r = g9Stop(h); Plant::phase = ""; h = nullptr; return r; }
+	bool sleep() { chip.call(); Plant::phase = "sleep"; bool ok = g9Sleep(h); Plant::phase = ""; return ok; }
 	~Env() {
 		if (h) {
 			int r = stop();
@@ -1355,7 +1409,7 @@ void clock_follows_the_work() {
 		c = clockOf(e);
 		CHECK(c.askedMHz == 350 && c.runningMHz == 350);
 	};
-	times(5000, 30000);
+	times(1000, 5000);
 	e.chip.call();
 	g9SetBattery(e.h, true);
 	times(100, 1000);
@@ -1365,9 +1419,9 @@ void clock_follows_the_work() {
 	g9SetClockTimes(e.h, false, 10000000, 40000000);
 	times(10, 40);
 	e.chip.call();
-	g9SetClockTimes(e.h, true, 20000000, 30000000);
+	g9SetClockTimes(e.h, true, 20000000, 60000000);
 	g9SetBattery(e.h, true);
-	times(20, 30);
+	times(20, 60);
 	CHECK(e.chip.askedAtBatch == HIGH);
 }
 
@@ -1552,6 +1606,392 @@ void ring_clock_and_the_mailbox() {
 	}
 }
 
+// ---- SPEC D19, D20: the completion interrupt (H.18). Each runs on both readings of the two things the manuals leave open, and from
+// firmware leftovers
+struct Way { bool series, resetClears, leftovers; };
+const Way ways[] = { { true, true, false }, { true, false, false }, { false, true, false }, { false, false, false }, { true, true, true },
+                     { false, false, true } };
+
+Config irqConfig() {
+	Config c = kindConfig();
+	c.interrupts = true;
+	return c;
+}
+void setWay(Env &e, const Way &w) {
+	e.chip.irqSeries = w.series;
+	e.chip.irqResetClears = w.resetClears;
+	if (w.leftovers) e.chip.leaveInterrupts();
+}
+// nothing left that could raise the render engine's interrupt (the blitter's bits are not ours)
+bool disarmed(const Env &e) { return !(e.chip.irqIer & 0xffff); }
+
+// pumps only when the handler asks for it. No timer
+bool byInterruptAlone(Env &e, std::vector<std::unique_ptr<Cl>> &cl, uint32_t ms = 200) {
+	uint64_t end = e.chip.time() + ms * 1000000ull;
+	for (;;) {
+		bool all = true;
+		for (auto &c : cl) all &= c->finished() == c->last;
+		if (all) return true;
+		if (e.chip.time() > end) return false;
+		if (e.wake) {
+			e.wake = false;
+			e.chip.call();
+			g9Pump(e.h);
+		} else
+			e.chip.idle(20);
+	}
+}
+// a timer beside the interrupt, as the kext has it
+bool byBoth(Env &e, std::vector<std::unique_ptr<Cl>> &cl, uint32_t ms = 2000) {
+	uint64_t end = e.chip.time() + ms * 1000000ull;
+	for (;;) {
+		bool all = true;
+		for (auto &c : cl) all &= c->finished() == c->last;
+		if (all) return true;
+		if (e.chip.time() > end) return false;
+		for (int i = 0; i < 10 && !e.wake; i++) e.chip.idle(20);
+		e.wake = false;
+		e.chip.call();
+		g9Pump(e.h);
+	}
+}
+std::vector<std::unique_ptr<Cl>> clients(Env &e, int n) {
+	std::vector<std::unique_ptr<Cl>> v;
+	for (int i = 0; i < n; i++) {
+		v.emplace_back(new Cl(e));
+		v.back()->map(DATA);
+	}
+	return v;
+}
+void jobs(std::vector<std::unique_ptr<Cl>> &cl, int n, uint32_t base) {
+	for (int j = 0; j < n; j++)
+		for (auto &c : cl) CHECK(c->store(DATA + 4 * (j % 64), base + j));
+}
+void stored(std::vector<std::unique_ptr<Cl>> &cl, int n, uint32_t base) {
+	for (auto &c : cl) CHECK(c->pages[DATA].cpu[(n - 1) % 64] == base + n - 1);
+}
+
+void irq_alone_finishes_jobs() {
+	for (auto &w : ways) {
+		Env e(irqConfig());
+		setWay(e, w);
+		if (!e.start()) return;
+		limit(e, 20);
+		CHECK(!g9Interrupt(e.h) || w.leftovers);        // nothing of ours is pending
+		auto cl = clients(e, 3);
+		jobs(cl, 30, 100);
+		CHECK(byInterruptAlone(e, cl));
+		stored(cl, 30, 100);
+		// one at a time, from an idle engine
+		for (int i = 0; i < 5; i++) {
+			CHECK(cl[0]->store(DATA, i));
+			CHECK(byInterruptAlone(e, cl));
+		}
+		// after the reset of a hung engine
+		{
+			Cl h(e);
+			h.map(DATA);
+			CHECK(h.submit({ h.loop() }) == G9_OK);
+			CHECK(pumpUntilDead(h));
+			CHECK(h.close() == G9_OK);
+		}
+		jobs(cl, 10, 200);
+		CHECK(byInterruptAlone(e, cl));
+		stored(cl, 10, 200);
+		// after sleep
+		CHECK(e.sleep());
+		CHECK(disarmed(e) || w.leftovers);
+		uint64_t edges = e.chip.edges;
+		e.chip.powerLoss();
+		e.wake = false;
+		e.chip.idle(1000);
+		CHECK(e.chip.edges == edges);
+		e.chip.call();
+		CHECK(g9Wake(e.h));
+		e.chip.setMaster(true);
+		jobs(cl, 10, 300);
+		CHECK(byInterruptAlone(e, cl));
+		stored(cl, 10, 300);
+		for (int i = 0; i < 100; i++) e.pump();                 // a late status entry is still its own
+		uint64_t before = e.chip.edges;
+		rest(e, 50);
+		CHECK(e.chip.edges == before);                  // no interrupt without work
+		e.chip.call();
+		CHECK(!g9Interrupt(e.h));
+		G9Stats s{};
+		g9GetStats(e.h, &s);
+		CHECK(s.interrupts >= e.ours && e.ours > 20);
+		if (bad) { printf("  series %d, reset clears %d, leftovers %d\n", w.series, w.resetClears, w.leftovers); return; }
+	}
+}
+
+// A job whose context goes on raises one event, the notify: no context switch behind it to make up for one mishandled. A client
+// alone may have several jobs in one turn (SPEC D1), so they are queued while another client holds the engine
+void irq_one_event_per_job() {
+	for (auto &w : ways) {
+		Env e(irqConfig());
+		setWay(e, w);
+		if (!e.start()) return;
+		Cl a(e), gate(e);
+		Buf d = a.map(DATA), g = gate.map(DATA);
+		// pumps only when asked, until `done`; false: nobody asked
+		auto until = [&](uint64_t done) {
+			for (int i = 0; i < 300 && a.finished() < done; i++) {
+				if (e.wake) {
+					e.wake = false;
+					e.chip.call();
+					g9Pump(e.h);
+				} else
+					e.chip.idle(20);
+			}
+			return a.finished() == done;
+		};
+		for (int round = 0; round < 3; round++) {
+			d.cpu[0] = d.cpu[1] = d.cpu[2] = g.cpu[0] = 0;
+			Cmds hold, job[3];
+			hold.waitFor(DATA, 1).end();
+			CHECK(gate.run(hold));
+			for (int i = 0; i < 3; i++) {
+				job[i].waitFor(DATA + 4 * i, 1).end();
+				CHECK(a.run(job[i]));
+			}
+			g.cpu[0] = 1;
+			CHECK(gate.wait());
+			for (int i = 0; i < 100; i++) e.pump();          // the engine has a's turn, and what that raised is taken
+			e.wake = false;
+			for (int i = 0; i < 3; i++) {
+				d.cpu[i] = 1;
+				CHECK(until(a.last - 2 + i));
+			}
+			if (bad) { printf("  series %d, reset clears %d, round %d\n", w.series, w.resetClears, round); return; }
+		}
+	}
+}
+
+// completions that fall between the handler's read and its clear
+void irq_event_during_ack() {
+	for (auto &w : ways) {
+		Env e(irqConfig());
+		setWay(e, w);
+		if (!e.start()) return;
+		auto cl = clients(e, 4);
+		e.chip.slowAck = true;
+		for (int round = 0; round < 10; round++) {
+			jobs(cl, 1 + round % 4, 10 * round);
+			CHECK(byInterruptAlone(e, cl, 500));
+		}
+		e.chip.slowAck = false;
+		if (bad) { printf("  series %d\n", w.series); return; }
+	}
+}
+
+// The message is late and the pump's own accesses to the registers take long: the pump may take an event from the handler, but then it
+// must have seen what the event was for
+void irq_late_delivery_beside_the_pump() {
+	for (auto &w : ways) {
+		for (uint64_t late : { 0ull, 30000ull, 700000ull }) {
+			Env e(irqConfig());
+			setWay(e, w);
+			if (!e.start()) return;
+			auto cl = clients(e, 3);
+			e.chip.lateNs = late;
+			e.chip.slowIrqRegs = true;
+			for (int round = 0; round < 8; round++) {
+				jobs(cl, 1 + round % 3, 10 * round);
+				CHECK(byInterruptAlone(e, cl, 500));
+			}
+			e.chip.slowIrqRegs = false;
+			e.chip.lateNs = 0;
+			if (bad) { printf("  series %d, late %llu ns\n", w.series, (unsigned long long)late); return; }
+		}
+	}
+}
+
+// interrupts that don't arrive, don't clear or don't stop: time may be lost, never a job; a storm ends them
+void irq_missing_stuck_and_storm() {
+	const char *what[] = { "lost", "stuck notify bit", "stuck switch bit", "storm", "a display event holds the line up" };
+	for (int kind = 0; kind < 5; kind++) {
+		Env e(irqConfig());
+		if (!e.start()) return;
+		auto cl = clients(e, 2);
+		if (kind == 0) e.chip.loseEdges = true;
+		if (kind == 1) e.chip.stuckIir = 1 << 4;
+		if (kind == 2) e.chip.stuckIir = 1 << 8;
+		if (kind == 3) e.chip.storm = true;
+		if (kind == 4) { e.chip.deIer = 1; e.chip.displayEvent(); }
+		for (int round = 0; round < 20; round++) {
+			jobs(cl, 5, 10 * round);
+			CHECK(byBoth(e, cl));
+			stored(cl, 5, 10 * round);
+		}
+		if (kind >= 1 && kind <= 3) {
+			for (int i = 0; i < 200; i++) e.pump(500);
+			uint64_t handled = e.chip.handled;
+			for (int i = 0; i < 100; i++) e.pump(500);
+			CHECK(e.chip.handled == handled);           // switched off
+			CHECK(handled < 5000);
+			CHECK(disarmed(e));
+		}
+		if (kind == 4) CHECK(e.chip.deIer == 1 && e.chip.deIir == 1);
+		jobs(cl, 5, 900);
+		CHECK(byBoth(e, cl));
+		if (bad) { printf("  %s: %llu handler runs\n", what[kind], (unsigned long long)e.chip.handled); return; }
+	}
+}
+
+void irq_hostile_notify_and_hang() {
+	for (auto &w : ways) {
+		Env e(irqConfig());
+		setWay(e, w);
+		if (!e.start()) return;
+		limit(e, 20);
+		auto cl = clients(e, 1);
+		Cl a(e);
+		a.map(DATA);
+		uint64_t va = BATCH + (uint64_t)(a.slot % SLOTS) * PAGE;
+		Cmds k;
+		k.pipe(1u << 20 | 1u << 8).start(va).dw({ 0 });         // notify, and round again
+		CHECK(a.run(k));
+		jobs(cl, 3, 50);
+		uint64_t end = e.chip.time() + 1000000000ull;
+		while (!g9Dead(a.c) && e.chip.time() < end) e.pump(100);
+		CHECK(g9Dead(a.c));
+		CHECK(byBoth(e, cl));
+		stored(cl, 3, 50);
+		CHECK(a.close() == G9_OK);
+		uint64_t handled = e.chip.handled;
+		jobs(cl, 3, 60);
+		CHECK(byBoth(e, cl));
+		if (e.chip.handled == handled) e.chip.counts["irq-off-after-hostile"]++;       // switched off for good is allowed
+		if (bad) { printf("  series %d\n", w.series); return; }
+	}
+}
+
+// across sleep, stop and g9InterruptOff nothing stays armed, also with one pending
+void irq_off_across_sleep_and_stop() {
+	for (auto &w : ways) {
+		if (w.leftovers) continue;
+		Env e(irqConfig());
+		setWay(e, w);
+		if (!e.start()) return;
+		auto cl = clients(e, 1);
+		e.chip.loseEdges = true;                        // what arrives stays pending
+		jobs(cl, 3, 1);
+		CHECK(byBoth(e, cl));
+		CHECK(e.sleep());
+		CHECK(disarmed(e));
+		uint64_t edges = e.chip.edges;
+		rest(e, 5);
+		CHECK(e.chip.edges == edges);
+		e.chip.powerLoss();
+		e.chip.call();
+		CHECK(g9Wake(e.h));
+		e.chip.setMaster(true);
+		jobs(cl, 3, 2);
+		CHECK(byBoth(e, cl));
+		CHECK(e.stop() == G9_OK);
+		CHECK(disarmed(e));
+		e.chip.setMaster(true);
+		edges = e.chip.edges;
+		e.chip.idle(1000);
+		CHECK(e.chip.edges == edges);
+		if (bad) { printf("  series %d, reset clears %d\n", w.series, w.resetClears); return; }
+	}
+	// off for good
+	Env e(irqConfig());
+	if (!e.start()) return;
+	limit(e, 20);
+	auto cl = clients(e, 1);
+	e.chip.call();
+	g9InterruptOff(e.h);
+	CHECK(disarmed(e));
+	uint64_t edges = e.chip.edges;
+	jobs(cl, 3, 1);
+	CHECK(byBoth(e, cl));
+	{
+		Cl h(e);
+		h.map(DATA);
+		CHECK(h.submit({ h.loop() }) == G9_OK);
+		CHECK(pumpUntilDead(h));
+	}
+	CHECK(e.sleep());
+	e.chip.powerLoss();
+	e.chip.call();
+	CHECK(g9Wake(e.h));
+	e.chip.setMaster(true);
+	jobs(cl, 3, 2);
+	CHECK(byBoth(e, cl));
+	CHECK(disarmed(e) && e.chip.edges == edges);
+}
+
+// with the field off none of it is touched (the model complains), and the calls say and do nothing
+void irq_off_touches_nothing() {
+	Config c = kindConfig();
+	c.interrupts = false;
+	Env e(c);
+	if (!e.start()) return;
+	limit(e, 20);
+	auto cl = clients(e, 1);
+	jobs(cl, 3, 1);
+	CHECK(byBoth(e, cl));
+	e.chip.call();
+	CHECK(!g9Interrupt(e.h));
+	g9InterruptOff(e.h);
+	{
+		Cl h(e);
+		h.map(DATA);
+		CHECK(h.submit({ h.loop() }) == G9_OK);
+		CHECK(pumpUntilDead(h));
+	}
+	CHECK(e.sleep());
+	e.chip.powerLoss();
+	e.chip.call();
+	CHECK(g9Wake(e.h));
+	jobs(cl, 3, 2);
+	CHECK(byBoth(e, cl));
+	CHECK(e.chip.irqImr == Chip::IMR_OFF && e.chip.irqIer == Chip::IER_OTHER && e.chip.edges == 0);
+}
+
+// what it saves: pumps and the time until a job is seen finished, against a pump every 200 us
+void irq_pumps_per_job() {
+	double pumps[2], us[2];
+	for (int irq = 0; irq < 2; irq++) {
+		Config c = kindConfig();
+		c.interrupts = irq;
+		Env e(c);
+		if (!e.start()) return;
+		Cl a(e);
+		a.map(DATA);
+		Cmds k;
+		for (int i = 0; i < 100; i++) k.store(DATA, i);
+		k.end();
+		G9Batch b = a.make(k);
+		uint64_t n = 0, total = 0;
+		for (int j = 0; j < 50; j++) {
+			uint64_t at = e.chip.time();
+			e.wake = false;
+			CHECK(a.submit({ b }) == G9_OK);
+			while (a.finished() < a.last && e.chip.time() < at + 100000000) {
+				if (irq)
+					while (!e.wake && e.chip.time() < at + 100000000) e.chip.idle(5);
+				else
+					e.chip.idle(200);
+				e.wake = false;
+				e.chip.call();
+				g9Pump(e.h);
+				n++;
+			}
+			total += e.chip.time() - at;
+			CHECK(a.finished() == a.last);
+		}
+		pumps[irq] = n / 50.0;
+		us[irq] = total / 50000.0;
+	}
+	printf("note  pumps per job: %.2f polled every 200 us, %.2f by interrupt; seen finished after %.0f us and %.0f us\n", pumps[0], pumps[1],
+	       us[0], us[1]);
+	CHECK(us[1] < us[0]);
+}
+
 #define T(f) { #f, f }
 const struct { const char *name; void (*fn)(); } tests[] = {
 	T(probe_table), T(unknown_chip_untouched), T(start_stop_nothing_left), T(one_job), T(room_514_batches), T(ring_wraps),
@@ -1566,6 +2006,8 @@ const struct { const char *name; void (*fn)(); } tests[] = {
 	T(clock_follows_the_work), T(clock_stays_while_jobs_wait), T(clock_policies), T(jobs_take_time_by_the_clock),
 	T(clock_at_sleep_wake_stop_and_after_a_hang), T(clock_of_a_lost_chip_is_left_alone), T(clock_limits_the_part_reports),
 	T(ring_clock_and_the_mailbox),
+	T(irq_alone_finishes_jobs), T(irq_one_event_per_job), T(irq_event_during_ack), T(irq_late_delivery_beside_the_pump), T(irq_missing_stuck_and_storm), T(irq_hostile_notify_and_hang),
+	T(irq_off_across_sleep_and_stop), T(irq_off_touches_nothing), T(irq_pumps_per_job),
 };
 
 }  // namespace
@@ -1576,6 +2018,8 @@ int main(int argc, char **argv) {
 	tlbRegOnly = kind && !strcmp(kind, "tlb");
 	slowSave = kind && !strcmp(kind, "slow");
 	measured = kind && !strcmp(kind, "measured");
+	withIrq = kind && !strcmp(kind, "irq");
+	plant = getenv("G9_PLANT");
 	for (auto &t : tests) {
 		if (argc > 1 && !strstr(t.name, argv[1])) continue;
 		checks = bad = 0;

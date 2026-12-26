@@ -204,6 +204,10 @@ struct Hand {
 		if (M(43)) { reset(); wr(0x20d0, 0x00010000); wr(0x941c, 2); }
 		if (M(44)) { reset(); wr(0x941c, 2); wait(50); wr(0x941c, 2); }
 		if (M(47) || M(48)) stop();
+		if (M(63)) rd(0x44308);
+		if (M(64)) { c.cfg.interrupts = true; wr(0x44200, 0x80000000); }
+		if (M(65)) { c.cfg.interrupts = true; wr(0x4430c, 0x110); }
+		if (M(66)) { c.cfg.interrupts = true; wr(0x4440c, 0); }
 		if (M(58)) wr(0xa008, 100u << 23);
 		if (M(59)) { c.cfg.rpCaps = 0; wr(0xa008, 21u << 23); }
 		if (M(60)) rd(0x138124);
@@ -281,6 +285,10 @@ const struct { int n; const char *name, *expect; } mistakes[] = {
 	{ 60, "mailbox touched unasked", "no ring clock was asked for" },
 	{ 61, "mailbox touched again after it never answered", "long after" },
 	{ 62, "a register written that nothing says to", "nothing says to" },
+	{ 63, "interrupt register read with interrupts off", "no interrupts were asked for" },
+	{ 64, "master interrupt control written by the core", "master" },
+	{ 65, "the blitter's half of the enables changed", "blitter's half" },
+	{ 66, "a display enable register written", "display interrupt" },
 };
 
 void report(const char *name, int checks, int bad) {
@@ -412,6 +420,38 @@ int main() {
 		bad += h.rd(0xa01c) >> 23 != 69;
 		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
 		report("model follows a frequency request only in its mode, after a while", 5, bad + !h.c.violations.empty());
+	}
+	{
+		mistake = 0;
+		Hand h;
+		h.start();
+		h.c.cfg.interrupts = true;
+		int n = 0, bad = 0;
+		h.c.onEdge = [&] { n++; };
+		h.wr(0x44304, 0xfffefeef);                     // notify and context switch of the render engine
+		h.wr(0x4430c, 0x00010110);
+		h.wr(0x20a8, 0xfffffeef);
+		h.c.setMaster(true);
+		h.c.event(1 << 4);
+		h.c.event(1 << 4);                             // the second is held back
+		h.wait(10);
+		bad += n != 1;
+		h.wr(0x44308, 0x10);
+		h.wait(10);
+		bad += !(h.rd(0x44308) & 0x10) || n != 2;
+		h.c.setMaster(false);
+		h.c.setMaster(true);                           // still pending: said again
+		h.wait(10);
+		bad += n != 3;
+		h.wr(0x44308, 0x10);
+		h.wait(10);
+		bad += (h.rd(0x44308) & 0x10) != 0 || n != 3 || h.rd(0x44200) != 0x80000000u;
+		h.c.event(1);                                  // masked
+		h.wait(10);
+		bad += n != 3;
+		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
+		report("model's interrupt registers: queued second event, one message per rise, masks", 5, bad + !h.c.violations.empty());
+		h.c.onEdge = nullptr;
 	}
 	for (auto &m : mistakes) {
 		mistake = m.n;

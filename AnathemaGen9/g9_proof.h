@@ -720,7 +720,7 @@ struct Proofs {
 	}
 	// lowest from the moment a job ends, so that the next one starts from there; or the times of SPEC D16 again
 	void restAtOnce(bool on) {
-		g9SetClockTimes(h, false, on ? 0 : 5000 * NS_MS, on ? 0 : 30000 * NS_MS);
+		g9SetClockTimes(h, false, on ? 0 : 1000 * NS_MS, on ? 0 : 5000 * NS_MS);
 		g9Pump(h);
 		if (on) delay(30000);
 	}

@@ -36,6 +36,18 @@ void accel_g9_kick(void);
 bool accel_g9_sleep(void);
 bool accel_g9_wake(void);
 
+// Mains or battery, for the core's clock times: at the start and whenever it changes (g9SetBattery and nothing else)
+void accel_g9_battery(bool battery);
+
+// The completion interrupt (SPEC D19, D20), when the core was started with G9Config.interrupts and a handler is registered. Its owner's
+// calls, all made under accel_g9's lock: on now and after every wake, off before a sleep and when the chip is lost, gone (off and the
+// handler unregistered) before g9Stop. The handler takes no lock: it calls g9Interrupt and, when that says so, accel_g9_irq_wake
+struct AccelG9Line { void *ctx; void (*on)(void *ctx); void (*off)(void *ctx); void (*gone)(void *ctx); };
+void accel_g9_line(const AccelG9Line *line);		// after accel_g9_attach
+void accel_g9_line_off(void);				// for a shutdown
+void accel_g9_irq_wake(void);				// from interrupt context: the pump comes now
+uint32_t accel_g9_step(void);				// us: how long the pump sleeps next while work is out. For tests
+
 // How long a call of a program waits before its connection is given up (ns); 0 leaves the value. For tests
 void accel_g9_limits(uint64_t unmap, uint64_t push, uint64_t killed);
 

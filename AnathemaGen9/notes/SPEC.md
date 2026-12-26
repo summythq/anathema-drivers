@@ -97,3 +97,20 @@ Where FACTS.md marks something as only what another driver does ([D]), the manua
 - D18, the goals for speed, in this order: the desktop at 1920x1080 with 60 pictures a second without a stutter; Meltdown, our stress test of
   glass effects; Geekbench's GPU test in the range that is usual for a UHD 630. No overclocking, and the chip's power and temperature limits
   stay as they are.
+- D16, measured on 2026-12-26 (real 3e92): a request takes effect within 102 us, and a job that starts from the lowest clock takes no longer
+  than one at the highest. Long times at the top buy nothing: T1 1 s and T2 5 s on mains; on battery as before. The policies stay.
+- D17, measured once, on the same day: with the ring table the desktop frame falls from 6.22 to 5.27 ms and memory reads rise by a third, but
+  pure arithmetic loses 10 %. It stays off by default.
+- D19, completion interrupt: a submission costs too much beside the work (the end of a job is noticed 140 to 360 us late, because the pump looks
+  every 200 us). Every job's end raises an interrupt of the render engine, and the owner of the interrupt line wakes the pump. The core offers:
+  a config field that asks for it (off by default), a function that says "was it ours" and acknowledges it, callable from interrupt context
+  (no locks, no waiting, no memory allocation, nothing but registers of the render engine's own interrupt path), and one that shuts it off.
+  Display interrupts belong to the framebuffer driver and the firmware: their enables and status bits are never written. Polling stays as the
+  fallback, with a longer step while interrupts arrive; a missing or stuck interrupt may cost time, never a job, and a storm of interrupts
+  switches them off for good. Off across reset, sleep and stop, on again afterwards.
+- D20, who owns the line: AnathemaGen9's kext, as long as our framebuffer driver uses no interrupt of this chip. It takes the chip's MSI
+  (never a shared pin interrupt) and sets the master enable only if, read just before, every other enable register behind it (display pipes,
+  ports, miscellaneous, PCH, the other render-side groups) is zero; otherwise it leaves everything as it is and polls. Nothing but the master
+  bit is written outside the core. The handler: master off, core's g9Interrupt, master on, wake the pump. The master goes back to what was
+  found at sleep, stop and unload, and is decided anew after a wake. Off by default: the boot argument anxg9irq=1 asks for it, until it has
+  run on a real chip. Any failure on this path means polling, never a failed start.

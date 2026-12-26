@@ -3,7 +3,7 @@
 # Then the proofs of g9_proof.h (proof_test.cpp) on the same chips and on copies of the core with one fault each, the kit's script
 # (test_kit.sh), and on Linux the compiler's look at g9_vfio.cpp.
 # G9_DRIVER: another source for the core. An argument runs only the tests whose name has it. G9_SIM_LOG=1 prints the core's log
-# and every complaint of the model. G9_CHIP (tlb, slow, measured) is what this script sets for the further runs.
+# and every complaint of the model. G9_CHIP (tlb, slow, measured, irq) is what this script sets for the further runs.
 set -u
 cd "$(dirname "$0")" || exit 1
 out=$(mktemp -d) || exit 1
@@ -29,20 +29,35 @@ a=$!
 ${CXX:-c++} $flags g9_test.cpp ${G9_DRIVER:-../g9.cpp} -o "$out/g9_test" || status=1
 wait $a && "$out/selfcheck" || status=1
 [ -x "$out/g9_test" ] || exit 1
-for k in usual tlb slow measured; do
+for k in usual tlb slow measured irq; do
 	{ G9_CHIP=$k "$out/g9_test" "$@" >"$out/$k" 2>&1; echo $? >"$out/$k.status"; } &
 done
 wait
-for k in usual tlb slow measured; do
+for k in usual tlb slow measured irq; do
 	echo "-- chip: $k"
 	cat "$out/$k"
 	[ "$(cat "$out/$k.status")" = 0 ] || status=1
 done
 [ $# -gt 0 ] && exit $status
 
+# faults in how the interrupt's registers are handled, made on the way between the core and the chip: a test must catch each
+if [ $# = 0 ]; then
+	echo "-- interrupt faults"
+	plants="iir-kept iir-clear-first stop-armed sleep-armed blitter-half no-rearm"
+	for p in $plants; do
+		{ G9_PLANT=$p "$out/g9_test" irq_ >"$out/plant.$p" 2>&1; echo $? >"$out/plant.$p.status"; } &
+	done
+	wait
+	for p in $plants; do
+		caught=$(sed -n 's/^FAIL  \(irq_[a-z_]*\) .*/\1/p' "$out/plant.$p" | tr '\n' ' ')
+		if [ "$(cat "$out/plant.$p.status")" != 0 ] && [ -n "$caught" ]; then echo "ok  $p -> $caught"
+		else echo "FAIL  $p is not caught"; status=1; fi
+	done
+fi
+
 echo "-- proofs"
 if ${CXX:-c++} $flags -c proof_test.cpp -o "$out/proof_test.o" && ${CXX:-c++} $flags "$out/proof_test.o" ${G9_DRIVER:-../g9.cpp} -o "$out/proof"; then
-	for k in usual tlb slow measured; do
+	for k in usual tlb slow measured irq; do
 		if [ $k = usual ]; then "$out/proof"; else G9_CHIP=$k "$out/proof"; fi >"$out/proof.$k" 2>&1 || status=1
 		cat "$out/proof.$k"
 	done
@@ -144,6 +159,58 @@ s="-std=c++17 -Wall -Wextra -Wno-unused-parameter -O1 -g -fsanitize=address,unde
 ${CXX:-c++} $s -I"$out/store" -I. -c ../kext/start_store.cpp -o "$out/store/store.o" &&
 	${CXX:-c++} $s store_test.cpp ../kext/start_wire.cpp ../start_record.cpp "$out/store/store.o" -o "$out/store/test" -lpthread &&
 	"$out/store/test" || status=1
+
+# the completion interrupt: kext/irq_line.cpp and accel_g9's part, on a core of a few lines (irq_fake.h, no chip model); then the same
+# with one fault each, which the test must notice
+irq() {		# name, file (from ..), sed expression ('' for the real thing)
+	d=$out/irq-$1
+	mkdir -p "$d/src/kext" "$d/IOKit" "$d/kern" "$d/sys" "$d/libkern"
+	for h in IOKit/IOLib.h IOKit/IOLocks.h kern/clock.h sys/systm.h libkern/libkern.h; do echo '#include "irq_fake.h"' >"$d/$h"; done
+	cp ../accel_g9.cpp ../accel_g9.h ../g9.h "$d/src/"
+	cp ../kext/irq_line.cpp ../kext/irq_line.h "$d/src/kext/"
+	if [ -n "$3" ]; then
+		sed "$3" "../$2" >"$d/src/$2"
+		if cmp -s "../$2" "$d/src/$2"; then echo "FAIL  $1: the fault was not planted" >"$d/result"; return; fi
+	fi
+	if ! ${CXX:-c++} -std=c++17 -Wall -Wextra -Wno-unused-parameter -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-I"$d" -I"$d/src" -I"$d/src/kext" -I. -I"$G9_PUBLIC/NVClean/src" irq_test.cpp "$d/src/accel_g9.cpp" "$d/src/kext/irq_line.cpp" \
+		-o "$d/test" -lpthread 2>"$d/build"; then
+		echo "FAIL  $1: does not build: $(head -3 "$d/build")" >"$d/result"
+		return
+	fi
+	said=$("$d/test" 2>&1)
+	code=$?
+	if [ -z "$3" ]; then
+		if [ $code = 0 ]; then echo "$said"; else echo "FAIL  interrupt"; echo "$said"; fi >"$d/result"
+	elif [ $code != 0 ]; then
+		echo "ok  $1 -> $(echo "$said" | grep -m1 -E 'FAIL|ERROR' || echo "ended with $code")" >"$d/result"
+	else
+		echo "FAIL  $1: the test did not notice" >"$d/result"
+	fi
+}
+if [ -d "$G9_PUBLIC" ]; then
+	echo "-- completion interrupt"
+	l=kext/irq_line.cpp
+	irq real "" "" &
+	irq handler-after-stop $l 's/if (__atomic_load_n(&l->armed, __ATOMIC_SEQ_CST)) {/if (true) {/' &
+	irq handler-not-waited-for $l 's/while (__atomic_load_n(&l->inside, __ATOMIC_SEQ_CST)) l->h.pause(l->h.ctx);/;/' &
+	irq line-kept-at-stop accel_g9.cpp 's/if (g.line.gone) g.line.gone(g.line.ctx);/;/' &
+	irq line-on-at-sleep accel_g9.cpp '/the master as found before the power goes/d' &
+	irq line-not-decided-anew accel_g9.cpp '/decided anew$/d' &
+	irq master-not-restored $l '/MASTER, l->found);/d' &
+	irq master-left-off $l 's/over ? l->found : MASTER_ON/over ? l->found : 0/' &
+	irq master-over-display kext/irq_line.h '/{0x4440C, 0xFFFFFFFF},/d' &
+	irq master-over-blitter kext/irq_line.h 's/{0x4430C, 0xFFFF0000}/{0x4430C, 0}/' &
+	irq strangers-for-ever $l 's/l->strangers >= STRANGERS;/l->strangers > ~0u - 1;/' &
+	irq step-long-without accel_g9.cpp 's/? LONG_STEP_US : STEP_US;/? LONG_STEP_US : LONG_STEP_US;/' &
+	irq step-stays-long accel_g9.cpp 's/stats.interrupts != g.interrupts ? LONG/stats.interrupts ? LONG/' &
+	irq step-too-long accel_g9.cpp 's/LONG_STEP_US = 2000;/LONG_STEP_US = 20000;/' &
+	irq wake-lost accel_g9.cpp '/__atomic_store_n(&g.irqWoke, 1,/d' &
+	irq battery-not-told accel_g9.cpp '/g9SetBattery(core, g.battery);/d' &
+	wait
+	cat "$out"/irq-*/result
+	[ "$(cat "$out"/irq-*/result | grep -cE '^ok  [a-z-]+ -> ')" = 15 ] && ! grep -q '^FAIL' "$out"/irq-*/result || status=1
+fi
 
 echo "-- kit script"
 sh test_kit.sh || status=1
