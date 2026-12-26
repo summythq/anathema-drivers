@@ -68,7 +68,7 @@ class AnathemaFB : public IOFramebuffer {
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
-	bool metalOn() const { return hw.kind == kFBVirtio && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelGen9) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -137,7 +137,7 @@ public:
 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 
 	// the display pipe's contract (AnaScanout.h); the "AnathemaFB*" platform functions run the same code
-	static const AnaScanoutOps scanoutOps;
+	static const AnaScanoutOps scanoutOps, scanoutOpsGen9;
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);
 	static bool opDone(IOService *s, uint64_t seq);
@@ -730,6 +730,13 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
+// Intel Gen9, with the firmware's mode kept: the scan-out memory lies behind the aperture, so it is mapped write-combined and
+// every frame is copied into it
+const AnaScanoutOps AnathemaFB::scanoutOpsGen9 = {
+	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutDeviceMemory,
+	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
+};
+
 // "AnathemaFBFlush" / flush: the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
 // be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
 IOReturn AnathemaFB::opFlush(IOService *s)
@@ -785,6 +792,11 @@ IOReturn AnathemaFB::opHostVisible(IOService *s, uint64_t *base, uint64_t *len)
 IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	if (fb && out && fb->hw.kind == kFBIntelGen9 && fb->metalOn()) {
+		// a physical range, as NVClean hands out for its card's memory; the reference is the caller's
+		*out = fb->getApertureRange(kIOFBSystemAperture);
+		return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+	}
 	IOMemoryDescriptor *md = fb && fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) : nullptr;
 	if (!md || !out) return kIOReturnUnsupported;
 	md->retain();
@@ -823,7 +835,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	if (!name) return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
 	if (name->isEqualTo(kAnaScanoutGetOps)) {
 		if (!p1) return kIOReturnBadArgument;
-		*(const AnaScanoutOps **)p1 = &scanoutOps;
+		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelGen9 ? &scanoutOpsGen9 : &scanoutOps;
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
 		return kIOReturnSuccess;
 	}
