@@ -1,9 +1,12 @@
 // AnathemaGen9: the IOKit service around the Gen9 core and the shared GPU user client.
 //
-// Off unless the boot argument anxgen9 is 1 or 2 (SPEC D3): else probe says no before it looks at the device. 20 s after the start a
-// worker thread runs the proofs (g9_proof.h) once; their lines go to the log and the registry (AnathemaGen9Proofs). With anxgen9=2 and
+// Off unless the boot argument anxgen9 is 1, 2 or 3 (SPEC D3): else probe says no before it looks at the device. A worker thread
+// (20 s after the start; with 3 at once, SPEC D8) first has the start note written (SPEC D7), then runs the proofs (g9_proof.h) once; their lines go to the log and the registry (AnathemaGen9Proofs). With anxgen9=2 and
 // all of them passed it then starts the core for good and publishes the user client, for root's programs alone. The same thread is
 // the core's pump (SPEC D5) and does sleep and wake, so that no power callback waits for the chip.
+//
+// The safe start (start_record.h) decides in every mode whether the chip is touched at all, and with anxgen9=3 whether the window
+// server may use it besides root. start_wire.cpp connects it to this service, start_store.cpp does its disk work.
 //
 // The user client is gpuclient.cpp as it is, which lives on a class NVCleanGPU (kext.h): this service is one, renamed at compile time
 // (build.sh) so that it can be loaded beside NVClean, and it defines what the client expects of the rest of that driver (mk.h's
@@ -24,12 +27,20 @@
 #include <sys/kauth.h>
 #include <sys/random.h>
 #include <sys/sysctl.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 #include "kext.h"
 #include "scantwin.h"
 #include "accel_g9.h"
 #include "g9_border.h"
 #include "g9_proof.h"
 #include "g9_regs.h"
+#include "start_store.h"
+#include "start_wire.h"
+
+#ifndef G9_BUILD_ID
+#define G9_BUILD_ID "unknown"
+#endif
 
 // ---- what the shared client's files take from the rest of their driver (mk.h) -----------------------------------------------
 extern "C" {
@@ -224,6 +235,19 @@ void opLog(void *, const char *fmt, ...)
 	IOLog("anathema-gen9: core: %s\n", s);
 }
 
+constexpr uid_t WINDOWSERVER_UID = 88;
+// what the Metal layer opens when it finds no usable Vulkan device ('noVk'); no client comes of it
+constexpr UInt32 NO_VULKAN_TYPE = 0x6e6f566b;
+int callerPid() { return proc_selfpid(); }
+// what bringUp() came to: the proofs or g9Start failed; nothing further is done with the chip; the core runs
+enum Brought { FAILED_PROOFS, NO_SERVICE, RUNS };
+bool isWindowServer(int pid)
+{
+	char name[32] = {};
+	proc_name(pid, name, sizeof(name));	// empty once the process is gone
+	return !strcmp(name, "WindowServer");
+}
+
 void proofLine(void *ctx, const char *text)
 {
 	IOLog("anathema-gen9: proof: %s\n", text);
@@ -246,10 +270,21 @@ class AnathemaGen9 : public NVCleanGPU {
 	// between the worker thread and IOKit's callers: atomics
 	uint32_t stopping, gone, powerWant;	// powerWant: 0 none, 1 off, 2 on
 	bool asleep, attached;			// the worker's alone
+	// the safe start. Atomics:
+	uint32_t offered;			// the window server may open
+	uint32_t askedPid;			// one that tried to, not yet seen by the worker
+	uint32_t noVk;				// the Metal layer found no Vulkan device
+	uint32_t downWant, downDone;		// shutting down
+	// the worker's alone:
+	g9start::Wire wire;
+
+	g9start::Host host();
+	void offer();
+	void takeAway(const char *why);
 
 	static void worker(void *arg);
 	void work();
-	void bringUp();
+	Brought bringUp();
 	void power();
 public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
@@ -259,6 +294,7 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
 	                       IOUserClient **handler) override;
 	IOReturn setPowerState(unsigned long state, IOService *who) override;
+	void systemWillShutdown(IOOptionBits specifier) override;
 };
 
 OSDefineMetaClassAndStructors(NVCleanGPU, IOService)
@@ -278,7 +314,7 @@ static uint32_t taken;		// one chip, one service
 IOService *AnathemaGen9::probe(IOService *provider, SInt32 *score)
 {
 	const uint64_t m = mk_boot_arg("anxgen9", 0);
-	if (m != 1 && m != 2) return nullptr;
+	if (m < 1 || m > 3) return nullptr;
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x8086 || !g9Probe(pci->configRead16(kIOPCIConfigDeviceID))) return nullptr;
 	mode = (uint32_t)m;
@@ -294,8 +330,6 @@ bool AnathemaGen9::start(IOService *provider)
 	dev = OSDynamicCast(IOPCIDevice, provider);
 	if (!dev || !__sync_bool_compare_and_swap(&taken, 0, 1)) return false;
 	if (!IOService::start(provider)) { taken = 0; return false; }
-	dev->setMemoryEnable(true);
-	dev->setBusMasterEnable(true);
 	bar = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
 	if (!bar || bar->getLength() < g9border::BAR0_SIZE || !accel_g9_init()) {
 		mk_log("BAR 0 can't be used: the chip is left alone");
@@ -316,7 +350,8 @@ bool AnathemaGen9::start(IOService *provider)
 		taken = 0;
 		return false;
 	}
-	mk_log("%s found (anxgen9=%u): proofs in 20 s", g9Probe(dev->configRead16(kIOPCIConfigDeviceID))->name, mode);
+	mk_log("%s found (anxgen9=%u): %s", g9Probe(dev->configRead16(kIOPCIConfigDeviceID))->name, mode,
+	       mode == 3 ? "proofs as soon as the start note is written" : "proofs in 20 s");
 	return true;
 }
 
@@ -335,32 +370,53 @@ void AnathemaGen9::power()
 	if (want == 1 && !asleep) {
 		if (!accel_g9_sleep()) mk_log("the chip did not go to sleep well");
 		asleep = true;
+		g9start::sleep(&wire.machine);
 	} else if (want == 2 && asleep) {
 		if (!accel_g9_wake()) mk_log("the chip did not come back: no more work for it");
 		asleep = false;
+		g9start::wireWake(&wire, mk_now_ns());
 	}
 	acknowledgeSetPowerState();
 }
 
 void AnathemaGen9::work()
 {
-	const uint64_t due = mk_now_ns() + 20000000000ull;
-	bool tried = false;
+	accel_g9_who(callerPid);
+	// with 3 the window server's first start is what counts (SPEC D8); else the system comes up first
+	const uint64_t due = mk_now_ns() + (mode == 3 ? 0 : 20000000000ull);
+	const g9start::Host h = host();
+	bool begun = false;
 	while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
 		power();
-		if (!tried && !asleep && mk_now_ns() >= due) {
-			tried = true;
-			bringUp();
+		if (!begun && !asleep && mk_now_ns() >= due) {
+			begun = true;
+			clientThreads = true;		// the note's thread runs for ever: the code must stay
+			g9start::wireBegin(&wire, h, G9_BUILD_ID, mode);
+		}
+		const bool busy = accel_g9_pump();
+		const uint32_t pid = __atomic_exchange_n(&askedPid, 0, __ATOMIC_ACQ_REL);
+		const bool none = __atomic_exchange_n(&noVk, 0, __ATOMIC_ACQ_REL);
+		if (!asleep && g9start::wireStep(&wire, h, (int)pid, mk_now_ns(), attached && !nvc_accel_ready(), none)) {
+			const Brought b = bringUp();
+			g9start::wireProofs(&wire, h, b != FAILED_PROOFS,
+			                    b != RUNS ? g9start::USE_NONE : mode == 3 ? g9start::USE_DESKTOP : g9start::USE_ROOT, mk_now_ns());
 			continue;
 		}
-		accel_g9_idle(accel_g9_pump());
+		if (__atomic_load_n(&downWant, __ATOMIC_ACQUIRE) && !__atomic_load_n(&downDone, __ATOMIC_ACQUIRE)) {
+			g9start::wireShutdown(&wire, h);
+			__atomic_store_n(&downDone, 1, __ATOMIC_RELEASE);
+		}
+		// while the note is under way the answer is wanted soon
+		accel_g9_idle(busy || wire.stage == 1 || wire.machine.phase == g9start::ARMING);
 	}
 	if (attached && accel_g9_detach() != G9_OK) mk_log("the chip is lost: its memory is kept");
 	power();
 }
 
-void AnathemaGen9::bringUp()
+Brought AnathemaGen9::bringUp()
 {
+	dev->setMemoryEnable(true);
+	dev->setBusMasterEnable(true);
 	G9Config cfg{};
 	cfg.device = dev->configRead16(kIOPCIConfigDeviceID);
 	cfg.revision = dev->configRead8(kIOPCIConfigRevisionID);
@@ -368,7 +424,7 @@ void AnathemaGen9::bringUp()
 	cfg.entries = ggc == 0xFFFF ? 0 : g9Entries(ggc);
 	if (!cfg.entries || g9border::GTT_AT + 8ull * cfg.entries > bar->getLength()) {
 		mk_log("graphics control %04x names no global table we can reach", ggc);
-		return;
+		return FAILED_PROOFS;
 	}
 	hw.bar = reinterpret_cast<volatile uint8_t *>(bar->getVirtualAddress());
 	hw.entries = cfg.entries;
@@ -378,36 +434,37 @@ void AnathemaGen9::bringUp()
 
 	const size_t bytes = 2 * (size_t)cfg.entries * sizeof(uint64_t);
 	uint64_t *work = (uint64_t *)IOMallocData(bytes);
-	if (!work) return;
+	if (!work) return NO_SERVICE;
 	g9border::Found f;
 	const g9border::Why why = g9border::choose(cfg.entries, [this](uint32_t e) { return opRdPte(&hw, e); }, work, f);
 	IOFreeData(work, bytes);
 	if (why != g9border::FOUND) {
 		mk_log("no safe place in the global table (%s)", why == g9border::MUTE ? "it reads all ones" : "the firmware uses too much");
-		return;
+		return FAILED_PROOFS;
 	}
 	hw.border = cfg.border = f.border;
 	mk_log("global table: %u entries, %u present, ours from %u", cfg.entries, f.pictures, f.border);
 
 	OSArray *lines = OSArray::withCapacity(64);
-	if (!lines) return;
+	if (!lines) return NO_SERVICE;
 	const bool passed = g9proof::run(ops, cfg, {lines, proofLine});
 	setProperty("AnathemaGen9Proofs", lines);
 	setProperty("AnathemaGen9ProofsPassed", passed ? kOSBooleanTrue : kOSBooleanFalse);
 	lines->release();
 	mk_log("proofs %s", passed ? "passed" : "failed: no service");
-	if (!passed || mode != 2) return;
+	if (!passed) return FAILED_PROOFS;
+	if (mode < 2) return NO_SERVICE;
 	// the client hands us the physical addresses of programs' pages, which a translating IOMMU would not let through
 	if (hw.mapper) {
 		mk_log("the system translates this device's addresses (VT-d): no service");
-		return;
+		return NO_SERVICE;
 	}
 
 	int err = 0;
 	G9 *core = g9Start(&ops, &cfg, &err);
 	if (!core) {
 		mk_log("g9Start: %d: no service", err);
-		return;
+		return FAILED_PROOFS;
 	}
 	const AccelG9Info info = {
 		dev->configRead16(kIOPCIConfigVendorID), cfg.device, dev->configRead16(kIOPCIConfigSubSystemVendorID),
@@ -416,22 +473,99 @@ void AnathemaGen9::bringUp()
 	};
 	accel_g9_attach(core, &info);
 	attached = true;
-	clientThreads = true;
 	if (!gpuclient_init()) {
 		mk_log("the user client could not be set up: no service");
-		return;
+		return NO_SERVICE;
 	}
 	begin(nullptr, nullptr);
 	setProperty(AGPU_SERVICE_PROPERTY, (unsigned long long)AGPU_ABI_MAJOR, 32);
 	registerService();
 	mk_log("GPU user client published, for root");
+	return RUNS;
 }
 
-// anxgen9=2 is for root's programs alone at first (SPEC D3); the shared client would also let others in
+// ---- the safe start -----------------------------------------------------------------------------------------------------
+g9start::Host AnathemaGen9::host()
+{
+	return g9start::Host{
+		this,
+		[](void *, int pid) { return isWindowServer(pid); },
+		[](void *, int pid) { accel_g9_watch(pid); },
+		[](void *) { return accel_g9_watched(); },
+		[](void *c) { static_cast<AnathemaGen9 *>(c)->offer(); },
+		[](void *c, const char *why) { static_cast<AnathemaGen9 *>(c)->takeAway(why); },
+		[](void *, int pid) { proc_signal(pid, SIGKILL); },
+	};
+}
+
+// the registry is how the desktop learns of the chip: AnathemaAccel's personality for it waits for the mark on the PCI device
+void AnathemaGen9::offer()
+{
+	setProperty("AnathemaGPU3D", true);
+	dev->setProperty("AnathemaGen9Desktop", true);
+	__atomic_store_n(&offered, 1, __ATOMIC_RELEASE);
+	dev->registerService();
+	// for a real PC: was this before the window server started?
+	mk_log("the window server may use the chip, %llu ms after the boot", (unsigned long long)(mk_now_ns() / 1000000));
+}
+
+// Refused from now on, and the accelerator on this device no longer names the Metal layer or offers display pipes, so that
+// the next window server draws on the processor (metalTurnedOff in AnathemaGA.cpp reads the same mark)
+void AnathemaGen9::takeAway(const char *why)
+{
+	__atomic_store_n(&offered, 0, __ATOMIC_RELEASE);
+	dev->setProperty("AnathemaMetalOff", true);
+	dev->setProperty("AnathemaMetal", false);
+	dev->removeProperty("AnathemaGen9Desktop");
+	removeProperty("AnathemaGPU3D");
+	if (OSIterator *it = dev->getChildIterator(gIOServicePlane)) {
+		while (OSObject *o = it->getNextObject()) {
+			IOService *s = OSDynamicCast(IOService, o);
+			if (!s || !s->metaCast("AnathemaGA")) continue;
+			s->removeProperty("MetalPluginName");
+			s->removeProperty("MetalPluginClassName");
+			s->removeProperty("IOAccelDisplayPipeCapabilities");
+		}
+		it->release();
+	}
+	mk_log("chip taken from the window server: %s", why);
+}
+
+void AnathemaGen9::systemWillShutdown(IOOptionBits specifier)
+{
+	if (!__atomic_load_n(&gone, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&downWant, 1, __ATOMIC_RELEASE);
+		accel_g9_kick();
+		for (int i = 0; i < 300 && !__atomic_load_n(&downDone, __ATOMIC_ACQUIRE); i++) IOSleep(10);
+	}
+	IOService::systemWillShutdown(specifier);
+}
+
+// Root's programs, and with anxgen9=3 the window server while the safe start allows it; nobody else (SPEC D3). The shared client
+// would also let others in
 IOReturn AnathemaGen9::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                                      IOUserClient **handler)
 {
-	if (kauth_cred_getuid(kauth_cred_get()) != 0) return kIOReturnNotPrivileged;
+	const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	if (type == NO_VULKAN_TYPE) {
+		if (uid != 0 && uid != WINDOWSERVER_UID) return kIOReturnNotPrivileged;
+		// kIOReturnOffline to one caller only: the window server restarts itself on it, and must not do so again and again
+		uint32_t was = 1;
+		if (!__atomic_compare_exchange_n(&offered, &was, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+		// before the answer: the window server that comes next must find the chip gone. The note follows on the worker
+		takeAway(g9start::whyText(g9start::NO_VULKAN));
+		__atomic_store_n(&noVk, 1, __ATOMIC_RELEASE);
+		accel_g9_kick();
+		return kIOReturnOffline;
+	}
+	if (uid != 0) {
+		const int pid = proc_selfpid();
+		if (mode != 3 || uid != WINDOWSERVER_UID || !isWindowServer(pid)) return kIOReturnNotPrivileged;
+		// told also when refused: one that opened its display pipes before the chip was taken away is restarted
+		__atomic_store_n(&askedPid, (uint32_t)pid, __ATOMIC_RELEASE);
+		accel_g9_kick();
+		if (!__atomic_load_n(&offered, __ATOMIC_ACQUIRE)) return kIOReturnNotPrivileged;
+	}
 	return NVCleanGPU::newUserClient(owningTask, securityID, type, properties, handler);
 }
 

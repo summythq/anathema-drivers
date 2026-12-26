@@ -22,9 +22,12 @@ CXX=(-fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -mllvm -disable-atexit-
 # the shared client's class names, so that NVClean can be in the same kernel
 R=(-DNVCleanGPU=AnathemaGen9GPU -DNVCleanGPUClient=AnathemaGen9GPUClient)
 I=("-I$src" "-I$N" "-I$N/kext")
+# the build the start note names (start_record.h): a new build gets its own tries with the chip
+BID=$(cat "$src"/g9*.cpp "$src"/g9*.h "$src"/accel_g9.* "$src"/start_record.* "$here"/*.cpp "$here"/*.h "$here"/*.c "$N"/kext/gpu{client,sync,limit}.cpp |
+	shasum -a 256 | cut -c1-16)
 # the kernel stack is 16 KiB: no large frames
-for f in "$src/g9" "$src/accel_g9" "$here/AnathemaGen9"; do
-	clang++ "${F[@]}" "${CXX[@]}" "${R[@]}" "${I[@]}" -Wframe-larger-than=2048 -Werror=frame-larger-than= -c "$f.cpp" -o "$O/$(basename "$f").o"
+for f in "$src/g9" "$src/accel_g9" "$src/start_record" "$here/AnathemaGen9" "$here/start_store" "$here/start_wire"; do
+	clang++ "${F[@]}" "${CXX[@]}" "${R[@]}" "${I[@]}" "-DG9_BUILD_ID=\"$BID\"" -Wframe-larger-than=2048 -Werror=frame-larger-than= -c "$f.cpp" -o "$O/$(basename "$f").o"
 done
 for f in gpuclient gpusync gpulimit surffence; do
 	clang++ "${F[@]}" "${CXX[@]}" "${R[@]}" -Wframe-larger-than=384 -Werror=frame-larger-than= -c "$N/kext/$f.cpp" -o "$O/$f.o"

@@ -63,6 +63,7 @@ struct nvc_accel_conn {
 	nvc_accel_chan *chans;
 	uint32_t holding;			// unmaps under way: no job is sent meanwhile
 	bool left;					// given up: g9Leave
+	int owner;					// who() at vm_init, 0 without one
 };
 
 struct nvc_accel_bo {
@@ -85,6 +86,9 @@ struct State {
 	int event, pumpEvent;
 	uint64_t unmapNs, pushNs, killedNs;
 	void (*notify)(void);
+	int (*who)(void);
+	int watched;
+	uint32_t watchedDone;
 } g;
 
 bool lost() { return g.unsafe || (g.core && g9Lost(g.core)); }
@@ -107,6 +111,7 @@ bool refresh(nvc_accel_conn *n) {
 		uint64_t v = h->completed;
 		while (h->count && h->marks[h->head].job <= done) {
 			v = h->marks[h->head].value;
+			if (n->owner && n->owner == g.watched) g.watchedDone++;
 			h->head = (h->head + 1) % MARKS;
 			h->count--;
 		}
@@ -197,6 +202,26 @@ bool accel_g9_init(void) {
 	g.pushNs = 30000000000ull;		// above unmapNs: a push waits for an unmap of another thread
 	g.killedNs = 2000000000ull;
 	return g.lock != nullptr;
+}
+
+void accel_g9_who(int (*who)(void)) {
+	IOLockLock(g.lock);
+	g.who = who;
+	IOLockUnlock(g.lock);
+}
+
+void accel_g9_watch(int pid) {
+	IOLockLock(g.lock);
+	g.watched = pid;
+	g.watchedDone = 0;
+	IOLockUnlock(g.lock);
+}
+
+uint32_t accel_g9_watched(void) {
+	IOLockLock(g.lock);
+	const uint32_t n = g.watchedDone;
+	IOLockUnlock(g.lock);
+	return n;
 }
 
 void accel_g9_limits(uint64_t unmap, uint64_t push, uint64_t killed) {
@@ -443,6 +468,7 @@ int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t addr, uint64_t size) {
 		int err = G9_OK;
 		c->client = g9Open(g.core, &err);
 		if (!c->client) rc = fromG9(err);
+		c->owner = g.who ? g.who() : 0;
 	}
 	IOLockUnlock(g.lock);
 	return rc;

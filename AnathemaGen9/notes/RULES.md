@@ -7,7 +7,7 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
 | Coordinator (has read i915 and wrote the withdrawn core) | everything | `RULES.md`, `SPEC.md` (what we need, no hardware facts); starts the others; runs tests |
 | Manual reader | Intel's manuals, SPEC.md | `notes/HARDWARE.md`, `notes/GAPS.md` |
 | Linux reader | Linux source, `notes/GAPS.md` | `notes/FACTS.md`: answers to the listed gaps only |
-| Driver writer | Intel's manuals, SPEC.md, `notes/` | the driver |
+| Driver writer | Intel's manuals, SPEC.md, `notes/` | the driver in `` |
 | Model writer | Intel's manuals, SPEC.md, `notes/` | the simulated chip; doesn't read the driver |
 
 - Nobody but the coordinator and the Linux reader opens Linux, Mesa, a BSD's copy of i915, or the withdrawn core
@@ -46,3 +46,5 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
 - Mesa is used as a program of others, with its notices. Of the project's Haswell patches for it only 0011 and 0018 may be used for now.
 - 2026-12-25 writer of accel_g9 and the kext: accel_g9.*, g9_border.h, kext/, tests/accel_test.cpp, tests/client_test.cpp, tests/host/. Tool log
   checked: our files, the public NVClean sources and Xcode's kernel headers; no Linux, Mesa or Haswell source.
+- 2026-12-25 writer of the safe start: start_record.*, kext/start_*, tests/start_test.cpp, tests/store_*, notes/DESKTOP.md. Tool log checked: our files
+  and the project's public AnathemaAccel, AnathemaFB, NVClean and Metal sources only.

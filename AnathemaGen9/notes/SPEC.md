@@ -57,3 +57,11 @@ Where FACTS.md marks something as only what another driver does ([D]), the manua
   two failures in a row, every later one of the same build leave drawing to the processor. If the window server has asked for the chip and
   no picture appears within a limit of a few minutes, the chip is taken away from it and the window server starts again on the processor, without
   a restart of the PC. A note that can't be read or written means: processor. Anybody can turn the chip off with a boot argument. (Part 2.)
+- D7: the note of D6 covers everything that touches the chip, the proofs included and in every mode: "trying" is on the disk before the first
+  register is written. A PC that hangs in the proofs starts the next time without touching the chip.
+- D8: with `anxgen9=3` there is no 20 s delay: note, proofs and offer happen as early as the root volume can be written, so that the window
+  server finds the chip at its first start. If they aren't finished in time, the window server isn't made to wait: it draws on the processor
+  for this start.
+- D9: "the picture stayed" can't tell a right picture from a black one. For tests the argument is given for one start only (the loader can do
+  that), so that any failure ends with the next start. Before anybody else gets it, a person has to confirm once that they see the
+  desktop, and without that the note doesn't become "good". (Later.)
