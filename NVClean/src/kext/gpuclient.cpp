@@ -539,6 +539,9 @@ IOReturn NVCleanGPUClient::syncWait(const agpu_sync_wait *w, const agpu_sync_poi
                      (w->flags & AGPU_SYNC_WAIT_SUBMITTED ? GSYNC_WAIT_SUBMITTED : 0);
         rc = gsync_wait(r.p, r.n, f, w->timeout_ns, &hit, &closing);
         *first = hit;
+        // a lost channel's points are signalled so that nobody waits for ever: that must not pass for success
+        uint64_t lost = 0;
+        if (!rc && conn && !nvc_accel_getparam(conn, AGPU_PARAM_DEVICE_LOST, &lost) && lost) rc = kIOReturnNoDevice;
     }
     r.drop();
     // nvc_clientlog: a program waited a second and more for work that is still out
@@ -996,8 +999,14 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
     IOLockLock(lock);
     if (nvc_accel_chan_error(c->nv)) dump(c, "killed");
     else if (nvc_accel_chan_completed(c->nv) < c->submitted) dump(c, "freed with work still out");
+    const uint64_t done = nvc_accel_chan_completed(c->nv);
     nvc_accel_chan_free(conn, c->nv);
     IOLockUnlock(lock);
+    // The poller has let go of the channel: signal what finished, and what never will as lost (after the backend has given that up, so
+    // that whoever wakes can ask it). Destroying the fence context drops the rest without a signal, and waiters would wait for ever
+    while (gsync_fence_complete(c->fence, done)) {}
+    if (done < c->submitted)
+        for (bool more = gsync_fence_lost(c->fence); more;) more = gsync_fence_complete(c->fence, 0);
     gsync_fence_ctx_destroy(c->fence);
     IOLockFree(c->lock);
     IOFree(c, sizeof(*c));
