@@ -1,0 +1,10 @@
+diff --git a/src/compat_rtw89/hostap/kernel_libc/assert.h b/src/compat_rtw89/hostap/kernel_libc/assert.h
+new file mode 100644
+--- /dev/null
++++ b/src/compat_rtw89/hostap/kernel_libc/assert.h
+@@ -0,0 +1,5 @@
++/* Minimal assert.h for kernel builds where the SDK lacks a userspace one. */
++#ifndef RTW89_KERNEL_ASSERT_H
++#define RTW89_KERNEL_ASSERT_H
++#include <kern/assert.h>
++#endif

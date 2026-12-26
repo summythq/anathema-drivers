@@ -1,0 +1,267 @@
+--- a/src/kext/AirPortRTW89.hpp
++++ b/src/kext/AirPortRTW89.hpp
+@@ -74,6 +74,9 @@
+     void publishScanResults();
+     void publishLink();
+     void teardown();
++    static void autoJoinThread(void *self, wait_result_t result);
++    void autoJoinLoop();
++    void autoJoinSleep(unsigned int ms);
+ 
+     /* rtw89_glue_platform callbacks; ctx is the AirPort_RTW89 instance. */
+     static uint32_t cfgRead(void *ctx, unsigned int offset, unsigned int width);
+@@ -205,4 +208,16 @@
+     IOLock *_commandLock = nullptr;     /* serialises setProperties and teardown */
+     bool _pciOpen = false;
+     bool _probed = false;
++
++    /* Optional boot-arg auto-join: rtw89_ssid=NAME [rtw89_psk=PASSPHRASE].
++     * The core fallback front end has no IO80211 UI, so this is how an
++     * unattended boot gets on the network without rtw89ctl. It runs on its
++     * own kernel thread: the rtw89 glue sleeps while it scans and joins, and
++     * an IOTimerEventSource callback would block the network work loop. */
++    uint8_t _autoJoinSsid[32] = {};
++    uint8_t _autoJoinSsidLen = 0;
++    char _autoJoinPsk[64] = {};
++    uint8_t _autoJoinPskLen = 0;
++    volatile bool _autoJoinStop = false;
++    volatile bool _autoJoinRunning = false;
+ };
+--- a/src/kext/AirPortRTW89.cpp
++++ b/src/kext/AirPortRTW89.cpp
+@@ -6,7 +6,9 @@
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/pwr_mgt/RootDomain.h>
++#include <kern/thread.h>
+ #include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kpi_mbuf.h>
+ 
+ extern "C" {
+@@ -530,9 +532,213 @@
+     }
+ 
+     registerService();
++
++    if (!_native) {
++        char ssid[33] = {}, psk[65] = {};
++
++        if (PE_parse_boot_argn("rtw89_ssid", ssid, sizeof(ssid)) && ssid[0]) {
++            size_t n = strnlen(ssid, sizeof(_autoJoinSsid));
++            memcpy(_autoJoinSsid, ssid, n);
++            _autoJoinSsidLen = (uint8_t)n;
++            if (PE_parse_boot_argn("rtw89_psk", psk, sizeof(psk)) && psk[0]) {
++                size_t pn = strnlen(psk, sizeof(_autoJoinPsk) - 1);
++                memcpy(_autoJoinPsk, psk, pn);
++                _autoJoinPskLen = (uint8_t)pn;
++                LOG("warning: the Wi-Fi password came from the rtw89_psk boot-arg, which is stored in plain text "
++                    "on the stick and readable by every local user (sysctl kern.bootargs)");
++            }
++            bzero(psk, sizeof(psk));
++            _autoJoinStop = false;
++            _autoJoinRunning = true;
++            {
++                thread_t thread = nullptr;
++
++                if (kernel_thread_start(&AirPort_RTW89::autoJoinThread, this, &thread) == KERN_SUCCESS) {
++                    thread_deallocate(thread);
++                    LOG("auto-join of \"%s\" (%s) started from boot-args", _autoJoinSsid,
++                        _autoJoinPskLen ? "WPA2/WPA3" : "open");
++                } else {
++                    _autoJoinRunning = false;
++                    bzero(_autoJoinPsk, sizeof(_autoJoinPsk));
++                    _autoJoinPskLen = 0;
++                    LOG("could not start the auto-join thread");
++                }
++            }
++        }
++        bzero(ssid, sizeof(ssid));
++        bzero(psk, sizeof(psk));
++    }
+     return true;
+ }
+ 
++void AirPort_RTW89::autoJoinSleep(unsigned int ms)
++{
++    while (ms && !_autoJoinStop && !_halting) {
++        unsigned int step = ms > 50 ? 50 : ms;
++
++        IOSleep(step);
++        ms -= step;
++    }
++}
++
++void AirPort_RTW89::autoJoinThread(void *self, wait_result_t result)
++{
++    AirPort_RTW89 *me = static_cast<AirPort_RTW89 *>(self);
++
++    me->autoJoinLoop();
++    me->_autoJoinRunning = false;
++    thread_terminate(current_thread());
++}
++
++/*
++ * Get on the network named by the boot-args without rtw89ctl: bring the
++ * radio up if needed, scan for the SSID, join it, then wait for the link.
++ * Runs on a kernel thread because the rtw89 glue sleeps while it works.
++ * The driver's own rejoin takes over after the first connection; this exits
++ * once connected or after a handful of failed attempts. The password is
++ * wiped from the kext as soon as the outcome is known.
++ */
++void AirPort_RTW89::autoJoinLoop()
++{
++    unsigned int attempts = 0;
++
++    autoJoinSleep(500);
++    while (!_autoJoinStop && !_halting) {
++        struct rtw89_glue_link link;
++        struct rtw89_glue_bss bss;
++        unsigned int delay;
++        bool found = false;
++        bool connected = false;
++        int ret = 0;
++        int lastError = 0;
++
++        if (!_probed || _asleep) {
++            autoJoinSleep(500);
++            continue;
++        }
++
++        /* Scan for the configured SSID. */
++        IOLockLock(_commandLock);
++        if (_autoJoinStop || _halting || _asleep || !_probed) {
++            IOLockUnlock(_commandLock);
++            autoJoinSleep(250);
++            continue;
++        }
++        _wokeRadioOff = false;
++        ret = radioUp();
++        if (!ret)
++            ret = rtw89_glue_scan_for(_autoJoinSsid, _autoJoinSsidLen);
++        IOLockUnlock(_commandLock);
++        if (ret == -EBUSY) {
++            autoJoinSleep(500);
++            continue;
++        }
++        if (ret) {
++            if (++attempts >= 5) {
++                LOG("auto-join: radio/scan failed: %d; giving up", ret);
++                break;
++            }
++            delay = 2000u << (attempts > 4 ? 4 : attempts - 1);
++            LOG("auto-join: radio/scan failed: %d; retrying in %u ms", ret, delay);
++            autoJoinSleep(delay);
++            continue;
++        }
++        {
++            unsigned int wait = 0;
++
++            while (!_autoJoinStop && !_halting && rtw89_glue_scanning() && wait < 150) {
++                autoJoinSleep(100);
++                wait++;
++            }
++            if (!_autoJoinStop && !_halting && rtw89_glue_scanning()) {
++                if (++attempts >= 5) {
++                    LOG("auto-join: scan did not finish; giving up");
++                    break;
++                }
++                delay = 2000u << (attempts - 1);
++                LOG("auto-join: scan did not finish; retrying in %u ms", delay);
++                autoJoinSleep(delay);
++                continue;
++            }
++        }
++        if (_autoJoinStop || _halting)
++            break;
++
++        /* Join the strongest network heard under that name. */
++        IOLockLock(_commandLock);
++        if (_probed && !_halting && !_asleep) {
++            for (unsigned int i = 0;
++                 rtw89_glue_scan_entry(i, &bss, nullptr, 0, nullptr, nullptr); i++) {
++                if (bss.ssid_len == _autoJoinSsidLen &&
++                    !memcmp(bss.ssid, _autoJoinSsid, _autoJoinSsidLen)) {
++                    found = true;
++                    break;
++                }
++            }
++            if (found) {
++                LOG("auto-join: heard \"%s\" at %u MHz (%d dBm), joining", _autoJoinSsid,
++                    bss.freq, bss.signal);
++                if (_autoJoinPskLen)
++                    ret = rtw89_glue_join_password(_autoJoinSsid, _autoJoinSsidLen, nullptr,
++                                                   _autoJoinPsk, _autoJoinPskLen);
++                else
++                    ret = rtw89_glue_join(_autoJoinSsid, _autoJoinSsidLen, nullptr, 0);
++            }
++        }
++        IOLockUnlock(_commandLock);
++        if (!found || ret) {
++            if (++attempts >= 5) {
++                LOG("auto-join: \"%s\" not joined (%s); giving up", _autoJoinSsid,
++                    !found ? "not heard in scan" : "join request failed");
++                break;
++            }
++            delay = 3000u << (attempts > 4 ? 4 : attempts - 1);
++            if (found)
++                LOG("auto-join: join request failed: %d; retrying in %u ms", ret, delay);
++            else
++                LOG("auto-join: \"%s\" not heard (attempt %u); retrying in %u ms", _autoJoinSsid,
++                    attempts, delay);
++            autoJoinSleep(delay);
++            continue;
++        }
++
++        /* Wait for association and the key handshake. */
++        for (unsigned int poll = 0; poll < 60 && !_autoJoinStop && !_halting; poll++) {
++            IOLockLock(_commandLock);
++            rtw89_glue_link(&link);
++            IOLockUnlock(_commandLock);
++            lastError = link.last_error;
++            if (link.state == RTW89_GLUE_LINK_CONNECTED) {
++                connected = true;
++                break;
++            }
++            if (link.state == RTW89_GLUE_LINK_DOWN && poll > 0)
++                break;
++            autoJoinSleep(500);
++        }
++        if (connected) {
++            LOG("auto-join: connected to \"%s\" (%u MHz, %d dBm)", _autoJoinSsid,
++                link.freq, link.signal);
++            break;
++        }
++        if (_autoJoinStop || _halting)
++            break;
++        if (++attempts >= 5) {
++            LOG("auto-join: could not connect to \"%s\" (last error %d); giving up",
++                _autoJoinSsid, lastError);
++            break;
++        }
++        delay = 3000u << (attempts > 4 ? 4 : attempts - 1);
++        LOG("auto-join: connection attempt failed (last error %d, attempt %u); retrying in %u ms",
++            lastError, attempts, delay);
++        autoJoinSleep(delay);
++    }
++    bzero(_autoJoinPsk, sizeof(_autoJoinPsk));
++    _autoJoinPskLen = 0;
++    bzero(_autoJoinSsid, sizeof(_autoJoinSsid));
++    _autoJoinSsidLen = 0;
++}
++
+ void AirPort_RTW89::publishInfo()
+ {
+     struct rtw89_glue_info info;
+@@ -957,6 +1163,11 @@
+ 
+ void AirPort_RTW89::teardown()
+ {
++    _autoJoinStop = true;
++    while (_autoJoinRunning)
++        IOSleep(10);
++    bzero(_autoJoinPsk, sizeof(_autoJoinPsk));
++    _autoJoinPskLen = 0;
+     if (_powerNotifier) {
+         _powerNotifier->remove();
+         _powerNotifier = nullptr;
