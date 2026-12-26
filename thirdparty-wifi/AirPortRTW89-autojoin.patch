@@ -20,7 +20,7 @@
 +     * unattended boot gets on the network without rtw89ctl. It runs on its
 +     * own kernel thread: the rtw89 glue sleeps while it scans and joins, and
 +     * an IOTimerEventSource callback would block the network work loop. */
-+    uint8_t _autoJoinSsid[32] = {};
++    uint8_t _autoJoinSsid[33] = {}; /* 32 bytes + NUL for the log lines */
 +    uint8_t _autoJoinSsidLen = 0;
 +    char _autoJoinPsk[64] = {};
 +    uint8_t _autoJoinPskLen = 0;
@@ -48,7 +48,7 @@
 +        char ssid[33] = {}, psk[65] = {};
 +
 +        if (PE_parse_boot_argn("rtw89_ssid", ssid, sizeof(ssid)) && ssid[0]) {
-+            size_t n = strnlen(ssid, sizeof(_autoJoinSsid));
++            size_t n = strnlen(ssid, sizeof(_autoJoinSsid) - 1);
 +            memcpy(_autoJoinSsid, ssid, n);
 +            _autoJoinSsidLen = (uint8_t)n;
 +            if (PE_parse_boot_argn("rtw89_psk", psk, sizeof(psk)) && psk[0]) {
