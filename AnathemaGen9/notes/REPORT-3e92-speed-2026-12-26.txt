@@ -1,0 +1,560 @@
+Anathema Gen9 graphics test 2
+kernel: 6.12.117+deb13-amd64
+chip: 00:02.0 0300: 8086:3e92
+lockdown (Secure Boot): [none] integrity confidentiality
+---- kernel lines before the test
+[    0.020515] DMAR: IOMMU enabled
+[    0.055170] DMAR: Host address width 39
+[    0.055171] DMAR: DRHD base: 0x000000fed90000 flags: 0x0
+[    0.055178] DMAR: dmar0: reg_base_addr fed90000 ver 1:0 cap 1c0000c40660462 ecap 19e2ff0505e
+[    0.055181] DMAR: DRHD base: 0x000000fed91000 flags: 0x1
+[    0.055184] DMAR: dmar1: reg_base_addr fed91000 ver 1:0 cap d2008c40660462 ecap f050da
+[    0.055187] DMAR: RMRR base: 0x0000008ad6e000 end: 0x0000008ad8dfff
+[    0.055188] DMAR: RMRR base: 0x0000008d800000 end: 0x0000008fffffff
+[    0.055191] DMAR-IR: IOAPIC id 2 under DRHD base  0xfed91000 IOMMU 1
+[    0.055192] DMAR-IR: HPET id 0 under DRHD base 0xfed91000
+[    0.055193] DMAR-IR: Queued invalidation will be enabled to support x2apic and Intr-remapping.
+[    0.056967] DMAR-IR: Enabled IRQ remapping in x2apic mode
+[    0.226384] pci 0000:00:02.0: [8086:3e92] type 00 class 0x030000 PCIe Root Complex Integrated Endpoint
+[    0.226393] pci 0000:00:02.0: BAR 0 [mem 0xa1000000-0xa1ffffff 64bit]
+[    0.226400] pci 0000:00:02.0: BAR 2 [mem 0x90000000-0x9fffffff 64bit pref]
+[    0.226404] pci 0000:00:02.0: BAR 4 [io  0x4000-0x403f]
+[    0.226421] pci 0000:00:02.0: Video device with shadowed ROM at [mem 0x000c0000-0x000dffff]
+[    0.289878] pci 0000:00:02.0: vgaarb: setting as boot VGA device
+[    0.289878] pci 0000:00:02.0: vgaarb: bridge control possible
+[    0.289878] pci 0000:00:02.0: vgaarb: VGA device added: decodes=io+mem,owns=io+mem,locks=none
+[    0.316479] DMAR: No ATSR found
+[    0.316480] DMAR: No SATC found
+[    0.316481] DMAR: IOMMU feature fl1gp_support inconsistent
+[    0.316483] DMAR: IOMMU feature pgsel_inv inconsistent
+[    0.316484] DMAR: IOMMU feature nwfs inconsistent
+[    0.316485] DMAR: IOMMU feature pasid inconsistent
+[    0.316486] DMAR: IOMMU feature eafs inconsistent
+[    0.316487] DMAR: IOMMU feature prs inconsistent
+[    0.316488] DMAR: IOMMU feature nest inconsistent
+[    0.316489] DMAR: IOMMU feature mts inconsistent
+[    0.316490] DMAR: IOMMU feature sc_support inconsistent
+[    0.316491] DMAR: IOMMU feature dev_iotlb_support inconsistent
+[    0.316493] DMAR: dmar0: Using Queued invalidation
+[    0.316496] DMAR: dmar1: Using Queued invalidation
+[    0.316760] pci 0000:00:02.0: Adding to iommu group 0
+[    0.318277] DMAR: Intel(R) Virtualization Technology for Directed I/O
+---- giving the chip to vfio-pci
+---- program
+note    chip 3e92 (Coffee Lake GT2), PCI revision 0, graphics control 01c1
+note    device reset offered: yes; aperture 256 MB
+note    global table: 1048576 entries; present: 8192 (and 0 filler), the highest at 8191
+note    our part of it begins at entry 65536 (256 MB); nothing below is written
+note    our DMA addresses begin at 1000000000: a DMAR fault far below is the display reading the firmware's picture
+note    cache tables as found: c800 00000030 00000034 00000038 00000031, b020 00100000 00170013
+note    running: (1) the core's proofs
+note    running: start
+note    g9Start took 4307 us; force wake answered in 315 us, TLB invalidation in 1 us
+note    [DQ 10] device 3e92, PCI revision 0
+note    fuses: 911c=00000000 9120=2288d144 9134=00800000 9138=00000000 913c=00000000
+note    [DQ 3] after the start: 2b00=00000000 91b8=00000000 91bc=00000000 91c0=00000000 91c4=00000000
+note    [DQ 6, MQ 4] reset during the start: 79 us; reset_ctrl after release 00000000 (ready drops) (FACTS L6)
+note    [MQ 5] context status pointer after that reset, before the core writes it: 00000007 (FACTS L3)
+note    [DQ 9] fault register around that reset: before 00000000, after 00000000, now 00000000
+note    ready for reset after 1 us, the engine reset 12 us after it was written
+note    [DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same: hwstam=ffffffff imr=ffffffff emr=ffffffff 2b00=0 91b8=0 0d00=80000000 4090=23f0000 pat_lo=30907 7304=0 7034=60000060 20c0=0 c800=1 np1=2094 np2=2094
+note    [DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same: np3=2094 np4=2094 np5=2094 np6=2094 np7=2094 np8=2094 np9=2094 np10=2094 np11=2094
+note    [DQ 5, DQ 6, MQ 4] hws_pga was 10040000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] gfx_mode was 00008000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20d4 was 00000004, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20e0 was 00004000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] nonpriv0 was 00007014, is 00002094 after the reset
+note    [DQ 5, DQ 6, MQ 4] l3sqcreg4 was 40200000, is 40400000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7004 was 000029c2, is 00002980 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7300 was 00008830, is 00000800 after the reset
+note    [DQ 5, DQ 6, MQ 4] e4f0 was ffff8120, is ffff0020 after the reset
+note    [DQ 5, DQ 6, MQ 4] 2580 was 00000004, is 00000001 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7014 was 00000100, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] e100 was 00008050, is 00008040 after the reset
+note    [DQ 5, DQ 6, MQ 4] e180 was 00002000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] e184 was 00000002, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] e188 was 00008030, is 00008038 after the reset
+note    [DQ 5, DQ 6, MQ 4] e194 was 00000014, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] b020 was 00300010, is 00100000 after the reset
+note    at the start, before the core wrote anything: 23a0=00000007 7004=00002980 7300=00000800 e4f0=ffff0020 b118=40400000 gfx_mode=00000000 np0=00002094 np1=00002094 np2=00002094 np3=00002094
+note    at the start, before the core wrote anything: np4=00002094 np5=00002094 np6=00002094 np7=00002094 np8=00002094 np9=00002094 np10=00002094 np11=00002094
+note    first context after its save: dword 3 ffff0008, dword 7 000006c8 (tail given 000006c8, tail register now 00000078)
+note    slices 1, subslices 7, 23 EUs; timestamp 12000000 Hz by the core
+note    [L17] the timestamp moved 121646 in 10137 us
+note    [17.7] 40e0 = 00030907 (private PAT 0-3, written: 00030907)
+note    [17.7] 40e4 = 3b2b1b0b (private PAT 4-7, written: 3b2b1b0b)
+note    [17.7] 7034 = 60000060 (L3 ways; 0 at reset, 60000060 seen by a client)
+note    [17.7] 4a30 = 0200fe00 (bit 31: colour and Z TLB requests; 0200fe00 at reset)
+note    [17.7] b004 = 29124180 (bit 7 set by us; bit 30 0 = L3 bank hashing on)
+note    [17.7] c800 = 00000001 (cache table entry 0: 00000001)
+note    [17.7] c824 = 00000001 (cache table entry 9: 00000001)
+note    [17.7] b020 = 00300010 (L3 cache table entries 0, 1: 00300010)
+note    [17.7] 7008 = 00000000 (subslice hashing; 0 at reset)
+note    [17.7] 9008 = 00000181 (IDI control; 00000181 at reset)
+note    [17.7] b100 = 00810000 (L3 credits; 00810000 documented)
+ok      start
+note    running: a store by a batch
+note    one job, from submit to finished: 138 us
+note    [DQ 1, DQ 2] a job ran with the context restore batch (no MI_BATCH_BUFFER_END, bit 27); eir=00000000
+note    [MQ 2] context control: given 000f0008, saved ffff0008 (FACTS L1)
+note    [MQ 1, DQ 4] ring: tail given 000000a0, saved head 000000a0 tail 000000a0
+note    [FACTS L1] saved image: dword 54h 0000209c, 55h feff0000 (MI_MODE expected there)
+note    [MQ 7] highest dword of the image not zero: 01a6c of 05800 (status page first)
+note    [MQ 7] status page of the context, dwords 16-27: 4 of 12 not zero (bit n: dword 16+n: 055)
+note    [MQ 6, DQ 12] register offsets found in the saved image (register@dword): 2580@e2 7004@390 7014@396 7300@39e 7304@3a0 20c8@42 7034@212 e100@432 e180@434 e184@436 e188@438 e194@43a e4f0@3c2
+note    [DQ 4] image did not change in the 5 ms after the core saw the engine idle
+ok      a store by a batch
+note    running: 16 batches in one job
+ok      16 batches in one job
+note    running: two clients, neither sees the other's memory
+ok      two clients, neither sees the other's memory
+note    running: a read-only page stays unchanged
+note    a write to a read-only page: dropped, the job finished
+note    [DQ 9] fault register: 00000000
+ok      a read-only page stays unchanged
+note    running: 100 turns
+note    100 jobs of two clients in turns: 13128 us
+ok      100 turns
+note    running: the ring wraps
+note    600 jobs of one client: 8656 us, ring ends passed: 7
+ok      the ring wraps
+note    running: other memory at the same address
+note    [DQ 8] new memory at an old address was seen at once, with the tables kept and with them rebuilt
+ok      other memory at the same address
+note    running: an endless batch is ended, the other client goes on
+note    [DQ 12, DQ 14] a client reads 2580 = 00000004
+note    [DQ 12, DQ 14] a client reads 7004 = 000029c2
+note    [DQ 12, DQ 14] a client reads 7014 = 00000100
+note    [DQ 12, DQ 14] a client reads 7300 = 00008830
+note    [DQ 12, DQ 14] a client reads 7304 = 00000000
+note    [DQ 12, DQ 14] a client reads 20c8 = 00000000
+note    [DQ 12, DQ 14] a client reads 7034 = 60000060
+note    [DQ 12, DQ 14] a client reads b118 = 40200000
+note    [DQ 12, DQ 14] a client reads e100 = 00008050
+note    [DQ 12, DQ 14] a client reads e180 = 00002000
+note    [DQ 12, DQ 14] a client reads e184 = 00000002
+note    [DQ 12, DQ 14] a client reads e188 = 00008030
+note    [DQ 12, DQ 14] a client reads e194 = 00000014
+note    [DQ 12, DQ 14] a client reads e4f0 = ffff8120
+note    [DQ 12, DQ 14] a client reads 2b00 = 00000000
+note    [DQ 12, DQ 14] a client reads 91b8 = 00000000
+note    an endless batch with a limit of 200 ms was ended after 200318 us
+note    -- the engine as the endless batch had it, before the reset
+note       ring_tail=000000a0 ring_head=00000054 ring_start=10052000 ring_ctl=00003001 acthd=00100000 acthd_hi=00000000 ipeir=00000000 ipehr=18800101 instdone=ffd7ffff
+note       bb_addr=00100001 bb_addr_hi=00000000 mi_mode=00000000 eir=00000000 esr=00000000 fault=00000000 reset_ctrl=00000000 execlist_status=00044032 execlist_context=00000003
+note       csb_ptr=00000505 instdone_sc=ffffffff instdone_sampler=ffffffff instdone_row=ffffffff
+note      status entry 0: reason 00000814 context 00000003
+note      status entry 1: reason 00000818 context 00000002
+note      status entry 2: reason 00000001 context 00000000
+note      status entry 3: reason 00000814 context 00000004
+note      status entry 4: reason 00000818 context 00000002
+note      status entry 5: reason 00000001 context 00000000
+note      status last written 00000005 (skl-vol02d p.281-285)
+note    [DQ 6, MQ 4] reset of the hung engine: 72 us; reset_ctrl after release 00000000 (ready drops) (FACTS L6)
+note    [MQ 5] context status pointer after that reset, before the core writes it: 00000007 (FACTS L3)
+note    [DQ 9] fault register around that reset: before 00000000, after 00000000, now 00000000
+note    ready for reset after 0 us, the engine reset 10 us after it was written
+note    [DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same: hwstam=ffffffff imr=ffffffff emr=ffffffff 2b00=0 91b8=0 0d00=80000000 4090=23f0000 pat_lo=30907 7304=0 7034=60000060 20c0=0 c800=1 np1=2094 np2=2094
+note    [DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same: np3=2094 np4=2094 np5=2094 np6=2094 np7=2094 np8=2094 np9=2094 np10=2094 np11=2094
+note    [DQ 5, DQ 6, MQ 4] hws_pga was 10040000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] gfx_mode was 00008000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20d4 was 00000004, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20e0 was 00004000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] nonpriv0 was 00007014, is 00002094 after the reset
+note    [DQ 5, DQ 6, MQ 4] l3sqcreg4 was 40200000, is 40400000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7004 was 000029c2, is 00002980 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7300 was 00008830, is 00000800 after the reset
+note    [DQ 5, DQ 6, MQ 4] e4f0 was ffff8120, is ffff0020 after the reset
+note    [DQ 5, DQ 6, MQ 4] 2580 was 00000004, is 00000001 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7014 was 00000100, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] e100 was 00008050, is 00008040 after the reset
+note    [DQ 5, DQ 6, MQ 4] e180 was 00002000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] e184 was 00000002, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] e188 was 00008030, is 00008038 after the reset
+note    [DQ 5, DQ 6, MQ 4] e194 was 00000014, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] b020 was 00300010, is 00100000 after the reset
+note    [DQ 12] the innocent client reads the same 16 registers after the reset
+ok      an endless batch is ended, the other client goes on
+note    running: a client's own registers
+note    [D10] 20d8: default 00000000, written 00000000, read in that job 00000000, in a later one 00000000, by another client 00000000
+note    [D10] 7004: default 000029c2, written 000039c2, read in that job 000039c2, in a later one 000039c2, by another client 000029c2
+note    [D10] 7008: default 00000000, written 00008000, read in that job 00008000, in a later one 00008000, by another client 00000000
+note    [D10] 7014: default 00000100, written 00000000, read in that job 00000000, in a later one 00000000, by another client 00000100
+note    [D10] 7034: default 60000060, written 80000040, read in that job 80000040, in a later one 80000040, by another client 60000060
+ok      a client's own registers
+note    running: sleep and wake
+note    g9Wake took 1858 us; force wake with the chip warm answered in 169 us
+note    after a sleep, before the core wrote anything: 23a0=00000007 7004=00002980 7300=00000800 e4f0=ffff0020 b118=40400000 gfx_mode=00000000 np0=00002094 np1=00002094 np2=00002094 np3=00002094
+note    after a sleep, before the core wrote anything: np4=00002094 np5=00002094 np6=00002094 np7=00002094 np8=00002094 np9=00002094 np10=00002094 np11=00002094
+ok      sleep and wake
+note    running: the cache tables
+note    [D14] before a hang: c800 00000001 00000038 0000003b 00000001, b020 00300010 00100030; a client's l3cntlreg (7034) reads in the register 60000060
+note    [D14] before a hang, reserved entries: c800[62] 00000037, [63] 0000003b, b09c 00000010; in a client's context 00000037 0000003b 00000010
+note    [D14] a client's batch reads 7034 = 60000060
+note    [D14] after a hang's reset: c800 00000001 00000038 0000003b 00000001, b020 00300010 00100030; a client's l3cntlreg (7034) reads in the register 60000060
+note    [D14] after a hang's reset, reserved entries: c800[62] 00000037, [63] 0000003b, b09c 00000010; in a client's context 00000037 0000003b 00000010
+ok      the cache tables
+note    running: the render clock
+note    [D16] limits: lowest 350, efficient 350, highest 1050 MHz
+note    [D16] after the jobs so far: asked 1050 MHz, running 1050 MHz
+note    [D16] at rest, its times gone by: asked 350 MHz, running 350 MHz
+note    [D16] 20 ms into a job: asked 1050 MHz, running 1050 MHz
+note    [D16] asked for the lowest, 350 MHz: running 350 MHz after 102 us
+note    [D16] asked for the highest, 1050 MHz: running 1050 MHz after 102 us
+note    [D16] at rest, before a climb: asked 350 MHz, running 350 MHz
+note    [D16] asked for the highest from rest, 1050 MHz: running 1050 MHz after 102 us
+note    [D16] a job of 1 flush jobs: 3405 us at the highest clock, 3395 us when it starts from the lowest
+ok      the render clock
+note    running: stop
+note    g9Stop took 1527 us
+ok      stop
+note    running: start again
+note    g9Stop took 1488 us
+ok      start again
+ok      (1) the core's proofs
+note    running: (2) a Vulkan device
+note    kext: client: limits of a program / in total: system memory 3969 / 7938 MiB, video memory 744 / 868 MiB, channels 16 / 256, connections 32 / 256
+note    device: Intel(R) UHD Graphics 630 (CFL GT2) (8086:3e92), Vulkan 1.4.370
+ok      (2) a Vulkan device
+note    running: (2b) registers a client's batch loads, as anv does
+note    20d8: anv loads 00900090 (read from its batch)
+note    7004: anv loads 02120212 (read from its batch)
+note    7008: anv has not loaded it yet, taking 03000100
+note    7014: anv loads 10001000 (read from its batch)
+note    7034: anv has not loaded it yet, taking 60000060
+register 20d8 CS_DEBUG_MODE2         before 00000000, loaded 00900090, reads 00000090; loaded 00900000, reads 00000000: STUCK
+register 7004 CACHE_MODE_1           before 000029c2, loaded 02120212, reads 00002bd2; loaded 02120000, reads 000029c0: STUCK
+register 7008 GT_MODE                before 00000000, loaded 03000100, reads 00000100; loaded 03000200, reads 00000200: STUCK
+register 7014 COMMON_SLICE_CHICKEN2  before 00000100, loaded 10001000, reads 00001100; loaded 10000000, reads 00000100: STUCK
+register 7034 L3CNTLREG              before 60000060, loaded 60000060, reads 60000060; loaded 80000040, reads 80000040: STUCK
+note    REGISTERS a batch of a client can write: 20d8h yes 7004h yes 7008h yes 7014h yes 7034h yes
+ok      (2b) registers a client's batch loads, as anv does
+note    running: (3) a buffer filled and copied by the transfer path
+check   vkCmdFillBuffer: every word, and nothing beside it
+check   vkCmdCopyBuffer: every word
+ok      (3) a buffer filled and copied by the transfer path
+note    running: (4) a compute shader
+check   compute: 65533 values written by a shader, word for word
+ok      (4) a compute shader
+note    running: (5) many workgroups, shared memory, a barrier
+check   1024 workgroups: shared memory, a barrier and an atomic
+ok      (5) many workgroups, shared memory, a barrier
+note    running: (6) an image cleared and copied
+check   a cleared image copied to a buffer: all 65536 pixels
+ok      (6) an image cleared and copied
+note    running: (7) the triangle
+note    picture written: gen9-triangle.png
+check   the triangle: all 65536 pixels
+ok      (7) the triangle
+note    running: (8) texture, depth, blending
+note    picture written: gen9-scene.png
+check   texture, depth and blending: all 65536 pixels
+ok      (8) texture, depth, blending
+note    running: speed measurements (notes/SPEED.md)
+note    one timestamp tick: 83.333 ns
+check   the copy shader copies
+check   the read shader reads all of it
+check   the write shader writes, and stops at the end
+check   the copy shader copies
+check   the read shader reads all of it
+check   the write shader writes, and stops at the end
+check   the copy shader copies
+check   the read shader reads all of it
+check   the write shader writes, and stops at the end
+note    ---- 1. arithmetic only: the clock, and the chip's time against the processor's
+fig     arithmetic                         304.93 GFLOPS in the chip's time (7.043 ms), 287.68 by the processor's (7.465 ms), 1050 MHz
+note      at 16 operations per EU and clock and 23 EUs that is 829 MHz
+note      ruler: chip 7.043 ms, processor 7.465 ms (submit and wake included)
+fig     arithmetic, again                  304.97 GFLOPS in the chip's time (7.042 ms), 291.40 by the processor's (7.370 ms), 1050 MHz
+note      at 16 operations per EU and clock and 23 EUs that is 829 MHz
+note      ruler: chip 7.042 ms, processor 7.370 ms (submit and wake included)
+note    ---- 1b. a desktop frame: 1920x1080, 12 windows with shadows, a blur behind a bar, copied out linear
+fig     desktop frame [as is], pause 0 ms, 1 frames: chip 6.47 ms average, 6.47 worst, 6.47 first; submit to wake 6.91 average, 6.91 worst; clock 1050 MHz at most, 1050 before the last frame
+note    picture written: gen9-desktop.png
+fig     desktop frame [as is], pause 0 ms, 300 frames: chip 6.22 ms average, 6.28 worst, 6.27 first; submit to wake 6.63 average, 8.77 worst; clock 1050 MHz at most, 1050 before the last frame
+fig     desktop frame [as is], pause 50 ms, 60 frames: chip 6.26 ms average, 6.27 worst, 6.26 first; submit to wake 6.70 average, 8.77 worst; clock 1050 MHz at most, 1050 before the last frame
+fig     desktop frame [as is], pause 2000 ms, 6 frames: chip 6.26 ms average, 6.26 worst, 6.26 first; submit to wake 6.65 average, 6.78 worst; clock 1050 MHz at most, 1050 before the last frame
+note    ---- 1c. where the time of a submission goes
+fig      1 submissions, mean of 100: 255 us in all, the chip busy 8 us, gaps between 0 us, in vkQueueSubmit 93 us; 1.5 % of a 16.7 ms frame goes beside the work
+fig       first submit to its start 107 us, the last one's end to the program knowing 139 us
+fig      5 submissions, mean of 100: 957 us in all, the chip busy 42 us, gaps between 441 us, in vkQueueSubmit 123 us; 5.5 % of a 16.7 ms frame goes beside the work
+fig       first submit to its start 112 us, the last one's end to the program knowing 362 us
+fig     20 submissions, mean of 100: 1260 us in all, the chip busy 173 us, gaps between 731 us, in vkQueueSubmit 561 us; 6.5 % of a 16.7 ms frame goes beside the work
+fig       first submit to its start 113 us, the last one's end to the program knowing 243 us
+note    ---- 1d. the clock: each level the chip offers, then what the climb to it costs
+note    the chip's limits: lowest 350, efficient 350, highest 1050 MHz
+fig     highest clock                      304.94 GFLOPS in the chip's time (7.042 ms), 290.76 by the processor's (7.386 ms), 1050 MHz
+note      at 16 operations per EU and clock and 23 EUs that is 829 MHz
+note      ruler: chip 7.042 ms, processor 7.386 ms (submit and wake included)
+fig     compute read 4 [highest clock]       64 MB x 1     chip   10.505 GB/s (    6.388 ms)  processor   10.043 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4 [highest clock]      64 MB x 1     chip   11.968 GB/s (    5.607 ms)  processor   11.416 GB/s  submit   0.13 ms  1050 MHz
+fig     compute copy 4 [highest clock]       64 MB x 1     chip    6.667 GB/s (   10.066 ms)  processor    6.419 GB/s  submit   0.11 ms  1050 MHz
+fig     vkCmdFillBuffer [highest clock]      64 MB x 1     chip    8.369 GB/s (    8.019 ms)  processor    8.047 GB/s  submit   0.11 ms  1050 MHz
+fig     vkCmdCopyBuffer [highest clock]      64 MB x 1     chip    8.247 GB/s (    8.138 ms)  processor    8.006 GB/s  submit   0.11 ms  1050 MHz
+fig     desktop frame [highest clock], pause 0 ms, 120 frames: chip 6.21 ms average, 6.34 worst, 6.27 first; submit to wake 6.54 average, 6.84 worst; clock 1050 MHz at most, 1050 before the last frame
+fig     lowest clock                       101.65 GFLOPS in the chip's time (21.126 ms), 100.19 by the processor's (21.435 ms), 350 MHz
+note      at 16 operations per EU and clock and 23 EUs that is 276 MHz
+note      ruler: chip 21.126 ms, processor 21.435 ms (submit and wake included)
+fig     compute read 4 [lowest clock]        64 MB x 1     chip    6.388 GB/s (   10.505 ms)  processor    6.105 GB/s  submit   0.11 ms  350 MHz
+fig     compute write 4 [lowest clock]       64 MB x 1     chip    7.342 GB/s (    9.141 ms)  processor    6.933 GB/s  submit   0.12 ms  350 MHz
+fig     compute copy 4 [lowest clock]        64 MB x 1     chip    4.053 GB/s (   16.559 ms)  processor    3.924 GB/s  submit   0.12 ms  350 MHz
+fig     vkCmdFillBuffer [lowest clock]       64 MB x 1     chip    2.791 GB/s (   24.049 ms)  processor    2.751 GB/s  submit   0.12 ms  350 MHz
+fig     vkCmdCopyBuffer [lowest clock]       64 MB x 1     chip    2.790 GB/s (   24.054 ms)  processor    2.733 GB/s  submit   0.14 ms  350 MHz
+fig     desktop frame [lowest clock], pause 0 ms, 120 frames: chip 14.95 ms average, 14.98 worst, 14.95 first; submit to wake 15.38 average, 15.49 worst; clock 350 MHz at most, 350 before the last frame
+fig     efficient clock                    101.66 GFLOPS in the chip's time (21.124 ms), 99.99 by the processor's (21.476 ms), 350 MHz
+note      at 16 operations per EU and clock and 23 EUs that is 276 MHz
+note      ruler: chip 21.124 ms, processor 21.476 ms (submit and wake included)
+fig     compute read 4 [efficient clock]     64 MB x 1     chip    6.398 GB/s (   10.489 ms)  processor    6.102 GB/s  submit   0.11 ms  350 MHz
+fig     compute write 4 [efficient clock]    64 MB x 1     chip    7.331 GB/s (    9.154 ms)  processor    6.932 GB/s  submit   0.12 ms  350 MHz
+fig     compute copy 4 [efficient clock]     64 MB x 1     chip    4.055 GB/s (   16.549 ms)  processor    3.922 GB/s  submit   0.12 ms  350 MHz
+fig     vkCmdFillBuffer [efficient clock]    64 MB x 1     chip    2.790 GB/s (   24.049 ms)  processor    2.753 GB/s  submit   0.12 ms  350 MHz
+fig     vkCmdCopyBuffer [efficient clock]    64 MB x 1     chip    2.790 GB/s (   24.054 ms)  processor    2.726 GB/s  submit   0.12 ms  350 MHz
+fig     desktop frame [efficient clock], pause 0 ms, 120 frames: chip 14.95 ms average, 14.99 worst, 14.97 first; submit to wake 15.37 average, 15.56 worst; clock 350 MHz at most, 350 before the last frame
+fig     desktop frame [battery times], pause 50 ms, 40 frames: chip 6.24 ms average, 6.48 worst, 6.22 first; submit to wake 6.63 average, 6.98 worst; clock 1050 MHz at most, 1050 before the last frame
+fig     desktop frame [battery times], pause 2000 ms, 5 frames: chip 6.22 ms average, 6.23 worst, 6.22 first; submit to wake 6.59 average, 6.65 worst; clock 1050 MHz at most, 350 before the last frame
+note    asking for all EUs: no call for it yet
+note    ---- 2. the display's DMAR faults: as they are, then with zeroed memory of ours where the display reads
+fig     compute read 4 [display faulting]    64 MB x 1     chip   10.534 GB/s (    6.371 ms)  processor    9.919 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 4 [display faulting]   64 MB x 1     chip   12.082 GB/s (    5.555 ms)  processor   10.975 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 4 [display faulting]    64 MB x 1     chip    6.688 GB/s (   10.035 ms)  processor    6.419 GB/s  submit   0.15 ms  1050 MHz
+fig     vkCmdFillBuffer [display faulting]   64 MB x 1     chip    8.369 GB/s (    8.019 ms)  processor    8.010 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer [display faulting]   64 MB x 1     chip    8.261 GB/s (    8.123 ms)  processor    7.915 GB/s  submit   0.12 ms  1050 MHz
+note    reserved region 8d800000 to 8fffffff: direct-relaxable
+note    40 MB of zeros of ours lie there now, read only for the device
+note    reserved region fee00000 to feefffff: msi
+fig     compute read 4 [display covered]     64 MB x 1     chip   10.536 GB/s (    6.370 ms)  processor    9.770 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 4 [display covered]    64 MB x 1     chip   11.663 GB/s (    5.754 ms)  processor   11.030 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 4 [display covered]     64 MB x 1     chip    6.670 GB/s (   10.061 ms)  processor    6.325 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer [display covered]    64 MB x 1     chip    8.369 GB/s (    8.019 ms)  processor    8.045 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer [display covered]    64 MB x 1     chip    8.261 GB/s (    8.124 ms)  processor    7.802 GB/s  submit   0.12 ms  1050 MHz
+note    DMAR fault interrupts: 0 during the figures as they are, 0 while covered
+note    ---- 3. the IOMMU's page size: 4 KB against 2 MB (the chip's own tables stay at 4 KB)
+fig     compute read 4 [IOMMU 4 KB]          64 MB x 1     chip   10.521 GB/s (    6.379 ms)  processor    9.955 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4 [IOMMU 4 KB]         64 MB x 1     chip   12.092 GB/s (    5.550 ms)  processor   11.320 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4 [IOMMU 4 KB]          64 MB x 1     chip    6.686 GB/s (   10.038 ms)  processor    6.353 GB/s  submit   0.11 ms  1050 MHz
+fig     vkCmdFillBuffer [IOMMU 4 KB]         64 MB x 1     chip    8.368 GB/s (    8.020 ms)  processor    7.998 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer [IOMMU 4 KB]         64 MB x 1     chip    8.245 GB/s (    8.139 ms)  processor    7.745 GB/s  submit   0.12 ms  1050 MHz
+note    huge pages: 512 of 512 MB of the buffers are in 2 MB pages here; dmar0 offers 2 MB pages (cap 1c0000c40660462)
+fig     compute read 4 [IOMMU 2 MB]          64 MB x 1     chip   14.292 GB/s (    4.696 ms)  processor   13.611 GB/s  submit   0.03 ms  1050 MHz
+fig     compute write 4 [IOMMU 2 MB]         64 MB x 1     chip   12.987 GB/s (    5.167 ms)  processor   12.240 GB/s  submit   0.03 ms  1050 MHz
+fig     compute copy 4 [IOMMU 2 MB]          64 MB x 1     chip    7.518 GB/s (    8.927 ms)  processor    7.371 GB/s  submit   0.03 ms  1050 MHz
+fig     vkCmdFillBuffer [IOMMU 2 MB]         64 MB x 1     chip    7.619 GB/s (    8.808 ms)  processor    7.328 GB/s  submit   0.04 ms  1050 MHz
+fig     vkCmdCopyBuffer [IOMMU 2 MB]         64 MB x 1     chip    7.572 GB/s (    8.863 ms)  processor    7.187 GB/s  submit   0.06 ms  1050 MHz
+note    ---- 4. size and stride: caches and translation reach
+fig     compute read 4                        4 KB x 4096  chip   23.410 GB/s (    0.717 ms)  processor   13.993 GB/s  submit   0.03 ms  1050 MHz
+fig     compute read 4                       16 KB x 2048  chip   25.136 GB/s (    1.335 ms)  processor   21.690 GB/s  submit   0.02 ms  1050 MHz
+fig     compute read 4                       64 KB x 512   chip   27.414 GB/s (    1.224 ms)  processor   21.600 GB/s  submit   0.14 ms  1050 MHz
+fig     compute read 4                      256 KB x 128   chip   27.184 GB/s (    1.234 ms)  processor   21.767 GB/s  submit   0.13 ms  1050 MHz
+fig     compute read 4                        1 MB x 32    chip   22.692 GB/s (    1.479 ms)  processor   18.427 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 4                        4 MB x 8     chip   13.632 GB/s (    2.461 ms)  processor   11.268 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 4                       16 MB x 2     chip   10.901 GB/s (    3.078 ms)  processor    9.247 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 4                       64 MB x 1     chip   10.661 GB/s (    6.295 ms)  processor    9.942 GB/s  submit   0.14 ms  1050 MHz
+fig     compute read 4                      256 MB x 1     chip   10.601 GB/s (   25.323 ms)  processor   10.379 GB/s  submit   0.11 ms  1050 MHz
+fig     reads 64 bytes apart               295.6 million/s in the chip's time (3.547 ms)
+fig     reads 4160 bytes apart             27.3 million/s in the chip's time (38.369 ms)
+note    ---- 5. the 3D path's fill and copy against compute
+fig     vkCmdFillBuffer                       4 KB x 4096  chip    2.904 GB/s (    5.778 ms)  processor    2.745 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer                      16 KB x 2048  chip    5.199 GB/s (    6.454 ms)  processor    4.887 GB/s  submit   0.16 ms  1050 MHz
+fig     vkCmdFillBuffer                      64 KB x 512   chip    7.070 GB/s (    4.746 ms)  processor    6.527 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer                     256 KB x 128   chip    7.998 GB/s (    4.196 ms)  processor    7.288 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer                       1 MB x 32    chip    8.272 GB/s (    4.056 ms)  processor    7.276 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer                       4 MB x 8     chip    8.340 GB/s (    4.023 ms)  processor    7.783 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer                      16 MB x 2     chip    8.356 GB/s (    4.016 ms)  processor    7.530 GB/s  submit   0.11 ms  1050 MHz
+fig     vkCmdFillBuffer                      64 MB x 1     chip    8.368 GB/s (    8.019 ms)  processor    7.974 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdFillBuffer                     256 MB x 1     chip    8.377 GB/s (   32.043 ms)  processor    8.277 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                       4 KB x 4096  chip    1.971 GB/s (    8.511 ms)  processor    1.920 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                      16 KB x 2048  chip    3.872 GB/s (    8.666 ms)  processor    3.645 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                      64 KB x 512   chip    5.128 GB/s (    6.544 ms)  processor    4.742 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                     256 KB x 128   chip    5.684 GB/s (    5.904 ms)  processor    5.285 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                       1 MB x 32    chip    8.216 GB/s (    4.084 ms)  processor    5.039 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                       4 MB x 8     chip    8.314 GB/s (    4.036 ms)  processor    7.815 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                      16 MB x 2     chip    8.345 GB/s (    4.021 ms)  processor    7.766 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                      64 MB x 1     chip    8.365 GB/s (    8.023 ms)  processor    8.020 GB/s  submit   0.12 ms  1050 MHz
+fig     vkCmdCopyBuffer                     256 MB x 1     chip    8.375 GB/s (   32.051 ms)  processor    8.232 GB/s  submit   0.12 ms  1050 MHz
+fig     render target fill, linear            4 KB x 4096  chip    3.926 GB/s (    4.273 ms)  processor    3.662 GB/s  submit   0.12 ms  1050 MHz
+check   the render target fill writes the colour
+fig     render target fill, linear           16 KB x 2048  chip    4.058 GB/s (    8.269 ms)  processor    3.861 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, linear           64 KB x 512   chip    4.121 GB/s (    8.143 ms)  processor    3.894 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, linear          256 KB x 128   chip    4.153 GB/s (    8.080 ms)  processor    3.951 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, linear            1 MB x 32    chip    4.168 GB/s (    8.051 ms)  processor    3.973 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, linear            4 MB x 8     chip    4.118 GB/s (    8.148 ms)  processor    3.958 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, linear           16 MB x 2     chip    4.164 GB/s (    8.058 ms)  processor    3.885 GB/s  submit   0.12 ms  1050 MHz
+fig     render target fill, linear           64 MB x 1     chip    4.184 GB/s (   16.040 ms)  processor    4.082 GB/s  submit   0.12 ms  1050 MHz
+fig     render target fill, tiled             4 KB x 4096  chip   22.095 GB/s (    0.759 ms)  processor   13.927 GB/s  submit   0.12 ms  1050 MHz
+check   the render target fill writes the colour
+fig     render target fill, tiled            16 KB x 2048  chip   24.151 GB/s (    1.389 ms)  processor   18.430 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, tiled            64 KB x 512   chip   26.107 GB/s (    1.285 ms)  processor   21.707 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, tiled           256 KB x 128   chip   26.365 GB/s (    1.273 ms)  processor   18.209 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, tiled             1 MB x 32    chip   26.364 GB/s (    1.273 ms)  processor   17.958 GB/s  submit   0.13 ms  1050 MHz
+fig     render target fill, tiled             4 MB x 8     chip   25.763 GB/s (    1.302 ms)  processor   18.795 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, tiled            16 MB x 2     chip   24.719 GB/s (    1.357 ms)  processor   18.263 GB/s  submit   0.11 ms  1050 MHz
+fig     render target fill, tiled            64 MB x 1     chip   24.744 GB/s (    2.712 ms)  processor   22.080 GB/s  submit   0.11 ms  1050 MHz
+note    ---- 6. compute with 1, 4 and 16 byte accesses
+fig     compute read 16                       4 KB x 4096  chip   40.241 GB/s (    0.417 ms)  processor   19.088 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 16                      16 KB x 2048  chip   41.154 GB/s (    0.815 ms)  processor   28.077 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 16                      64 KB x 512   chip   41.180 GB/s (    0.815 ms)  processor   28.496 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 16                     256 KB x 128   chip   40.664 GB/s (    0.825 ms)  processor   28.196 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 16                       1 MB x 32    chip   22.657 GB/s (    1.481 ms)  processor   17.547 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 16                       4 MB x 8     chip   16.521 GB/s (    2.031 ms)  processor   13.247 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 16                      16 MB x 2     chip   14.208 GB/s (    2.362 ms)  processor   11.939 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 16                      64 MB x 1     chip   13.920 GB/s (    4.821 ms)  processor   12.674 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 16                     256 MB x 1     chip   13.938 GB/s (   19.259 ms)  processor   13.640 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                      4 KB x 4096  chip   37.269 GB/s (    0.450 ms)  processor   19.150 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                     16 KB x 2048  chip   41.674 GB/s (    0.805 ms)  processor   28.236 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                     64 KB x 512   chip   41.778 GB/s (    0.803 ms)  processor   30.996 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                    256 KB x 128   chip   40.920 GB/s (    0.820 ms)  processor   28.260 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                      1 MB x 32    chip   20.812 GB/s (    1.612 ms)  processor   15.875 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 16                      4 MB x 8     chip   15.596 GB/s (    2.152 ms)  processor   13.544 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                     16 MB x 2     chip   11.983 GB/s (    2.800 ms)  processor   10.890 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                     64 MB x 1     chip   11.211 GB/s (    5.986 ms)  processor   10.612 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 16                    256 MB x 1     chip   11.177 GB/s (   24.017 ms)  processor   11.038 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                       4 KB x 4096  chip   23.321 GB/s (    0.719 ms)  processor   14.047 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                      16 KB x 2048  chip   23.740 GB/s (    1.413 ms)  processor   18.516 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                      64 KB x 512   chip   23.644 GB/s (    1.419 ms)  processor   18.998 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                     256 KB x 128   chip   10.865 GB/s (    3.088 ms)  processor    9.727 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                       1 MB x 32    chip    9.079 GB/s (    3.696 ms)  processor    8.358 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                       4 MB x 8     chip    8.674 GB/s (    3.869 ms)  processor    7.681 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                      16 MB x 2     chip    7.194 GB/s (    4.664 ms)  processor    6.685 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                      64 MB x 1     chip    7.014 GB/s (    9.568 ms)  processor    6.773 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 16                     256 MB x 1     chip    7.027 GB/s (   38.201 ms)  processor    6.945 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                       4 KB x 4096  chip   30.403 GB/s (    0.552 ms)  processor   19.100 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                      16 KB x 2048  chip   32.092 GB/s (    1.046 ms)  processor   22.978 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                      64 KB x 512   chip   31.985 GB/s (    1.049 ms)  processor   22.285 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                     256 KB x 128   chip   31.482 GB/s (    1.066 ms)  processor   22.601 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                       1 MB x 32    chip   20.821 GB/s (    1.612 ms)  processor   15.585 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                       4 MB x 8     chip   16.288 GB/s (    2.060 ms)  processor   13.616 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                      16 MB x 2     chip   12.564 GB/s (    2.671 ms)  processor   10.826 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 4                      64 MB x 1     chip   11.884 GB/s (    5.647 ms)  processor   10.901 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 4                     256 MB x 1     chip   11.816 GB/s (   22.719 ms)  processor   11.581 GB/s  submit   0.15 ms  1050 MHz
+fig     compute copy 4                        4 KB x 4096  chip   21.230 GB/s (    0.790 ms)  processor   14.189 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                       16 KB x 2048  chip   22.026 GB/s (    1.523 ms)  processor   18.475 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                       64 KB x 512   chip   21.967 GB/s (    1.528 ms)  processor   18.403 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                      256 KB x 128   chip   13.488 GB/s (    2.488 ms)  processor   12.212 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                        1 MB x 32    chip    9.853 GB/s (    3.405 ms)  processor    8.991 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                        4 MB x 8     chip    9.252 GB/s (    3.627 ms)  processor    8.471 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                       16 MB x 2     chip    7.367 GB/s (    4.555 ms)  processor    6.692 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                       64 MB x 1     chip    7.181 GB/s (    9.346 ms)  processor    6.878 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 4                      256 MB x 1     chip    7.208 GB/s (   37.243 ms)  processor    7.159 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 1                        4 KB x 4096  chip    7.665 GB/s (    2.189 ms)  processor    6.168 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 1                       16 KB x 2048  chip    7.694 GB/s (    4.361 ms)  processor    6.860 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 1                       64 KB x 512   chip    7.692 GB/s (    4.362 ms)  processor    6.865 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 1                      256 KB x 128   chip    7.681 GB/s (    4.368 ms)  processor    7.281 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 1                        1 MB x 32    chip    7.088 GB/s (    4.734 ms)  processor    6.617 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 1                        4 MB x 8     chip    6.523 GB/s (    5.144 ms)  processor    6.046 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 1                       16 MB x 2     chip    6.133 GB/s (    5.471 ms)  processor    5.685 GB/s  submit   0.11 ms  1050 MHz
+fig     compute read 1                       64 MB x 1     chip    6.061 GB/s (   11.073 ms)  processor    5.790 GB/s  submit   0.12 ms  1050 MHz
+fig     compute read 1                      256 MB x 1     chip    6.063 GB/s (   44.273 ms)  processor    6.028 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 1                       4 KB x 4096  chip   10.462 GB/s (    1.604 ms)  processor    8.160 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 1                      16 KB x 2048  chip   10.505 GB/s (    3.194 ms)  processor    9.065 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 1                      64 KB x 512   chip   10.492 GB/s (    3.198 ms)  processor    9.296 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 1                     256 KB x 128   chip   10.441 GB/s (    3.214 ms)  processor    9.159 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 1                       1 MB x 32    chip   10.333 GB/s (    3.247 ms)  processor    9.077 GB/s  submit   0.11 ms  1050 MHz
+fig     compute write 1                       4 MB x 8     chip    8.736 GB/s (    3.841 ms)  processor    7.808 GB/s  submit   0.14 ms  1050 MHz
+fig     compute write 1                      16 MB x 2     chip    7.194 GB/s (    4.664 ms)  processor    6.451 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 1                      64 MB x 1     chip    6.965 GB/s (    9.635 ms)  processor    6.670 GB/s  submit   0.12 ms  1050 MHz
+fig     compute write 1                     256 MB x 1     chip    6.950 GB/s (   38.624 ms)  processor    6.871 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 1                        4 KB x 4096  chip    7.564 GB/s (    2.218 ms)  processor    6.139 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 1                       16 KB x 2048  chip    7.599 GB/s (    4.416 ms)  processor    6.761 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 1                       64 KB x 512   chip    7.590 GB/s (    4.421 ms)  processor    6.870 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 1                      256 KB x 128   chip    7.134 GB/s (    4.704 ms)  processor    6.350 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 1                        1 MB x 32    chip    6.535 GB/s (    5.135 ms)  processor    6.025 GB/s  submit   0.11 ms  1050 MHz
+fig     compute copy 1                        4 MB x 8     chip    6.351 GB/s (    5.284 ms)  processor    5.741 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 1                       16 MB x 2     chip    5.547 GB/s (    6.049 ms)  processor    5.229 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 1                       64 MB x 1     chip    5.457 GB/s (   12.297 ms)  processor    5.318 GB/s  submit   0.12 ms  1050 MHz
+fig     compute copy 1                      256 MB x 1     chip    5.464 GB/s (   49.132 ms)  processor    5.418 GB/s  submit   0.12 ms  1050 MHz
+note    ---- 7. texture reads
+fig     texture read, linear                  4 KB x 4096  chip   13.128 GB/s (    1.278 ms)  processor    9.132 GB/s  submit   0.12 ms  1050 MHz
+fig     texture read, linear                 16 KB x 2048  chip   13.180 GB/s (    2.546 ms)  processor   11.026 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, linear                 64 KB x 512   chip   10.338 GB/s (    3.246 ms)  processor    9.180 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, linear                256 KB x 128   chip    9.734 GB/s (    3.447 ms)  processor    9.116 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, linear                  1 MB x 32    chip    9.356 GB/s (    3.586 ms)  processor    8.511 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, linear                  4 MB x 8     chip    7.509 GB/s (    4.469 ms)  processor    6.924 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, linear                 16 MB x 2     chip    7.458 GB/s (    4.499 ms)  processor    6.878 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, linear                 64 MB x 1     chip    8.346 GB/s (    8.041 ms)  processor    7.955 GB/s  submit   0.12 ms  1050 MHz
+fig     texture read, tiled                   4 KB x 4096  chip   13.063 GB/s (    1.284 ms)  processor    9.414 GB/s  submit   0.12 ms  1050 MHz
+fig     texture read, tiled                  16 KB x 2048  chip   13.124 GB/s (    2.557 ms)  processor   11.145 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, tiled                  64 KB x 512   chip   11.540 GB/s (    2.908 ms)  processor   10.114 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, tiled                 256 KB x 128   chip   11.191 GB/s (    2.998 ms)  processor   10.061 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, tiled                   1 MB x 32    chip   10.757 GB/s (    3.119 ms)  processor    9.901 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, tiled                   4 MB x 8     chip    9.683 GB/s (    3.465 ms)  processor    8.554 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, tiled                  16 MB x 2     chip    8.756 GB/s (    3.832 ms)  processor    7.799 GB/s  submit   0.11 ms  1050 MHz
+fig     texture read, tiled                  64 MB x 1     chip    8.664 GB/s (    7.746 ms)  processor    8.245 GB/s  submit   0.11 ms  1050 MHz
+note    ---- 8. triangles, dispatches, jobs
+fig     triangles of 2 pixels: 103.7 million/s in the chip's time (9.646 ms)
+note    shim: a push of 8164 bytes made 8168 (accel_g9 takes multiples of 8 only)
+fig     dispatches in one batch: 1798345/s in the chip's time
+fig     one small job, mean of 100: chip 7.6 us, submit 41.8 us, submit to wake 362.1 us
+note    our memory taken away from the display's range again
+ok      speed measurements (notes/SPEED.md)
+note    running: speed measurements once more, the ring clock table asked for
+note    device: Intel(R) UHD Graphics 630 (CFL GT2) (8086:3e92), Vulkan 1.4.370
+note    one timestamp tick: 83.333 ns
+fig     arithmetic [ring clock table]      273.40 GFLOPS in the chip's time (7.855 ms), 267.35 by the processor's (8.032 ms), 1050 MHz
+note      at 16 operations per EU and clock and 23 EUs that is 743 MHz
+note      ruler: chip 7.855 ms, processor 8.032 ms (submit and wake included)
+fig     compute read 4 [ring clock table]    64 MB x 1     chip   14.173 GB/s (    4.735 ms)  processor   13.626 GB/s  submit   0.03 ms  1050 MHz
+fig     compute write 4 [ring clock table]   64 MB x 1     chip   13.765 GB/s (    4.875 ms)  processor   12.996 GB/s  submit   0.04 ms  1050 MHz
+fig     compute copy 4 [ring clock table]    64 MB x 1     chip    8.571 GB/s (    7.830 ms)  processor    8.101 GB/s  submit   0.05 ms  1050 MHz
+fig     vkCmdFillBuffer [ring clock table]   64 MB x 1     chip    8.371 GB/s (    8.017 ms)  processor    8.009 GB/s  submit   0.10 ms  1050 MHz
+fig     vkCmdCopyBuffer [ring clock table]   64 MB x 1     chip    8.337 GB/s (    8.050 ms)  processor    7.993 GB/s  submit   0.08 ms  1050 MHz
+fig     desktop frame [ring clock table], pause 0 ms, 300 frames: chip 5.27 ms average, 5.90 worst, 5.75 first; submit to wake 5.55 average, 6.08 worst; clock 1050 MHz at most, 1050 before the last frame
+ok      speed measurements once more, the ring clock table asked for
+note    anv's batches last loaded 20d8 with 00900090
+note    anv's batches last loaded 7004 with 02120212
+note    anv's batches last loaded 7008 with 03000100
+note    anv's batches last loaded 7014 with 10001000
+note    anv's batches last loaded 7034 with 60000060
+note    the program made 75129 IOKit calls, 3973 of them EXEC
+note    pushes rounded up to 8 bytes by the shim: 1
+note    the core stopped
+note    the run took 46187 ms
+end     ALL PASSED
+program ended with status 0
+---- kernel lines after the test
+[    0.020515] DMAR: IOMMU enabled
+[    0.055170] DMAR: Host address width 39
+[    0.055171] DMAR: DRHD base: 0x000000fed90000 flags: 0x0
+[    0.055178] DMAR: dmar0: reg_base_addr fed90000 ver 1:0 cap 1c0000c40660462 ecap 19e2ff0505e
+[    0.055181] DMAR: DRHD base: 0x000000fed91000 flags: 0x1
+[    0.055184] DMAR: dmar1: reg_base_addr fed91000 ver 1:0 cap d2008c40660462 ecap f050da
+[    0.055187] DMAR: RMRR base: 0x0000008ad6e000 end: 0x0000008ad8dfff
+[    0.055188] DMAR: RMRR base: 0x0000008d800000 end: 0x0000008fffffff
+[    0.055191] DMAR-IR: IOAPIC id 2 under DRHD base  0xfed91000 IOMMU 1
+[    0.055192] DMAR-IR: HPET id 0 under DRHD base 0xfed91000
+[    0.055193] DMAR-IR: Queued invalidation will be enabled to support x2apic and Intr-remapping.
+[    0.056967] DMAR-IR: Enabled IRQ remapping in x2apic mode
+[    0.226384] pci 0000:00:02.0: [8086:3e92] type 00 class 0x030000 PCIe Root Complex Integrated Endpoint
+[    0.226393] pci 0000:00:02.0: BAR 0 [mem 0xa1000000-0xa1ffffff 64bit]
+[    0.226400] pci 0000:00:02.0: BAR 2 [mem 0x90000000-0x9fffffff 64bit pref]
+[    0.226404] pci 0000:00:02.0: BAR 4 [io  0x4000-0x403f]
+[    0.226421] pci 0000:00:02.0: Video device with shadowed ROM at [mem 0x000c0000-0x000dffff]
+[    0.289878] pci 0000:00:02.0: vgaarb: setting as boot VGA device
+[    0.289878] pci 0000:00:02.0: vgaarb: bridge control possible
+[    0.289878] pci 0000:00:02.0: vgaarb: VGA device added: decodes=io+mem,owns=io+mem,locks=none
+[    0.316479] DMAR: No ATSR found
+[    0.316480] DMAR: No SATC found
+[    0.316481] DMAR: IOMMU feature fl1gp_support inconsistent
+[    0.316483] DMAR: IOMMU feature pgsel_inv inconsistent
+[    0.316484] DMAR: IOMMU feature nwfs inconsistent
+[    0.316485] DMAR: IOMMU feature pasid inconsistent
+[    0.316486] DMAR: IOMMU feature eafs inconsistent
+[    0.316487] DMAR: IOMMU feature prs inconsistent
+[    0.316488] DMAR: IOMMU feature nest inconsistent
+[    0.316489] DMAR: IOMMU feature mts inconsistent
+[    0.316490] DMAR: IOMMU feature sc_support inconsistent
+[    0.316491] DMAR: IOMMU feature dev_iotlb_support inconsistent
+[    0.316493] DMAR: dmar0: Using Queued invalidation
+[    0.316496] DMAR: dmar1: Using Queued invalidation
+[    0.316760] pci 0000:00:02.0: Adding to iommu group 0
+[    0.318277] DMAR: Intel(R) Virtualization Technology for Directed I/O
+[   14.659572] VFIO - User Level meta-driver version: 0.3
+[   14.688227] vfio-pci 0000:00:02.0: vgaarb: deactivate vga console
+[   14.688230] vfio-pci 0000:00:02.0: vgaarb: VGA decodes changed: olddecodes=io+mem,decodes=io+mem:owns=io+mem
+[   15.728371] DMAR: DRHD: handling fault status reg 3
+[   15.728375] DMAR: [DMA Read NO_PASID] Request device [00:02.0] fault addr 0x8e2c0000 [fault reason 0x06] PTE Read access is not set
+[   15.728817] DMAR: DRHD: handling fault status reg 3
+[   15.728820] DMAR: [DMA Read NO_PASID] Request device [00:02.0] fault addr 0x8e2c0000 [fault reason 0x06] PTE Read access is not set
+[   15.729127] DMAR: DRHD: handling fault status reg 3
+[   15.729131] DMAR: [DMA Read NO_PASID] Request device [00:02.0] fault addr 0x8e2db000 [fault reason 0x06] PTE Read access is not set
+[   15.729388] DMAR: DRHD: handling fault status reg 3
+---- end of report
