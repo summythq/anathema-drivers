@@ -34,12 +34,19 @@ struct G9Chip { uint16_t device; uint8_t family, gt; const char *name; };
 enum { G9_SKL = 1, G9_KBL, G9_CFL, G9_CML };
 const G9Chip *g9Probe(uint16_t device);                 // nullptr: not in our table, hands off
 
+// what render clock is asked for. WORK: the highest before a job goes to the chip and while jobs run or wait; T1 after the last one the
+// efficient one, T2 after it the lowest (needs g9Pump). T1 and T2: 5 s and 30 s on mains power, 100 ms and 1 s on battery
+// LEAVE: nothing is written; what was asked before stays
+enum { G9_CLOCK_WORK = 0, G9_CLOCK_LEAVE, G9_CLOCK_LOW, G9_CLOCK_EFFICIENT, G9_CLOCK_HIGH };
+
 struct G9Config {
 	uint16_t device;
 	uint8_t revision;                   // PCI revision
 	uint32_t entries;                   // size of the global table, from the PCI config word the manual names (g9Entries)
 	uint32_t border;                    // entries below this are the display's: never written
 	bool keepCacheTables = false;       // leave the cacheability tables (MOCS) as reset left them. For measuring only; false: set them
+	uint8_t clock = G9_CLOCK_WORK;      // the clock policy from the start on
+	bool ringClock = false;             // also ask the power controller, through its mailbox, for a ring clock to match. For measuring
 };
 uint32_t g9Entries(uint16_t ggc);                       // 0: no global table
 
@@ -67,6 +74,11 @@ bool g9Lost(const G9 *h);
 void g9SetLimit(G9 *h, uint64_t ns);                    // how long one job may run. 2 s unless set
 void g9GetStats(const G9 *h, G9Stats *out);
 void g9GetInfo(G9 *h, G9Info *out);                     // reads registers: under the lock like the rest
+struct G9Clock { uint32_t lowMHz, efficientMHz, highMHz, askedMHz, runningMHz; };      // 0: not known, or nothing asked
+void g9GetClock(G9 *h, G9Clock *out);
+void g9SetClock(G9 *h, uint32_t policy);                // G9_CLOCK_*; anything else is ignored
+void g9SetBattery(G9 *h, bool battery);                 // which power source there is: mains unless told otherwise
+void g9SetClockTimes(G9 *h, bool battery, uint64_t t1Ns, uint64_t t2Ns);       // T1 and T2 of one source, both after the last job
 
 G9Client *g9Open(G9 *h, int *err);
 void g9Leave(G9 *h, G9Client *c);                       // takes nothing more; waiting jobs never run; what runs is ended after 200 ms. Returns at once

@@ -805,6 +805,8 @@ void workarounds_in_force() {
 		CHECK(r[0x7004] & 1u << 6);                     // 0556, skl16 p.16
 		CHECK((r[0x0d00] & 0xe) == 0xe);                // 0838, skl16 p.38
 		CHECK(r[0x7300] & 1u << (kbl ? 4 : 5));         // 0550 kbl16 p.5, 0540 skl16 p.16
+		CHECK(r[0x9044] & 1u << 30);                    // F.L23
+		if (!kbl) CHECK(!(r[0x9424] & 1));              // F.L23, SKL
 		CHECK((r[0xb118] >> 21 & 3) == 1);              // F.L15: bit 21 set, 22 clear; the switch batch (F.L12) sets both only for its flush
 		CHECK(e.chip.count("wa-0572") >= 2);            // skl16 p.17: indirect context batch
 	}
@@ -1282,7 +1284,7 @@ void cache_tables() {
 		a.map(DATA);
 		std::vector<uint32_t> want = look(a);
 		if (keep)
-			for (uint32_t n = 0; n < 64; n++) CHECK(want[n] == Chip::llcDefault(n));
+			for (uint32_t n = 0; n < 64; n++) CHECK(want[n] == e.chip.llcDefault(n));
 		Cmds w;
 		for (uint32_t i = 0; i < 96; i++) w.lri(at(i), 0x5a5a5a5a);
 		w.end();
@@ -1311,6 +1313,245 @@ void cache_tables() {
 	}
 }
 
+// ---- SPEC D16, D17 (F.L19-L21). The default chip: 350 to 1150 MHz, efficient 450: steps 21, 27, 69
+constexpr uint32_t LOW = 21, EFF = 27, HIGH = 69;
+
+void rest(Env &e, uint64_t ms) {                        // the core pumped, nothing sent
+	uint64_t end = e.chip.time() + ms * 1000000, step = ms > 2000 ? 20000 : ms > 20 ? 1000 : 100;
+	while (e.chip.time() < end) e.pump((uint32_t)step);
+}
+G9Clock clockOf(Env &e) {
+	G9Clock c{};
+	e.chip.call();
+	g9GetClock(e.h, &c);
+	return c;
+}
+void policy(Env &e, uint32_t p) { e.chip.call(); g9SetClock(e.h, p); }
+
+void clock_follows_the_work() {
+	Env e;
+	if (!e.start()) return;
+	G9Clock c = clockOf(e);
+	CHECK(c.lowMHz == 350 && c.efficientMHz == 450 && c.highMHz == 1150);
+	Cl a(e);
+	a.map(DATA);
+	rest(e, 40);
+	// times after the last job, mains then battery then the caller's own
+	auto times = [&](uint64_t t1, uint64_t t2) {
+		CHECK(a.store(DATA, 1));
+		CHECK(a.wait(2000));
+		CHECK(e.chip.askedAtBatch == HIGH);             // there before the job ran
+		rest(e, t1 / 2);
+		CHECK(e.chip.requested() == HIGH);
+		CHECK(a.store(DATA, 2) && a.wait(2000) && e.chip.askedAtBatch == HIGH);
+		rest(e, t1 * 8 / 10);                            // T1 counts from the last job
+		CHECK(e.chip.requested() == HIGH);
+		rest(e, t1 * 4 / 10 + 1);
+		CHECK(e.chip.requested() == EFF && clockOf(e).askedMHz == 450);
+		rest(e, (t2 - t1) / 2);
+		CHECK(e.chip.requested() == EFF);
+		rest(e, t2);
+		CHECK(e.chip.requested() == LOW);
+		c = clockOf(e);
+		CHECK(c.askedMHz == 350 && c.runningMHz == 350);
+	};
+	times(5000, 30000);
+	e.chip.call();
+	g9SetBattery(e.h, true);
+	times(100, 1000);
+	e.chip.call();
+	g9SetBattery(e.h, false);
+	e.chip.call();
+	g9SetClockTimes(e.h, false, 10000000, 40000000);
+	times(10, 40);
+	e.chip.call();
+	g9SetClockTimes(e.h, true, 20000000, 30000000);
+	g9SetBattery(e.h, true);
+	times(20, 30);
+	CHECK(e.chip.askedAtBatch == HIGH);
+}
+
+void clock_stays_while_jobs_wait() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 200000);
+	Cl a(e);
+	Buf d = a.map(DATA);
+	Cmds k;
+	k.waitFor(DATA, 1).end();
+	CHECK(a.run(k) && a.store(DATA + 4, 1));
+	rest(e, 45000);                                     // longer than T2, work still there
+	CHECK(e.chip.requested() == HIGH && clockOf(e).runningMHz == 1150);
+	d.cpu[0] = 1;
+	CHECK(a.wait());
+}
+
+void clock_policies() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	a.map(DATA);
+	const uint32_t want[][2] = { { G9_CLOCK_LOW, LOW }, { G9_CLOCK_HIGH, HIGH }, { G9_CLOCK_EFFICIENT, EFF } };
+	for (auto &w : want) {
+		policy(e, w[0]);
+		CHECK(a.store(DATA, 1) && a.wait() && e.chip.askedAtBatch == w[1]);
+		rest(e, 40000);
+		CHECK(e.chip.requested() == w[1]);
+	}
+	policy(e, 99);                                      // ignored
+	CHECK(a.store(DATA, 1) && a.wait() && e.chip.askedAtBatch == EFF);
+	policy(e, G9_CLOCK_LEAVE);
+	uint64_t writes = e.chip.clockWrites;
+	CHECK(a.store(DATA, 1) && a.wait() && e.chip.askedAtBatch == EFF);
+	rest(e, 40000);
+	CHECK(e.chip.clockWrites == writes);
+	policy(e, G9_CLOCK_WORK);
+	CHECK(a.store(DATA, 1) && a.wait() && e.chip.askedAtBatch == HIGH);
+	Config c = kindConfig();
+	c.clock = G9_CLOCK_LEAVE;
+	Env f(c);
+	if (!f.start()) return;
+	Cl b(f);
+	b.map(DATA);
+	CHECK(b.store(DATA, 1) && b.wait());
+	rest(f, 100);
+	CHECK(f.stop() == G9_OK);
+	CHECK(f.chip.clockWrites == 0);
+}
+
+// the same job takes longer at the lowest clock
+void jobs_take_time_by_the_clock() {
+	Env e;
+	if (!e.start()) return;
+	Cl a(e);
+	a.map(DATA);
+	Cmds k;
+	for (int i = 0; i < 200; i++) k.store(DATA, i);      // one page of commands at most
+	k.end();
+	G9Batch b = a.make(k);
+	uint64_t took[2];
+	for (int i = 0; i < 2; i++) {
+		policy(e, i ? G9_CLOCK_HIGH : G9_CLOCK_LOW);
+		rest(e, 5);
+		uint64_t at = e.chip.time();
+		CHECK(a.submit(std::vector<G9Batch>(16, b)) == G9_OK);
+		while (a.finished() < a.last && e.chip.time() < at + 1000000000) e.pump(5);
+		took[i] = e.chip.time() - at;
+		CHECK(a.finished() == a.last);
+	}
+	CHECK(took[0] > took[1] * 3 / 2);
+}
+
+void clock_at_sleep_wake_stop_and_after_a_hang() {
+	Env e;
+	if (!e.start()) return;
+	limit(e, 20);
+	Cl a(e);
+	a.map(DATA);
+	for (int round = 0; round < 3; round++) {
+		CHECK(a.store(DATA, 1) && a.wait() && e.chip.askedAtBatch == HIGH);
+		e.chip.call();
+		CHECK(g9Sleep(e.h));
+		CHECK(e.chip.requested() == LOW);
+		e.chip.powerLoss();
+		e.chip.call();
+		CHECK(g9Wake(e.h));
+		CHECK(e.chip.requested() >= LOW);               // set up again
+		CHECK(a.store(DATA, 2) && a.wait() && e.chip.askedAtBatch == HIGH);
+		rest(e, 5);
+		CHECK(clockOf(e).runningMHz == 1150);
+		Cl h(e);
+		h.map(DATA);
+		CHECK(h.submit({ h.loop() }) == G9_OK);
+		CHECK(a.store(DATA, 3));
+		CHECK(pumpUntilDead(h) && a.wait() && e.chip.askedAtBatch == HIGH);
+		CHECK(h.close() == G9_OK);
+	}
+	CHECK(e.stop() == G9_OK);
+	CHECK(e.chip.requested() == LOW);
+}
+
+void clock_of_a_lost_chip_is_left_alone() {
+	Env e;
+	if (!e.start()) return;
+	e.lost = true;
+	limit(e, 20);
+	Cl a(e);
+	a.map(DATA);
+	e.chip.neverReady = true;
+	CHECK(a.submit({ a.loop() }) == G9_OK);
+	for (int i = 0; i < 5000 && !g9Lost(e.h); i++) e.pump(1000);
+	CHECK(g9Lost(e.h));
+	uint64_t writes = e.chip.clockWrites;
+	policy(e, G9_CLOCK_HIGH);
+	policy(e, G9_CLOCK_LOW);
+	e.chip.call();
+	g9SetBattery(e.h, true);
+	rest(e, 40000);
+	clockOf(e);
+	e.stop();
+	CHECK(e.chip.clockWrites == writes);
+}
+
+void clock_limits_the_part_reports() {
+	const uint32_t caps[] = { 0, 0xffffffff, 0x00170907, 0x000a0a0a, 0x00060c12, 0x00071022, 0x00070907 + 1 };
+	for (uint32_t cap : caps) {
+		Config c = kindConfig();
+		c.rpCaps = cap;
+		Env e(c);
+		if (!e.start()) return;                          // the model complains of any request outside them
+		Cl a(e);
+		a.map(DATA);
+		CHECK(a.store(DATA, 1) && a.wait());
+		for (uint32_t p : { G9_CLOCK_HIGH, G9_CLOCK_LOW, G9_CLOCK_EFFICIENT, G9_CLOCK_WORK }) {
+			policy(e, p);
+			CHECK(a.store(DATA, 1) && a.wait());
+		}
+		G9Clock k = clockOf(e);
+		if (!e.chip.limitsMakeSense()) CHECK(k.askedMHz == 0 && e.chip.requested() == 0);
+		else {
+			CHECK(k.lowMHz == (cap >> 16 & 0xff) * 50 && k.highMHz == (cap & 0xff) * 50);
+			CHECK(k.efficientMHz >= k.lowMHz && k.efficientMHz <= k.highMHz);
+			CHECK(e.chip.askedAtBatch == e.chip.highStep());
+		}
+		if (bad) { printf("  limits %08x\n", cap); return; }
+	}
+}
+
+// SPEC D17: only when asked for; every wait bounded; given up for good
+void ring_clock_and_the_mailbox() {
+	for (int kind = -1; kind < 4; kind++) {
+		Config c = kindConfig();
+		c.ringClock = kind >= 0;
+		c.mailbox = kind > 0 ? kind : 0;
+		Env e(c);
+		uint64_t at = e.chip.time();
+		if (!e.start()) return;
+		CHECK(e.chip.time() - at < 300000000);
+		Cl a(e);
+		a.map(DATA);
+		CHECK(a.store(DATA, 1) && a.wait() && e.chip.askedAtBatch == HIGH);
+		auto table = [&] { return e.chip.ringSet.size() == (HIGH - LOW) / 3 + 1; };
+		// F.L20: the mailbox's efficient value (500) is better than the first guess (450); keeping the guess is allowed
+		if (kind == 0) CHECK(table() && (clockOf(e).efficientMHz == 500 || clockOf(e).efficientMHz == 450));
+		else CHECK(e.chip.ringSet.empty() && clockOf(e).efficientMHz == 450);
+		for (int round = 0; round < 2; round++) {
+			rest(e, 100);
+			e.chip.call();
+			CHECK(g9Sleep(e.h));
+			e.chip.powerLoss();
+			at = e.chip.time();
+			e.chip.call();
+			CHECK(g9Wake(e.h));
+			CHECK(e.chip.time() - at < 300000000);
+			CHECK(a.store(DATA, 2) && a.wait() && e.chip.askedAtBatch == HIGH);
+			if (kind == 0) CHECK(table());
+		}
+		if (kind < 0) CHECK(e.chip.mailboxTouches == 0);
+		if (bad) { printf("  mailbox %d\n", kind); return; }
+	}
+}
+
 #define T(f) { #f, f }
 const struct { const char *name; void (*fn)(); } tests[] = {
 	T(probe_table), T(unknown_chip_untouched), T(start_stop_nothing_left), T(one_job), T(room_514_batches), T(ring_wraps),
@@ -1322,6 +1563,9 @@ const struct { const char *name; void (*fn)(); } tests[] = {
 	T(workarounds_in_force), T(random_run), T(close_across_sleep), T(batch_ranges), T(odd_states_at_start_and_wake), T(nothing_left_after_hang_or_wake),
 	T(a_successor_gets_nothing), T(a_failed_map_keeps_nothing), T(unknown_revisions), T(a_hostile_client_cannot_forge_status),
 	T(own_registers_are_a_clients_own), T(info_follows_the_fuses), T(info_timestamp_moves), T(cache_tables),
+	T(clock_follows_the_work), T(clock_stays_while_jobs_wait), T(clock_policies), T(jobs_take_time_by_the_clock),
+	T(clock_at_sleep_wake_stop_and_after_a_hang), T(clock_of_a_lost_chip_is_left_alone), T(clock_limits_the_part_reports),
+	T(ring_clock_and_the_mailbox),
 };
 
 }  // namespace

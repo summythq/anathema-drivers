@@ -29,7 +29,7 @@ Later, not now: display, more engines, power saving beyond the hardware's defaul
 
 ## Stages
 
-`src/g9.h` is the interface; it stays as it is, a wish for a change goes into the report. Stage 1 is everything above except wiping EU
+`g9.h` is the interface; it stays as it is, a wish for a change goes into the report. Stage 1 is everything above except wiping EU
 registers, shared local memory and URB between clients with a kernel of our own (notes/SCRUB.md). That is stage 2: until it exists, the
 driver says so in a comment at the place where it belongs, and item 9 counts as **not met**. What the notes give without a kernel
 (flushes, invalidations, the steps at a context switch, register state that a client could leave behind) belongs to stage 1.
@@ -85,3 +85,15 @@ Where FACTS.md marks something as only what another driver does ([D]), the manua
   manuals. A field of G9Config leaves the tables alone, for measuring the difference only.
 - D15, desktop: the chip is offered only if our own framebuffer driver has this chip's screen; that is checked again when the window server
   opens the chip. Only the window server itself may report that it has no usable Vulkan device; root programs may not.
+- D16, clock: the core asks for a render frequency (FACTS L19, L20), never outside the limits that the chip reports; limits that make no sense mean
+  that nothing is asked for. Calls in g9.h: the limits and the running clock in MHz, and a policy: leave it alone, lowest, efficient, highest,
+  or "while there is work" (the default): the
+  highest is asked for before the first job goes to the chip, and stays as long as jobs run or wait; T1 after the last job the efficient one, T2
+  after it the lowest. Speed comes first: T1 5 s and T2 30 s on mains power, 100 ms and 1 s on battery; the caller says which it is (a call,
+  mains power unless told otherwise) and can set both times. The times are to be checked against the measured cost of a climb. Set again after a wake;
+  lowest before sleep and at stop. The hardware's own up and down logic, its interrupts and render standby aren't used yet.
+- D17, ring clock (FACTS L21): only on request through G9Config, off by default, for measuring what it is worth. The mailbox is shared with
+  the rest of the PC: every wait bounded, given up for good at the first timeout or error status, never touched otherwise.
+- D18, the goals for speed, in this order: the desktop at 1920x1080 with 60 pictures a second without a stutter; Meltdown, our stress test of
+  glass effects; Geekbench's GPU test in the range that is usual for a UHD 630. No overclocking, and the chip's power and temperature limits
+  stay as they are.

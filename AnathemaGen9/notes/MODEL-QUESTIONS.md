@@ -127,6 +127,17 @@ Read as: LLC table entry 0 = cacheability 01b; entries 1 and 2 = 00b and 11b wit
 stays longest); L3 entry 0 = 01b, 1 and 2 = 11b; no other bit set; every other entry equal to entry 0; LLC 62, 63 and L3 63
 unchanged. ASSUMED: the LLC table's values after a reset (no manual default), and that a reset loses both tables.
 
-Open (2026-12-25): the core never writes B09Ch, so L3 entry 62 stays at its reset value. The manuals reserve only entry 63 for L3
-(skl05 p.154), but 62 and 63 share that register. The model follows D14 as written and fails this. If leaving B09Ch alone is meant
-(to not write 63 at all), D14 should say so, and checkTables' L3 loop then ends at 62 (with that, everything passes).
+Closed: L3 entry 62 (B09Ch) is written by the core now; 3e92 reads B09Ch = 00000010h.
+
+## Render clock (SPEC D16, D17; FACTS L19-L23)
+
+- GUESSES, on every kind of chip: 145998h = 00070917h (350, 450, 1150 MHz); a request is followed after 300 us; unasked the engine
+  runs at the lowest; only A024h = 0D92h makes a request count; a command costs 100 ns at the highest clock, more below.
+- Power loss clears the request and the mode; a render reset leaves them. "Applied only while awake" (L19) is not modelled.
+- 3e92 printed nothing about its clock or its limits. Its second timestamp note (6.6 MHz measured against 12 MHz) is the proof's
+  own doing: the time it divides by includes printing the line before (g9_proof.h, startNotes).
+- Measured chip from the pictures report: all 12 slots 2094h after reset and before the first write; C800h survives a render reset,
+  B020h does not; LLC entries 0-3, 62, 63 as found; 2580h 1, E100h 8040h, E188h 8038h; ready after 1 us, reset 24 us.
+
+Open (2026-12-25): on a lost chip, g9Stop still writes A008h (the lowest step, 0A800000h). Test clock_of_a_lost_chip_is_left_alone
+asks for no clock register write at all once g9Lost is true, g9Stop included.

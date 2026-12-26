@@ -1,4 +1,4 @@
-# Facts for the gaps L1 to L18
+# Facts for the gaps L1 to L23
 
 Upstream Linux tag v7.4, all files of that one tag.
 
@@ -644,3 +644,184 @@ Source: Linux v7.4, drivers/gpu/drm/i915/gvt/mmio_context.c, lines 53-59, 157, 5
 Source: Linux v7.4, drivers/gpu/drm/i915/gvt/handlers.c, line 2812
 Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_gt_regs.h, lines 167-168
 Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_lrc.c, lines 1342-1349
+
+## L19. Requesting and reading the render frequency
+
+These facts cover the Core chips (SKL, KBL, AML, CFL, WHL, CML). All [D] unless marked.
+
+### Unit
+
+One step is 50/3 MHz (16.67 MHz). MHz = step * 50 / 3, rounded to nearest. Step = MHz * 3 / 50, rounded to nearest. Any integer step within the part's limits is used.
+
+### Registers
+
+| Offset | Use | Field |
+|---|---|---|
+| A008h | request | bits 31:23 = step |
+| A00Ch | video request | bits 31:23; set once to the efficient step (L20) |
+| A01Ch | status, read only | bits 31:23 = the step running now |
+| A014h | interrupt limits | bits 31:23 upper, 22:14 lower; only for hardware interrupts |
+| A024h | mode and enable | see below |
+| A070h | idle hysteresis of the up and down logic | 0Ah |
+| A168h | power management interrupt mask | 7FFFFFFFh masks them all |
+
+- A024h value used: 00000D92h. Bit 11 media turbo, bits 10:9 = 10b (media "hardware normal" mode), bit 8 media counts as graphics, bit 7 enable, bits 5:3 = 010b (up: busy average), bits 2:0 = 010b (down: idle average). Differs: the Gen8 manual reads bits 10:9 = 10b as "requests are taken from A008h".
+- The hardware does not pick the frequency in this driver. It runs what A008h asks. The driver changes A008h itself, from its own measure of how busy the engines are. It does not use the hardware's up and down interrupts on these chips.
+
+### Force wake
+
+- Writes to A008h and A00Ch need no force wake. The driver writes them without it after start-up.
+- Reading A01Ch is done with GT force wake.
+- The first setup of all these registers is done with all domains held.
+
+### Order at start and after sleep
+
+1. A00Ch = efficient step.
+2. A070h = 0Ah.
+3. A008h = lowest step.
+4. The interval and threshold registers (L22).
+5. A024h = 00000D92h.
+
+### A plain fixed frequency
+
+The source has no such mode as a setup of its own. What it shows:
+- It always runs with A024h enabled and the hardware interrupts not used. In that state a write of A008h is all that changes the frequency.
+- To switch the logic off it writes A024h = 0 and requests nothing. Whether A008h is still honoured then is not shown. The Gen8 manual says no (bits 10:9 = 00 sends no request).
+- So the nearest thing shown to a fixed request: keep the sequence above, leave A168h fully masked, and write A008h. That the thresholds could then be left out is my inference.
+
+### Reset, sleep, idle
+
+- After an engine or GT reset the driver writes none of these again. The source does not state their values after a reset.
+- After sleep everything above is written again.
+- When nobody asks, the driver asks for the lowest step before going idle, with media force wake held, so the request takes effect. The power controller applies a change only when the GPU is awake. When work returns it asks again for the last step, clamped to the limits.
+- What the hardware runs if nothing was ever written is not stated.
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_rps.h, lines 15-16
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_rps.c, lines 80-158, 197-285, 681-745, 803-825, 866-955, 1077-1106, 1240-1256, 1547-1630, 1657-1689, 2091-2113
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_gt_regs.h, lines 800-870
+Source: Linux v7.4, drivers/gpu/drm/i915/intel_uncore.c, lines 1019-1025
+
+## L20. The part's frequency limits
+
+Core chips:
+
+- Read 145998h (no force wake). Units of 50 MHz here, so multiply by 3 to get steps.
+
+| Bits | Value |
+|---|---|
+| 7:0 | highest |
+| 15:8 | efficient, first guess |
+| 23:16 | lowest |
+
+- A better efficient value comes from the power controller mailbox, command 1Ah: bits 15:8 of the reply, units of 50 MHz, times 3, then clamped between lowest and highest. If the mailbox fails, keep the first guess.
+- If highest is not above lowest, the driver leaves the frequency alone.
+- No overclock value is read on these chips.
+- BXT and GLK differ: 138170h, highest in bits 23:16, lowest in 7:0, already in steps.
+
+### Mailbox
+
+1. 138124h bit 31 must read 0.
+2. Write the data to 138128h, and 0 to 13812Ch.
+3. Write 80000000h plus the command to 138124h.
+4. Wait for bit 31 to clear: 500 us busy, then 20 ms for a read; 250 us, then 1 ms for a write.
+5. Bits 7:0 of 138124h are the status: 0 success, 1 illegal command, 2 ratio out of range, 3 timeout, FFh unknown command.
+6. For a read, the reply is in 138128h.
+
+No force wake. Only one mailbox exchange at a time.
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_rps.c, lines 1108-1220
+Source: Linux v7.4, drivers/gpu/drm/i915/intel_pcode.c, lines 60-133
+Source: Linux v7.4, drivers/gpu/drm/i915/i915_reg.h, lines 585-595, 700-704
+Source: Linux v7.4, include/drm/intel/mchbar_regs.h, lines 222-228
+Source: Linux v7.4, include/drm/intel/intel_pcode_regs.h, lines 7-17, 83
+
+## L21. Ring and last level cache clock
+
+Yes: on Core chips with an LLC the driver fills a table in the power controller, at start and after sleep. [D] It is not redone after resets.
+
+For every GPU ratio g from the highest down to the lowest, in units of 50 MHz (the L20 bytes as read):
+- mailbox command 08h (L20), data = g in bits 7:0, g in bits 23:16, 0 in bits 15:8.
+
+Bits 23:16 are the ring frequency wanted, in units of 100 MHz. Writing g there asks for a ring clock of twice the GPU clock. The CPU ratio field (bits 15:8) stays 0 on Gen9. These are minimum requests; the power controller decides. Whether rendering is slower without the table is not measured or stated.
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_llc.c, lines 52-148
+Source: Linux v7.4, drivers/gpu/drm/i915/i915_reg.h, lines 700-704
+
+## L22. Thresholds and render standby
+
+All [D] unless marked.
+
+### Up and down logic
+
+Time counts are in units of 16 render timestamp ticks (L17), rounded up: count = time * frequency / 16. At 12 MHz a unit is 1.33 us. Differs: the Gen8 manual says 1.28 us units.
+
+| Level of request | A068h up interval | A06Ch down interval |
+|---|---|---|
+| low | 16000 us | 32000 us |
+| middle | 13000 us | 32000 us |
+| high | 10000 us | 32000 us |
+
+- A02Ch = 95 percent of the up interval. A030h = 85 percent of the down interval.
+- The level follows the current request: low near the bottom and the efficient step, high near the top.
+- Since the hardware interrupts are not used here (L19), these do not need switching off around submission or reset, and the driver does not.
+
+### Render standby and power gating
+
+| Offset | Value | Meaning |
+|---|---|---|
+| A09Ch | 006C0000h on SKL, 00360000h on others | wake rate limit (doubled on SKL: WaRsDoubleRc6WrlWithCoarsePowerGating) |
+| A0A8h | 125000 | evaluation interval |
+| A0ACh | 25 | idle hysteresis |
+| 2054h (engine base + 54h, each engine) | 10 | engine idle count |
+| C3E4h | 0Ah | GuC idle count |
+| A0B0h | 0 | sleep count |
+| A0C4h, A0C8h | 250 | media and render power gating hysteresis |
+| A0B8h | 37500 | standby threshold |
+| A210h | 3 (bit 0 render, bit 1 media power gating) | left 0 on SKL GT3 and GT4: WaRsDisableCoarsePowerGating |
+
+- Gen9 has a workaround for corruption of the standby context (no official name in the source). Under it, automatic standby is never enabled while there is work: A090h = 0.
+- When the GPU goes idle the driver asks for standby by hand: A090h = 00040000h (bit 18), then A094h = 00040000h (target state 4). When work arrives it writes A090h = 0.
+- After standby setup and at each idle it reads 8504h. Zero means the standby context is corrupt, and standby is then given up for good.
+- Before the setup, and to switch off: A210h = 0, A090h = 0, A094h = 0.
+- Nothing of this is switched around a submission or a render reset. Force wake held during a reset keeps the GPU awake (L6).
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_rps.c, lines 656-785, 2004-2070
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_gt_clock_utils.c, lines 206-237
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_rc6.c, lines 140-222, 494-577, 636-700
+Source: Linux v7.4, drivers/gpu/drm/i915/i915_drv.h, lines 546, 582-590
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/uc/intel_guc_reg.h, line 62
+
+## L23. Other registers changed for speed
+
+Apart from the PAT (L10) and what L15 lists, the one group is the two MOCS tables. No other register is changed for rendering speed on the Core chips. 4A30h, L3CNTLREG (7034h), B100h and 9008h are not written, and 7008h only as in L15. [D]
+
+### MOCS tables
+
+All 64 entries are written. C800h + 4 * n is render (GFX) entry n. B020h + 4 * k holds two L3 entries: 2k in bits 15:0, 2k+1 in bits 31:16.
+
+| Index | C800h table | B020h half | Meaning |
+|---|---|---|---|
+| 0 | 09h | 0010h | uncached everywhere |
+| 1 | 30h | 0030h | type from the page table, L3 cached |
+| 2 | 3Bh | 0030h | write back in LLC and eLLC, L3 cached |
+| 63 | 37h | 0010h | write back in LLC, not in L3 (used by the hardware) |
+| all others | 30h | 0030h | same as index 1 |
+
+- So B020h = 00300010h and B09Ch = 00100030h.
+- Differs: the manual's reset values give other entries (for one, index 9) their own setting. The driver overwrites them with the index 1 values.
+- User programs built for Linux rely on indexes 0 to 2. For another driver the choice is free, apart from 63.
+
+### Missing from L15
+
+These are not speed settings, but the driver also writes them.
+
+| Offset | Change | Chips | Workaround |
+|---|---|---|---|
+| 9044h | set bit 30 | SKL, KBL, CFL, CML | WAC6entrylatency |
+| 9400h | set bit 22 | KBL until C0 | WaDisableGamClockGating |
+| 9424h | clear bit 0 | SKL | WaDisableDopClockGating |
+| 9430h | set bit 14 | KBL until C0 | WaDisableSDEUnitClockGating |
+
+Source: Linux v7.4, drivers/gpu/drm/i915/gt/intel_mocs.c, lines 130-156, 438-465, 538-649
+Source: Linux v7.4, include/uapi/drm/i915_drm.h, lines 140-156
+Source: Linux v7.4, drivers/gpu/drm/i915/intel_clock_gating.c, lines 166-205, 495-505

@@ -37,6 +37,11 @@ struct Config {
 	uint16_t ggc = 1 << 6;              // 2 MB of global table
 	uint32_t border = 2048;             // the display's entries
 	bool keepCacheTables = false;       // SPEC D14: the core is told to leave the MOCS tables alone
+	uint8_t clock = G9_CLOCK_WORK;      // SPEC D16
+	bool ringClock = false;             // SPEC D17
+	uint32_t rpCaps = 0x00070917;       // 145998h (F.L20), 50 MHz units: highest 23, efficient 9, lowest 7: 1150, 450, 350 MHz. A GUESS
+	int mailbox = 0;                    // 0 answers, 1 always busy, 2 answers with an error, 3 never answers
+	uint8_t mbEfficient = 10;           // its reply to command 1Ah
 	uint8_t slices = 1;                 // 9120h 27:25, enable
 	uint8_t subslicesOff = 8;           // 9120h 23:20, disable
 	uint8_t euOff[3] = { 0, 0, 0 };     // per slice, replicated to its subslices
@@ -107,6 +112,7 @@ public:
 		verbose = getenv("G9_SIM_LOG") != nullptr;
 		regs[R_L3SQC4] = 0x40400000;                                // skl02c-al p.1118
 		tableDefaults();
+		speedDefaults();
 	}
 	~Chip() {
 		for (auto &a : allocs) { ::free(a.second.cpu); ::free(a.second.bus); }
@@ -115,14 +121,31 @@ public:
 	}
 	Chip(const Chip &) = delete;
 
-	G9Config g9cfg() const { return { cfg.device, cfg.revision, entries, cfg.border, cfg.keepCacheTables }; }
+	G9Config g9cfg() const { return { cfg.device, cfg.revision, entries, cfg.border, cfg.keepCacheTables, cfg.clock, cfg.ringClock }; }
+	// ---- the render clock (F.L19, L20), in steps of 50/3 MHz
+	uint32_t lowStep() const { return (cfg.rpCaps >> 16 & 0xff) * 3; }
+	uint32_t highStep() const { return (cfg.rpCaps & 0xff) * 3; }
+	bool limitsMakeSense() const { return highStep() > lowStep(); }
+	uint32_t requested() const { return reg(0xa008) >> 23; }
+	uint32_t running_step() const { return runStep ? runStep : lowStep(); }     // ASSUMED: unasked, the lowest
+	uint64_t clockWrites = 0, mailboxTouches = 0;
+	uint32_t askedAtBatch = 0;          // what was asked for when the last client batch started
+	uint32_t diesAtStep = 0;            // a broken chip: the engine stops for good once it runs this fast
+	std::set<uint32_t> ringSet;         // GPU ratios the ring clock table was written for, since power came
 	uint32_t stuckReg = 0;              // a broken chip: this register reads 0 whatever was written
 	// the two cache tables as a reset leaves them: L3 by skl05 p.155-156; for the other no default is given (ASSUMED)
 	static uint32_t l3Default(uint32_t n) {
 		static const uint8_t e[16] = { 0x00, 0x10, 0x13, 0x17, 0x1f, 0x20, 0x13, 0x17, 0x1f, 0x30, 0x13, 0x17, 0x1f, 0, 0, 0 };
 		return e[n % 16];
 	}
-	static uint32_t llcDefault(uint32_t n) { return 0x3b | (n & 7) << 8; }
+	uint32_t llcDefault(uint32_t n) const {
+		if (measured) {                             // 3e92: entries 0-3, 62 and 63 as found
+			if (n < 4) { static const uint8_t f[4] = { 0x30, 0x34, 0x38, 0x31 }; return f[n]; }
+			if (n == 62) return 0x37;
+			if (n == 63) return 0x3b;
+		}
+		return 0x3b | (n & 7) << 8;
+	}
 	static bool isTableReg(uint32_t r) { return (r >= 0xc800 && r <= 0xc8fc) || (r >= 0xb020 && r <= 0xb09c); }
 	uint64_t time() const { return t; }
 	// Start of one call into the core: a wait without limit shows as simulated time running away inside it
@@ -196,6 +219,11 @@ public:
 		regs.clear();
 		regs[R_L3SQC4] = 0x40400000;
 		tableDefaults();
+		speedDefaults();
+		runStep = 0;
+		clockAt = mbDone = 0;
+		mbCommand = 0;
+		ringSet.clear();
 		if (measured) measuredDefaults();               // ASSUMED: power brings the same values as a reset
 		for (auto &d : fw) d = Fw{};
 		junkSlots();                                    // ASSUMED: firmware may leave anything in them
@@ -258,6 +286,61 @@ private:
 	std::vector<uint64_t> switchPages, switchRing;
 	std::map<uint32_t, std::vector<uint32_t>> images;      // by context address: the image as the engine last saved it
 
+	// what reset and power leave in registers the core reads or changes for speed (H.17.7, F.L23); 9424h bit 0 ASSUMED set
+	void speedDefaults() {
+		regs[0x4a30] = 0x0200fe00;
+		regs[0x9008] = 0x181;
+		regs[0xb100] = 0x00810000;
+		regs[0xb004] = 0x29124100;
+		regs[0x9424] = 1;
+	}
+	void clockRun() {
+		uint32_t want = reg(0xa024) == 0xd92 && limitsMakeSense() && requested() ? requested() : lowStep();    // F.L19: the mode
+		if (want == running_step()) { clockAt = 0; return; }
+		if (!clockAt) clockAt = t + 300000;             // the power controller takes its time
+		else if (t >= clockAt) { runStep = want; clockAt = 0; }
+	}
+	// every command costs time by the clock: 100 ns at the highest
+	uint64_t cost() const { return limitsMakeSense() ? 100ull * highStep() / running_step() : 100; }
+	// ---- the power controller's mailbox (F.L20, L21)
+	void mailboxTouch() {
+		mailboxTouches++;
+		if (!cfg.ringClock) violate("the power controller's mailbox touched although no ring clock was asked for");
+		if (!mbFirst) mbFirst = t;
+		if ((cfg.mailbox == 1 || cfg.mailbox == 3) && t > mbFirst + 60000000)
+			violate("mailbox touched again long after it did not answer");     // SPEC D17
+	}
+	uint32_t mailboxRead(uint32_t r) {
+		mailboxTouch();
+		if (r == 0x138128) return mbData;
+		if (r == 0x13812c) return mbData1;
+		if (cfg.mailbox == 1 || (cfg.mailbox == 3 && mbCommand)) return 0x80000000u | mbCommand;
+		if (t < mbDone) return 0x80000000u | mbCommand;
+		if (mbStatus) mbFailed = true;
+		return mbStatus;
+	}
+	void mailboxWrite(uint32_t r, uint32_t v) {
+		mailboxTouch();
+		bool busy = cfg.mailbox == 1 || (cfg.mailbox == 3 && mbCommand) || t < mbDone;
+		if (busy) { violate("mailbox written while busy"); return; }
+		if (mbFailed) violate("mailbox used again after it answered with an error");
+		if (r == 0x138128) { mbData = v; return; }
+		if (r == 0x13812c) { mbData1 = v; return; }
+		if (!(v & 0x80000000u)) { violate("mailbox command without the busy bit"); return; }
+		if (mbData1) violate("mailbox second data word not 0");
+		mbCommand = v & 0x7fffffff;
+		mbDone = t + 30000;
+		mbStatus = cfg.mailbox == 2 ? 1 : 0;
+		if (cfg.mailbox) return;
+		if (mbCommand == 0x1a) mbData = (uint32_t)cfg.mbEfficient << 8;
+		else if (mbCommand == 0x08) {
+			uint32_t g = mbData & 0xff;
+			if ((mbData >> 16 & 0xff) != g || (mbData & 0xff00ff00u)) violate("ring clock entry %08x isn't twice the GPU ratio", mbData);
+			if (g * 3 < lowStep() || g * 3 > highStep()) violate("ring clock entry for ratio %u, outside the limits", g);
+			ringSet.insert(g);
+		} else
+			violate("mailbox command %x which the notes don't have", mbCommand);
+	}
 	void tableDefaults() {
 		for (uint32_t n = 0; n < 64; n++) regs[0xc800 + 4 * n] = llcDefault(n);
 		for (uint32_t n = 0; n < 32; n++) regs[0xb020 + 4 * n] = l3Default(2 * n) | l3Default(2 * n + 1) << 16;
@@ -589,7 +672,8 @@ private:
 			// the far end of what the engine writes: by the layout table, or as far as 3e92 got
 			*image(lrca, measured ? 0x166c : 0x514f) = 0x57a7e000;
 		}
-		for (uint32_t dw = 16; dw < 28; dw++)           // skl02d p.411: these words of the status page are the engine's
+		for (uint32_t dw = 16; dw < 28; dw += measured && dw < 23 ? 2 : 1)     // skl02d p.411; 3e92 wrote 16, 18, 20, 22
+			if (dw < 23 || !measured)
 			if (uint32_t *p = ggttPtr(lrca + dw * 4, "context status page")) *p = 0x57a70000 + dw;
 		images[lrca] = imageWords(lrca);
 	}
@@ -911,12 +995,14 @@ private:
 		if (needRoCtx) violate("client batch without a read-only cache invalidate since its context came in");  // skl07 p.48
 		if (!(reg(R_GFX_MODE) & 0x8000)) violate("client batch without execlists");
 		lastClientRoot = ring.root;
+		askedAtBatch = requested();
+		if (reg(0xa024) == 0xd92 && reg(0xa168) != 0x7fffffff) violate("frequency logic on with its interrupts not all masked");   // F.L19
 		if (!cfg.keepCacheTables) checkTables();
 		for (uint32_t i = 0; i < 12; i++) {             // skl02c-al p.674-679: each slot opens one more register to this batch
 			uint32_t a = reg(R_NONPRIV + 4 * i) & 0x3fffffc;
 			if (!slotMayOpen(i, a)) violate("client batch runs with FORCE_TO_NONPRIV opening register %x in slot %u", a, i);
 		}
-		for (uint32_t r : { 0x20d4u, 0x20e0u, 0x4090u, 0x4ab0u, 0x83a4u, 0xb004u, 0xb008u, 0xb11cu, 0x0d00u, 0x2580u, 0x7004u, 0x7014u, 0x7034u, 0x7300u, 0x7304u, 0x9400u, 0x940cu, 0xb118u, 0xe184u, 0x4ab8u, 0x9430u })
+		for (uint32_t r : { 0x20d4u, 0x20e0u, 0x9044u, 0x9424u, 0x4090u, 0x4ab0u, 0x83a4u, 0xb004u, 0xb008u, 0xb11cu, 0x0d00u, 0x2580u, 0x7004u, 0x7014u, 0x7034u, 0x7300u, 0x7304u, 0x9400u, 0x940cu, 0xb118u, 0xe184u, 0x4ab8u, 0x9430u })
 			atBatch[r] = reg(r);
 	}
 
@@ -962,8 +1048,16 @@ private:
 		if (memWrite(src, g, a, (uint32_t)v)) memWrite(src, g, a + 4, (uint32_t)(v >> 32));
 	}
 	bool lastNull = false;
+	uint32_t runStep = 0, mbData = 0, mbData1 = 0, mbCommand = 0, mbStatus = 0;
+	uint64_t clockAt = 0, mbDone = 0, mbFirst = 0;
+	bool mbFailed = false;
 	uint32_t dropped = 0;               // where a write to a read only page goes on the measured chip
-	void measuredDefaults() {           // 3e92: the values after its reset, and L3CNTLREG as a client read it
+	void measuredDefaults() {           // 3e92: the values after its reset and before the core's first write
+		for (uint32_t i = 0; i < 12; i++) regs[R_NONPRIV + 4 * i] = R_NOPID;
+		regs[0x2580] = 1;
+		regs[0xe100] = 0x8040;
+		regs[0xe188] = 0x8038;
+		for (uint32_t n : { 0u, 1u, 2u, 3u, 62u, 63u }) regs[0xc800 + 4 * n] = llcDefault(n);
 		regs[0x7004] = 0x2980;
 		regs[0x7300] = 0x0800;
 		regs[0xe4f0] = 0x0020;
@@ -1020,6 +1114,7 @@ private:
 		else if ((ring.tail - head + size) % size < (before - head + size) % size) violate("lite restore moves the ring tail backwards");
 	}
 	void run() {
+		clockRun();
 		for (auto &d : fw)
 			if (d.ack != d.req && t >= d.at) d.ack = d.req;
 		if (tlbBusy && t >= tlbAt) {
@@ -1035,7 +1130,8 @@ private:
 		if (!engineAt) engineAt = t;
 		while (engineAt <= t) {
 			if (!step()) { engineAt = t + 1; break; }
-			engineAt += 100;
+			if (diesAtStep && running && running_step() >= diesAtStep) stuck = true;
+			engineAt += cost();
 		}
 	}
 	void clearEngine() {
@@ -1056,12 +1152,12 @@ private:
 	void engineReset() {
 		resetPending = false;
 		counts["reset"]++;
-		std::unordered_map<uint32_t, uint32_t> kept;        // 3e92: the same across its reset
-		if (measured)
-			for (uint32_t r = 0; r < 12 + 4; r++) {
-				uint32_t at = r < 12 ? R_NONPRIV + 4 * r : r == 12 ? R_HWSTAM : r == 13 ? R_IMR : r == 14 ? R_EMR : 0x2b00;
-				kept[at] = reg(at);
-			}
+		std::unordered_map<uint32_t, uint32_t> kept;        // 3e92: the same across its reset, C800h's table among them
+		if (measured) {
+			for (uint32_t at : { R_HWSTAM, R_IMR, R_EMR }) kept[at] = reg(at);
+			kept[0x2b00] = reg(0x2b00);
+			for (uint32_t n = 0; n < 64; n++) kept[0xc800 + 4 * n] = reg(0xc800 + 4 * n);
+		}
 		for (auto i = regs.begin(); i != regs.end();) {
 			uint32_t r = i->first;
 			// ASSUMED: what clients may write outside their image survives, L3SQCREG4 (B118h) and 2B00h among it
@@ -1074,8 +1170,8 @@ private:
 		clearEngine();
 		csbWrite = (uint32_t)(t >> 7) % 6;              // F.L3: the value after a reset isn't stated
 		if (measured) {
-			for (auto &k : kept) regs[k.first] = k.second;
 			measuredDefaults();
+			for (auto &k : kept) regs[k.first] = k.second;
 			csbWrite = 7;                               // 3e92: the pointer register read 00000007
 		}
 		needInval = needRo = true;                      // kbl05 p.135, skl07 p.749
@@ -1138,7 +1234,9 @@ private:
 			{ 0x5200, 0x528c }, { 0x5524, 0x5524 }, { 0x7000, 0x7034 }, { 0x7100, 0x7100 }, { 0x7300, 0x7304 }, { 0x8300, 0x84fc },
 			{ 0x9094, 0x9094 }, { 0x90a4, 0x90a4 }, { 0x911c, 0x913c }, { 0x91b8, 0x91c4 }, { 0x9400, 0x9430 }, { 0x940c, 0x941c },
 			{ 0xa188, 0xa188 }, { 0xa270, 0xa278 }, { 0xb004, 0xb11c }, { 0xc800, 0xc8fc }, { 0xe100, 0xe4f0 }, { 0x44200, 0x44310 },
-			{ 0x101008, 0x101008 }, { 0xa26c, 0xa26c }, { 0x44074, 0x44074 }, { 0x108040, 0x108040 }, { 0x130044, 0x130044 },
+			{ 0x101008, 0x101008 }, { 0x4a30, 0x4a30 }, { 0x9008, 0x9008 }, { 0x9044, 0x9044 }, { 0x9424, 0x9424 },
+			{ 0xa008, 0xa00c }, { 0xa01c, 0xa01c }, { 0xa024, 0xa030 }, { 0xa068, 0xa070 }, { 0xa168, 0xa168 }, { 0x138124, 0x13812c },
+			{ 0x145998, 0x145998 }, { 0xa26c, 0xa26c }, { 0x44074, 0x44074 }, { 0x108040, 0x108040 }, { 0x130044, 0x130044 },
 		};
 		if (r & 3) return false;
 		for (auto &x : ranges)
@@ -1208,6 +1306,9 @@ private:
 		case 0x9120: case 0x9134: case 0x9138: case 0x913c: return fuse(r);
 		case R_TIMESTAMP + 4: return (uint32_t)(timestamp() >> 32);
 		case 0xa26c: return cfg.ctcMode;
+		case 0x145998: return cfg.rpCaps;
+		case 0xa01c: return running_step() << 23;
+		case 0x138124: case 0x138128: case 0x13812c: return mailboxRead(r);
 		case 0x44074: return cfg.tsDivide;
 		}
 		return regValue(r);
@@ -1218,7 +1319,8 @@ private:
 		regWrites++;
 		if (allOnes) return;
 		if (!known(r)) { violate("write of register %x which the notes don't have", r); return; }
-		if (!awake(r)) {
+		if (r >= 0xa008 && r <= 0xa168 && r != R_ACK_GT) clockWrites++;
+		if (!awake(r) && r != 0xa008 && r != 0xa00c) {      // F.L19: the two requests need no force wake
 			if (r >= R_ELSP && r < R_ELSP + 4) counts["elsp-without-forcewake"]++;     // F.L5: the other driver does this
 			else { violate("write of register %x without force wake (lost)", r); return; }
 		}
@@ -1257,7 +1359,7 @@ private:
 			return;
 		case R_RESET_CTRL:                              // skl02c-mz p.766-767
 			if (v & 0xfffa) violate("RESET_CTRL: ready bit or reserved bits written (%08x)", v);
-			if ((v >> 16 & v) & 1 && !(reg(r) & 1)) readyAt = t + 5000;
+			if ((v >> 16 & v) & 1 && !(reg(r) & 1)) readyAt = t + (measured ? 1000 : 5000);
 			if (!(v & 1) && (v >> 16 & 1)) repeatAllowed = false;
 			setReg(r, v);
 			return;
@@ -1278,7 +1380,7 @@ private:
 				counts["reset-second-gdrst"]++;
 			} else
 				violate("render reset without ready for reset");
-			if (!resetPending) { resetPending = true; resetAt = t + (measured ? 100000 : 20000); }     // 3e92: 103 to 106 us
+			if (!resetPending) { resetPending = true; resetAt = t + (measured ? 24000 : 20000); }      // 3e92: 24 us
 			return;
 		case R_TLBCR:                                   // skl02c-mz p.741
 			if (v != 1) violate("TLB control written with %08x", v);
@@ -1312,6 +1414,17 @@ private:
 		case R_TAIL: case R_HEAD: case R_START: case R_CTL: violate("ring register %x written by the CPU with execlists", r); return;
 		case R_PWR: violate("R_PWR_CLK_STATE written by the CPU"); return;            // skl02c-mz p.639
 		case R_GFX_FLSH: counts["gfx-flush"]++; return;
+		case 0xa008: case 0xa00c: {                     // F.L19: bits 31:23, within the part's limits
+			uint32_t step = v >> 23;
+			if (v & 0x7fffff) violate("frequency request with low bits set: %08x", v);
+			if (!limitsMakeSense()) violate("a frequency asked for although the part's limits make no sense (%08x)", cfg.rpCaps);
+			else if (step < lowStep() || step > highStep()) violate("frequency step %u outside the part's limits %u to %u", step, lowStep(), highStep());
+			break;
+		}
+		case 0xa024: if (v && v != 0xd92) violate("frequency control written with %08x, not 0D92h", v); break;
+		case 0xa01c: case 0xa26c + 0x100000: case 0x145998: violate("write of the read only register %x", r); return;
+		case 0x138124: case 0x138128: case 0x13812c: mailboxWrite(r, v); return;
+		case 0x4a30: case 0x9008: case 0xb100: violate("register %x written, which nothing says to (F.L23)", r); return;
 		}
 		if (r >= R_NONPRIV && r < R_NONPRIV + 48) {       // skl02c-al p.674-679; opening anything else would end isolation
 			uint32_t a = v & 0x3fffffc;

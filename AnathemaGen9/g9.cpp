@@ -69,8 +69,10 @@ constexpr Wa MMIO_WA[] = {
 	{0x4AB8, 0, 1u << 28, KBL, 0, ST_C},		// WaDisableDynamicCreditSharing, FACTS L15; 0865, kbl-vol16 p.14
 	{0x4DD4, WHOLE, 0x67F1427F, ALL, 0, ANY},	// WaIncreaseDefaultTLBEntries, FACTS L15
 	{0x940C, 0, 1u << 14, ALL, 0, ANY},		// WaDisableGafsUnitClkGating, FACTS L15
-	{0x9400, 0, 1u << 22, KBL, 0, ST_C},		// 0860/0864, kbl-vol16 p.13-14
-	{0x9430, 0, 1u << 14, KBL, 0, ST_B},		// 0574, kbl-vol16 p.7
+	{0x9400, 0, 1u << 22, KBL, 0, ST_C},		// WaDisableGamClockGating (0860/0864, kbl-vol16 p.9-10), FACTS L23
+	{0x9430, 0, 1u << 14, KBL, 0, ST_C},		// WaDisableSDEUnitClockGating (0574, kbl-vol16 p.7: "until B0", B0 too: FACTS L23)
+	{0x9044, 0, 1u << 30, ALL, 0, ANY},		// WAC6entrylatency, FACTS L23; in no workaround volume here
+	{0x9424, 1u << 0, 0, SKL, 0, ANY},		// WaDisableDopClockGating, FACTS L23: render DOP clock gating off (skl-vol02c, 9424h)
 	{0x83A4, WHOLE, 0xFFFF0020, KBL, 0, ST_B},	// 0581, kbl-vol16 p.7
 	{0xB004, 0, 1u << 7, ALL, 0, ANY},		// WaEnableGapsTsvCreditFix, FACTS L15
 	{0xB008, 1u << 0, 0, ALL, 0, ANY},		// L3 atomics off, FACTS L15
@@ -114,7 +116,9 @@ constexpr uint32_t WINDOW = AT_IMAGES + SLOTS * (IMAGE_PAGES + 1);
 
 constexpr uint32_t STEP_US = 10;
 constexpr uint32_t US_WAKE = 50000, US_IDLE = 100000, US_READY = 10000, US_GDRST = 10000, US_TLB = 10000, US_FIRST = 1000000;
-constexpr uint32_t US_SLEEP = 1000000;
+constexpr uint32_t US_SLEEP = 1000000, US_MAILBOX = 2000;
+// SPEC D16: T1 and T2 on mains power, then on battery
+constexpr uint64_t NS_CLOCK[2][2] = {{5000000000ull, 30000000000ull}, {100000000ull, 1000000000ull}};
 constexpr uint64_t NS_LIMIT = 2000000000ull, NS_LEAVE = 200000000ull;
 
 struct Table {						// one page of a client's tables
@@ -147,6 +151,11 @@ struct G9 {
 	uint32_t base;					// first entry of our window
 	bool lost, asleep, draining, exposed;		// exposed: the chip has been given addresses of our memory
 	bool idleSeen, keepTables;
+	uint8_t clockPolicy;
+	bool ringClock, mailboxGone;
+	uint32_t low, efficient, high, asked;		// render clock in 50 MHz units; high 0: limits unknown, nothing is asked
+	uint64_t doneAt, clockNs[2][2];		// when the last job ended; T1 and T2 on mains and on battery
+	bool worked, battery;				// worked: a job has ended since the start or the last sleep
 	G9Mem scratch, hwsp, wa, empty;			// empty: page tables of the contexts that have none
 	Context golden, kernel;
 	G9Client *clients[G9_CLIENTS];
@@ -177,6 +186,88 @@ bool waitReg(G9 *h, uint32_t reg, uint32_t mask, uint32_t want, uint32_t us) {
 		delay(h, STEP_US);
 	}
 	return false;
+}
+
+// ---- render clock (FACTS L19, L20). Its registers are the power controller's, outside the engine: writes need no force wake
+
+void clockWrite(G9 *h, uint32_t units) {
+	wr(h, CLOCK_ASK, (units * 3) << 23);
+	h->asked = units;
+}
+
+// before the engine is left alone for good or for a sleep
+void clockRest(G9 *h) {
+	if (h->clockPolicy != G9_CLOCK_LEAVE && h->asked && !h->lost) clockWrite(h, h->low);
+}
+
+bool workWaits(const G9 *h) {
+	if (h->active) return true;
+	for (const G9Client *c : h->clients)
+		if (c && c->count) return true;
+	return false;
+}
+
+uint32_t clockWanted(G9 *h) {
+	switch (h->clockPolicy) {
+	case G9_CLOCK_LOW: return h->low;
+	case G9_CLOCK_EFFICIENT: return h->efficient;
+	case G9_CLOCK_HIGH: return h->high;
+	default: break;
+	}
+	if (workWaits(h)) return h->high;
+	if (!h->worked) return h->low;
+	uint64_t since = now(h) - h->doneAt;
+	const uint64_t *t = h->clockNs[h->battery];
+	return since < t[0] ? h->high : since < t[1] ? h->efficient : h->low;
+}
+
+// writes only on a change
+void clockUpdate(G9 *h) {
+	if (h->clockPolicy == G9_CLOCK_LEAVE || !h->high || h->asleep || h->lost) return;
+	uint32_t want = clockWanted(h);
+	if (want != h->asked) clockWrite(h, want);
+}
+
+// everything, in the order of FACTS L19: at start, after a sleep, and again after a reset, whose effect on these is not known
+void clockSetup(G9 *h) {
+	if (h->clockPolicy == G9_CLOCK_LEAVE || !h->high) return;
+	wr(h, CLOCK_ASK_VIDEO, (h->efficient * 3) << 23);
+	wr(h, CLOCK_HYSTERESIS, CLOCK_HYSTERESIS_VALUE);
+	wr(h, CLOCK_INTERRUPTS, CLOCK_INTERRUPTS_MASKED);
+	clockWrite(h, clockWanted(h));
+	wr(h, CLOCK_CONTROL, CLOCK_CONTROL_ON);
+}
+
+void readClockLimits(G9 *h) {
+	uint32_t v = rd(h, CLOCK_LIMITS), high = v & 0xFF, eff = (v >> 8) & 0xFF, low = (v >> 16) & 0xFF;
+	if (v == 0xFFFFFFFF || !low || high <= low || high > CLOCK_LIMIT_SANE) return;		// nothing is asked then
+	h->low = low;
+	h->high = high;
+	h->efficient = eff < low ? low : eff > high ? high : eff;
+}
+
+// The mailbox serves the whole PC: each wait is short, and the first thing that goes wrong is the last time it is touched
+bool mailbox(G9 *h, uint32_t command, uint32_t data) {
+	if (h->mailboxGone) return false;
+	bool ok = waitReg(h, PCODE_BOX, PCODE_BUSY, 0, US_MAILBOX);
+	if (ok) {
+		wr(h, PCODE_DATA, data);
+		wr(h, PCODE_DATA1, 0);
+		wr(h, PCODE_BOX, PCODE_BUSY | command);
+		ok = waitReg(h, PCODE_BOX, PCODE_BUSY, 0, US_MAILBOX) && !(rd(h, PCODE_BOX) & PCODE_STATUS);
+	}
+	if (!ok) {
+		h->mailboxGone = true;
+		h->ops.log(h->ops.ctx, "g9: the power controller's mailbox failed; it is left alone from now on\n");
+	}
+	return ok;
+}
+
+// SPEC D17: a minimum ring clock of twice each render clock (FACTS L21)
+void ringTable(G9 *h) {
+	if (!h->ringClock || !h->high) return;
+	for (uint32_t g = h->high; g >= h->low; g--)		// low is at least 1
+		if (!mailbox(h, PCODE_RING_TABLE, g | (g << 16))) return;
 }
 
 void lose(G9 *h, const char *why) {
@@ -489,6 +580,7 @@ bool engineUp(G9 *h) {
 	wr(h, FAULT_REG, rd(h, FAULT_REG) & ~1u);
 	wr(h, HWS_PGA, addr(h, AT_HWSP));
 	if (rd(h, HWS_PGA) != addr(h, AT_HWSP)) return false;
+	clockSetup(h);
 	statusReset(h);
 	wr(h, GFX_MODE, GFX_MODE_EXECLIST);
 	wr(h, MI_MODE, MI_MODE_RUN);
@@ -661,9 +753,15 @@ void retire(G9 *h, G9Client *c) {
 	h->progressAt = now(h);
 }
 
+void ended(G9 *h) {
+	h->doneAt = now(h);
+	h->worked = true;
+}
+
 void endTurn(G9 *h) {
 	G9Client *c = h->active;
 	h->active = nullptr;
+	ended(h);
 	c->ended = c->dead || c->leaving ? c->seq : c->finished;
 }
 
@@ -681,6 +779,7 @@ void abortTurn(G9 *h, bool hung) {
 	drop(c);
 	c->launched = c->ended = c->seq;
 	h->active = nullptr;
+	ended(h);
 	if (!settle(h)) lose(h, "the engine did not run after its reset");
 }
 
@@ -741,6 +840,7 @@ void startTurn(G9 *h, G9Client *c) {
 	h->active = c;
 	h->turnLast = c->launched;
 	h->stats.switches++;
+	clockUpdate(h);					// up before the job starts
 	launch(h, first, CTX_CONTROL_RESTORE);
 }
 
@@ -834,6 +934,7 @@ void freeClient(G9 *h, G9Client *c) {
 
 // engine off, our entries cleared, everything given back (or kept, if the chip doesn't answer)
 void destroy(G9 *h) {
+	if (!h->asleep) clockRest(h);
 	if (h->exposed && !h->lost && !h->asleep) {
 		if (!reset(h)) lose(h, "the engine did not answer the last reset");
 		else {
@@ -906,6 +1007,9 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 	h->step = stepping(chip->family, cfg->revision);
 	h->base = uint32_t(base);
 	h->keepTables = cfg->keepCacheTables;
+	h->clockPolicy = cfg->clock <= G9_CLOCK_HIGH ? cfg->clock : uint8_t(G9_CLOCK_LEAVE);
+	h->ringClock = cfg->ringClock;
+	memcpy(h->clockNs, NS_CLOCK, sizeof(NS_CLOCK));
 	h->limit = NS_LIMIT;
 	for (uint32_t &v : h->loose) v = 0xFFFFFFFF;		// not read yet
 	bool ok = dma(h, 1, &h->scratch) && dma(h, 1, &h->hwsp) && dma(h, 1, &h->wa) && dma(h, 1, &h->empty) &&
@@ -915,6 +1019,7 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 		ok = forceWake(h) && reset(h);		// nothing of ours is visible to the chip yet
 		if (ok) {
 			gttAll(h);
+			readClockLimits(h);
 			ok = engineUp(h);
 		}
 		if (ok) {
@@ -928,10 +1033,12 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 	}
 	if (!ok) {
 		destroy(h);
-		forceRelease(h);
+		if (!h->lost) forceRelease(h);			// a lost chip isn't written to any more
 		ops->unheap(ops->ctx, h, sizeof(G9));
 		return nullptr;
 	}
+	ringTable(h);
+	h->worked = false;
 	h->stats = G9Stats{};				// counted from here on
 	*err = G9_OK;
 	return h;
@@ -940,7 +1047,7 @@ G9 *g9Start(const G9Ops *ops, const G9Config *cfg, int *err) {
 int g9Stop(G9 *h) {
 	bool asleep = h->asleep;
 	destroy(h);
-	if (!asleep) forceRelease(h);
+	if (!asleep && !h->lost) forceRelease(h);
 	int r = h->lost ? G9_ELOST : G9_OK;
 	G9Ops ops = h->ops;
 	ops.unheap(ops.ctx, h, sizeof(G9));
@@ -952,6 +1059,7 @@ void g9Pump(G9 *h) {
 	readStatus(h);
 	if (h->active) poll(h);
 	schedule(h);
+	clockUpdate(h);
 }
 
 bool g9Idle(const G9 *h) {
@@ -964,6 +1072,33 @@ bool g9Idle(const G9 *h) {
 bool g9Lost(const G9 *h) { return h->lost; }
 void g9SetLimit(G9 *h, uint64_t ns) { h->limit = ns; }
 void g9GetStats(const G9 *h, G9Stats *out) { *out = h->stats; }
+
+void g9GetClock(G9 *h, G9Clock *out) {
+	*out = G9Clock{h->low * 50, h->efficient * 50, h->high * 50, h->asked * 50, 0};
+	if (h->asleep || h->lost) return;
+	uint32_t v = rd(h, CLOCK_NOW);
+	if (v != 0xFFFFFFFF) out->runningMHz = ((v >> 23) * 50 + 1) / 3;
+}
+
+void g9SetClock(G9 *h, uint32_t policy) {
+	if (policy > G9_CLOCK_HIGH) return;
+	bool left = h->clockPolicy == G9_CLOCK_LEAVE;
+	h->clockPolicy = uint8_t(policy);
+	if (h->asleep || h->lost) return;		// g9Wake sets it up
+	if (left) clockSetup(h);
+	else clockUpdate(h);
+}
+
+void g9SetBattery(G9 *h, bool battery) {
+	h->battery = battery;
+	clockUpdate(h);
+}
+
+void g9SetClockTimes(G9 *h, bool battery, uint64_t t1Ns, uint64_t t2Ns) {
+	h->clockNs[battery][0] = t1Ns;
+	h->clockNs[battery][1] = t2Ns;
+	clockUpdate(h);
+}
 
 void g9GetInfo(G9 *h, G9Info *out) {
 	*out = G9Info{h->sliceMask, h->subsliceMask, h->eus, h->timestampHz, 0};
@@ -1114,6 +1249,7 @@ bool g9Sleep(G9 *h) {
 	if (!h->lost && !reset(h)) lose(h, "the engine did not answer the reset before sleep");
 	gap(h);
 	if (h->lost) return false;
+	clockRest(h);
 	forceRelease(h);
 	h->asleep = true;
 	return true;
@@ -1123,11 +1259,13 @@ bool g9Wake(G9 *h) {
 	if (h->lost) return false;
 	if (!h->asleep) return true;
 	h->asleep = false;
+	h->worked = false;
 	gttAll(h);
 	if (!forceWake(h) || !reset(h) || !engineUp(h) || !settle(h)) {
 		lose(h, "the engine did not come back after sleep");
 		return false;
 	}
+	ringTable(h);
 	g9Pump(h);
 	return !h->lost;
 }

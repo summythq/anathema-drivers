@@ -55,6 +55,23 @@ not finish, the chip did not come back. EU registers, shared local memory and UR
 g9Sleep runs the current turn out (1 s at most, then it is reset and its client is dead), resets, releases force wake. g9Wake writes all
 global entries again, wakes, resets, programs the registers. Queued jobs stay. Unmap and close answer EAGAIN while asleep.
 
+## Render clock (SPEC D16, D17)
+The limits are read once at start (145998h); if they make no sense nothing is ever asked. Default policy: the highest is asked before a
+turn is launched and held while a job runs or waits; T1 after the last job the efficient one, T2 after it the lowest (mains 5 s and 30 s,
+battery 100 ms and 1 s; g9SetBattery, g9SetClockTimes). Decided in g9Pump and at launch, written only on a change, no waits.
+
+| State | The clock |
+|---|---|
+| start, wake | set up (A00Ch, A070h, A168h masked, A008h, A024h), lowest until a job comes |
+| idle | efficient after T1, lowest after T2, if the caller still pumps; without g9Pump the last request stays |
+| hang and reset | everything written again with the reset's other registers; its state after a reset is not documented |
+| sleep | lowest asked before force wake is released |
+| stop | lowest asked |
+| lost chip | nothing is written any more, to the clock or anything else; the last request stays |
+
+The hardware's up and down logic, its thresholds, its interrupts and render standby are not used. The ring clock table (G9Config.ringClock,
+off) goes through the power controller's mailbox at start and wake: 2 ms per wait, and the first timeout or error ends its use for good.
+
 ## Isolation
 Own 48-bit table per client; batches run from it, so privileged commands and the global table are refused by the chip. One
 register is opened, 7014h (SPEC D10): it lies in each context's image (measured), so it stays the client's own. Both cache tables

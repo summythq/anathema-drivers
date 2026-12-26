@@ -50,3 +50,6 @@ Decided 2026-12-25: Anathema's drivers contain no Linux code, whatever its licen
   and the project's public AnathemaAccel, AnathemaFB, NVClean and Metal sources only.
 - 2026-12-25 first run on a real chip (8086:3e92, UHD 630, revision 0, i5-8400): all 11 proofs passed, notes/REPORT-3e92-2026-12-25.txt. The
   report is a source of its own: measured on that one chip.
+- 2026-12-25 second run on the same chip: Mesa's Vulkan driver on this core and the shared client, from Linux, in one program. All 11 steps passed
+  (notes/REPORT-3e92-pictures-2026-12-25.txt): compute, textures, depth, blending, a triangle; no colour value of the two pictures is off by more
+  than 1 of 255 from those of a software renderer. Speed is far too low, cause not known yet.

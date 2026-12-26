@@ -40,6 +40,17 @@ constexpr uint32_t TIMESTAMP_LO = 0x2358, TIMESTAMP_HI = 0x235C;
 // the one register opened to clients (SPEC D10)
 constexpr uint32_t CLIENT_CHICKEN = 0x7014;
 
+// render clock (FACTS L19, L20). The request and status fields are bits 31:23 in steps of 50/3 MHz; no Gen9 volume has these registers
+constexpr uint32_t CLOCK_ASK = 0xA008, CLOCK_ASK_VIDEO = 0xA00C, CLOCK_NOW = 0xA01C;
+constexpr uint32_t CLOCK_CONTROL = 0xA024, CLOCK_CONTROL_ON = 0x00000D92;
+constexpr uint32_t CLOCK_HYSTERESIS = 0xA070, CLOCK_HYSTERESIS_VALUE = 0x0A;
+constexpr uint32_t CLOCK_INTERRUPTS = 0xA168, CLOCK_INTERRUPTS_MASKED = 0x7FFFFFFF;	// the hardware's own up and down logic isn't used
+constexpr uint32_t CLOCK_LIMITS = 0x145998;		// 7:0 highest, 15:8 efficient, 23:16 lowest, in 50 MHz units; no force wake
+constexpr uint32_t CLOCK_LIMIT_SANE = 60;		// 3 GHz: anything above is not a limit
+// power controller mailbox (FACTS L20, L21), for the ring clock table only
+constexpr uint32_t PCODE_BOX = 0x138124, PCODE_DATA = 0x138128, PCODE_DATA1 = 0x13812C;
+constexpr uint32_t PCODE_BUSY = 0x80000000, PCODE_STATUS = 0xFF, PCODE_RING_TABLE = 0x08;
+
 // global
 constexpr uint32_t FAULT_REG = 0x4094;			// skl-vol02c p.106
 constexpr uint32_t TLB_CTRL = 0x4260;			// skl-vol02c p.741

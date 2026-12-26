@@ -114,11 +114,12 @@ void goodChip(const char *kind) {
 	chip.slowSave = !strcmp(kind, "slow");
 	if (measured) chip.asMeasured();
 	Result r = prove(chip);
-	check(r.good && r.passed == 14, "all fourteen proofs pass");
+	check(r.good && r.passed == 15, "all fifteen proofs pass");
+	for (auto &l : lines) check(l.find("NOT followed") == std::string::npos, "the clock follows what was asked");
 	for (const char *name : { "start", "a store by a batch", "16 batches in one job", "two clients, neither sees the other's memory",
 	                          "a read-only page stays unchanged", "100 turns", "the ring wraps", "other memory at the same address",
 	                          "an endless batch is ended, the other client goes on", "a client's own registers", "sleep and wake", "stop",
-	                          "the cache tables", "start again" }) {
+	                          "the cache tables", "the render clock", "start again" }) {
 		bool ran = false;
 		for (auto &l : lines) ran |= l.rfind("ok ", 0) == 0 && l.size() >= strlen(name) && !l.compare(l.size() - strlen(name), std::string::npos, name);
 		if (!ran) { bad++; printf("FAIL  the proof \"%s\" did not run\n", name); }
@@ -186,12 +187,23 @@ int main(int argc, char **argv) {
 		mute("a canary page is written", [](Chip &) {});
 		scribble = false;
 		breaks("a cache table entry that does not hold", "running: the cache tables", [](Chip &c) { c.stuckReg = 0xc808; }, "the cache tables");
+		breaks("an engine that stops at the highest clock", "running: the render clock", [](Chip &c) { c.diesAtStep = c.highStep(); },
+		       "the render clock");
+		{
+			Config c;
+			c.ringClock = true;
+			Chip chip(c);
+			Result r = prove(chip);
+			bool ok = r.good && chip.violations.empty() && chip.mailboxTouches;
+			check(ok, "the proofs with the ring clock");
+			printf("%s  proofs with the ring clock\n", ok ? "ok" : "FAIL");
+		}
 		{
 			Config c;
 			c.keepCacheTables = true;
 			Chip chip(c);
 			Result r = prove(chip);
-			bool ok = r.good && r.passed == 14 && chip.violations.empty();
+			bool ok = r.good && r.passed == 15 && chip.violations.empty();
 			check(ok, "the proofs with the cache tables left alone");
 			printf("%s  proofs with the cache tables left alone\n", ok ? "ok" : "FAIL");
 		}

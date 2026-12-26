@@ -559,9 +559,10 @@ struct Proofs {
 		uint64_t t = now();
 		delay(10000);
 		g9GetInfo(h, &b);
+		uint64_t took = us(t);			// next to the reading: writing a line can take milliseconds
+		uint64_t moved = (b.timestamp - a.timestamp) & ((1ull << 36) - 1);
 		line("note", "slices %x, subslices %x, %u EUs; timestamp %llu Hz by the core", a.sliceMask, a.subsliceMask, a.eus,
 		     static_cast<unsigned long long>(a.timestampHz));
-		uint64_t took = us(t), moved = (b.timestamp - a.timestamp) & ((1ull << 36) - 1);
 		uint64_t measured = took ? moved * 1000000 / took : 0, said = a.timestampHz;
 		line("note", "[L17] the timestamp moved %llu in %llu us", static_cast<unsigned long long>(moved), static_cast<unsigned long long>(took));
 		if ((measured > said ? measured - said : said - measured) * 20 > said)
@@ -679,6 +680,114 @@ struct Proofs {
 		return close(a) && close(b);
 	}
 
+	// ---- the render clock and what may slow the engine down
+
+	// registers that HARDWARE 17.7 names; only read. The expectation is what the core or the chip's reset leaves there
+	void speedNotes() {
+		struct Slow { uint32_t reg; const char *what; };
+		static const Slow slow[] = {
+			{PAT_LO, "private PAT 0-3, written: 00030907"}, {PAT_HI, "private PAT 4-7, written: 3b2b1b0b"},
+			{0x7034, "L3 ways; 0 at reset, 60000060 seen by a client"}, {0x4A30, "bit 31: colour and Z TLB requests; 0200fe00 at reset"},
+			{0xB004, "bit 7 set by us; bit 30 0 = L3 bank hashing on"}, {MOCS_LLC, "cache table entry 0: 00000001"},
+			{MOCS_LLC + 36, "cache table entry 9: 00000001"}, {MOCS_L3, "L3 cache table entries 0, 1: 00300010"},
+			{0x7008, "subslice hashing; 0 at reset"}, {0x9008, "IDI control; 00000181 at reset"},
+			{0xB100, "L3 credits; 00810000 documented"},
+		};
+		for (const Slow &s : slow) line("note", "[17.7] %04x = %08x (%s)", s.reg, trace.rd(s.reg), s.what);
+	}
+	G9Clock clock() {
+		G9Clock c{};
+		g9GetClock(h, &c);
+		return c;
+	}
+	void clockNote(const char *when) {
+		G9Clock c = clock();
+		line("note", "[D16] %s: asked %u MHz, running %u MHz", when, c.askedMHz, c.runningMHz);
+	}
+	// whether the running clock comes to what was asked within 100 ms; the power controller has the last word
+	void follows(uint32_t policy, const char *what) {
+		g9SetClock(h, policy);
+		uint64_t t = now();
+		uint32_t i = 0;
+		G9Clock c = clock();
+		while (c.runningMHz != c.askedMHz && now() - t < 100 * NS_MS && i++ < 1000) {
+			delay(100);
+			c = clock();
+		}
+		uint64_t took = us(t);
+		line("note", "[D16] asked for the %s, %u MHz: %s %u MHz after %llu us", what, c.askedMHz,
+		     c.runningMHz == c.askedMHz ? "running" : "NOT followed, still", c.runningMHz, static_cast<unsigned long long>(took));
+	}
+	// lowest from the moment a job ends, so that the next one starts from there; or the times of SPEC D16 again
+	void restAtOnce(bool on) {
+		g9SetClockTimes(h, false, on ? 0 : 5000 * NS_MS, on ? 0 : 30000 * NS_MS);
+		g9Pump(h);
+		if (on) delay(30000);
+	}
+	// n jobs of 16 batches, each the flushes the client's first batch page holds; returns their time in us, 0 if one failed
+	uint64_t flushJobs(Cl &c, uint32_t n) {
+		G9Batch b[G9_JOB_BATCHES];
+		for (uint32_t i = 0; i < G9_JOB_BATCHES; i++) b[i] = G9Batch{BATCH_VA, PAGE};
+		uint64_t t = now();
+		for (uint32_t i = 0; i < n; i++)
+			if (!submit(c, b, G9_JOB_BATCHES)) return 0;
+		return finished(c, "a job of flushes") ? us(t) + 1 : 0;
+	}
+	// what a climb costs: how long until the highest clock runs, and what a job of about 5 ms loses by starting from the lowest
+	bool climbCost(Cl &c) {
+		uint32_t *d = c.batch->cpu(), n = 0;
+		while (n + 8 <= PAGE / 4) {
+			const uint32_t pc[6] = {PIPE_CONTROL, PC_CS_STALL | PC_DC_FLUSH | PC_RT_FLUSH | PC_DEPTH_FLUSH, 0, 0, 0, 0};
+			memcpy(d + n, pc, sizeof(pc));
+			n += 6;
+		}
+		while (n < PAGE / 4) d[n++] = 0;
+		d[PAGE / 4 - 2] = MI_BATCH_BUFFER_END;
+		flush(d, PAGE);
+		restAtOnce(true);
+		clockNote("at rest, before a climb");
+		follows(G9_CLOCK_HIGH, "highest from rest");
+		uint64_t one = flushJobs(c, 1);
+		if (!one) return false;
+		uint32_t jobs = one >= 5000 ? 1 : uint32_t(5000 / one);
+		if (jobs > 60) jobs = 60;				// the queue holds no more
+		uint64_t high = flushJobs(c, jobs);
+		g9SetClock(h, cfg.clock);				// WORK: asks the lowest now, the highest just before the job
+		restAtOnce(true);
+		uint64_t climbing = flushJobs(c, jobs);
+		restAtOnce(false);
+		if (!high || !climbing) return false;
+		line("note", "[D16] a job of %u flush jobs: %llu us at the highest clock, %llu us when it starts from the lowest", jobs,
+		     static_cast<unsigned long long>(high), static_cast<unsigned long long>(climbing));
+		return true;
+	}
+	bool renderClock() {
+		Cl a;
+		if (!open(a)) return false;
+		G9Clock c = clock();
+		line("note", "[D16] limits: lowest %u, efficient %u, highest %u MHz", c.lowMHz, c.efficientMHz, c.highMHz);
+		clockNote("after the jobs so far");
+		restAtOnce(true);
+		clockNote("at rest, its times gone by");
+		Cmds &w = fresh();
+		w.waitFor(DATA_VA, 1);				// a job that lasts until the CPU lets it go
+		w.end();
+		if (!submit(a, w)) return false;
+		delay(20000);
+		g9Pump(h);
+		clockNote("20 ms into a job");
+		if (cfg.clock != G9_CLOCK_LEAVE) {
+			follows(G9_CLOCK_LOW, "lowest");
+			follows(G9_CLOCK_HIGH, "highest");
+			g9SetClock(h, cfg.clock);
+		}
+		write(a.data, 0, 1);
+		if (!finished(a, "the job that waits for the CPU")) return false;
+		if (cfg.clock == G9_CLOCK_WORK && !climbCost(a)) return false;
+		restAtOnce(false);
+		return close(a);
+	}
+
 	// ---- the proofs, in order
 
 	bool start() {
@@ -696,6 +805,7 @@ struct Proofs {
 		resetNote("during the start");
 		earlyNote("at the start");
 		startNotes();
+		speedNotes();
 		return true;
 	}
 
@@ -942,6 +1052,7 @@ struct Proofs {
 			{"other memory at the same address", &Proofs::remap}, {"an endless batch is ended, the other client goes on", &Proofs::endless},
 			{"a client's own registers", &Proofs::ownRegisters}, {"sleep and wake", &Proofs::sleepWake},
 			{"the cache tables", &Proofs::cacheTables},
+			{"the render clock", &Proofs::renderClock},
 			{"stop", &Proofs::stop}, {"start again", &Proofs::startAgain},
 		};
 		bool good = true;

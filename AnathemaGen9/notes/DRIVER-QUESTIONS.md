@@ -42,3 +42,6 @@ Still open
 
 16. 20D8h is in no volume here, so the proof "a client's own registers" only reads it: no bit can be chosen as harmless.
 17. 7014h has no register page; the proof turns bit 8, which the core sets on some chips and not on others (FACTS L15).
+18. Render clock: A024h = D92h enables the up and down logic with its interrupts masked; the thresholds (FACTS L22) are not written, which
+    FACTS L19 only infers to be allowed. Does a render reset keep A008h-A168h? Everything is written again.
+19. Does "until B0" in kbl-vol16 include B0 for 0581 (83A4h) too, as FACTS L23 says for 9430h? 0581 is left at A0 only.

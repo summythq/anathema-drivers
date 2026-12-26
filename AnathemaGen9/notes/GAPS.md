@@ -187,6 +187,20 @@ ANSWERED = see the HARDWARE.md section; PARTLY = what is left is stated; OPEN = 
     rows are not named Whiskey Lake). Looked: cfl01, cml01, kbl04, skl04.
     -> The new volumes are other families.
 
+## Clock, power and throughput (third pass)
+
+45. **OPEN** Which registers request and report the render frequency on Gen9, in which unit, and what enables them? Only
+    Broadwell/Cherryview describe A008h/A01Ch/A024h (HARDWARE 17.1); SKL, KBL, APL volumes list nothing at A000h-AFFFh.
+46. **OPEN** Where are the lowest, efficient and highest ratios of a given part (graphics MMIO or the 140000h-147FFFh
+    alias)? No volume lists them.
+47. **OPEN** What clock does the render engine get when no request is ever made, and what does firmware usually leave?
+48. **OPEN** How is the ring / last-level-cache clock coupled to the GT clock, and can or must the driver influence it?
+49. **PARTLY** Do PAT entries with cache target 00 keep PPGTT write-back pages out of the LLC on parts without eDRAM, and
+    what value does the hardware want? The entry format is given (apl-vol02b p.1067); the effect on such parts is not.
+    (This also narrows 23: the entry format is known, the index formula is not.)
+50. **OPEN** Is 04A30h bit 31 valid on SKL/KBL/CFL/CML? Memory views say set it, the register page says reserved.
+51. **OPEN** Which other register settings does a driver need for full throughput (none beyond 17.7 found)?
+
 ## For the Linux reader
 
 Only what is still open and needed for SPEC.md. Answer per chip family and stepping where it differs.
@@ -225,3 +239,13 @@ L15 (40, 41, 42, 43). Which workarounds for the render engine and memory apply t
 L16 (44). Which PCI device ids belong to Amber Lake and Whiskey Lake, with their GT level?
 L17 (17). At what frequency does the render engine's timestamp (2358h) count on each of these chips, and how is it found at run time?
 L18. What is register 20D8h on these chips, and which of its bits can be changed without harm while the 3D pipeline is idle?
+
+L19 (45, 47). On these chips, what does a driver write and read to get and to observe a render frequency: registers,
+    fields, units, order, any enable or mode registers, and whether force wake must be held?
+L20 (46). From where are the frequency limits of a part read, and how are the values decoded?
+L21 (48). Does anything have to be done about the ring or last-level-cache clock for render throughput?
+L22 (17.3, 17.5 of HARDWARE). If hardware-driven frequency selection and render standby are used, which thresholds,
+    intervals and enable values are programmed, and must any of them be disabled around submission or reset?
+L23 (49, 50, 51). Which values are written for the PAT entries, and which other registers are changed from their reset
+    values for rendering performance, per chip?
+

@@ -651,3 +651,100 @@ only. A neighbour's manual is evidence, not proof. "Check" = what would show at 
 - [G8] 7300h bit 5 (ForceContextSaveRestoreNonCoherent) and bit 4 (ForceEnableNonCoherent) both exist on BDW and CHV
   (bdw-vol15 p.23-24, chv-vol16 p.22-23).
 - [G9] 0551: 20E4h bits 2:1 select the GPGPU preemption level (skl06 p.46); no value table found.
+
+## 17. Clock and power of the render engine
+
+Marks as in section 16. Important: the SKL, KBL and APL register volumes here contain NO register in A000h-AFFFh (the
+power-management block), and no volume lists frequency-capability registers. Everything about requesting a clock below is
+[G8] and unproven for Gen9.
+
+### 17.1 Frequency request and status [G8: bdw-vol02c-registers; CHV in brackets]
+
+| Offset | Register | Fields | Page |
+|---|---|---|---|
+| A008h | RP_FREQ_NORMAL, software request | 31 turbo disable; 30:24 requested P-state in units of 100 MHz; 23:18 offset the energy-efficient logic may fall, 100 MHz steps; 17:14 energy policy | p.1412 (chv p.1178 same) |
+| A00Ch | video turbo request | same layout | p.1415 |
+| A004h | request hysteresis 5:0, 1.28 us units | | p.1413 |
+| A01Ch | RP_STATUS0 | 13:7 current actual ratio, 6:0 previous ratio ("MLC ratio"); 19:16 gear; 15 last request was turbo | p.1366. CHV has no frequency fields there (chv p.1126) |
+| A024h | RP_CTRL | 10:9 who writes the PCU request: 00 GT writes nothing (reset), 01 either by turbo mode, 10 A008h, 11 A00Ch; 7 hardware up/down counters enable; 8 media counts as busy; 11 media turbo | p.1360-1362 |
+
+Units: 100 MHz on Gen8 (register text; A014h example "6 = 600 MHz"). Gen9 unit: not in any volume here (GAPS).
+
+So on Gen8 a driver asks by writing the ratio to A008h bits 30:24 with A024h bits 10:9 = 10b, and reads A01Ch.
+
+### 17.2 Limits (lowest, efficient, highest)
+
+- No register in any volume gives RP minimum, efficient or maximum ratio, in GT space or in the memory controller.
+- [G9] The CPU can reach memory controller registers through graphics MMIO 140000h-147FFFh ("MCHBAR aperture", alias of
+  the device 0 MCHBAR; CPU access only, command-stream LRI is dropped and SRM returns 0) (skl05 p.14). Which offsets in
+  it hold frequency limits is not listed.
+- A014h (interrupt limiter) holds software-chosen up/down bounds (30:24, 22:16), not hardware capabilities [G8] (p.1410).
+
+### 17.3 Hardware's own up/down thresholds [G8]
+
+| Offset | Meaning (24 bits, 1.28 us units) | Page |
+|---|---|---|
+| A068h / A06Ch | evaluation interval up / down | p.1414, p.1407 |
+| A02Ch / A030h | busy/idle threshold for raise / lower (meaning set by mode bits in A024h) | p.1408, p.1406 |
+| A010h | idle time-out that raises the "down" interrupt | p.1409 |
+| A014h | ratios above/below which up/down interrupts are suppressed | p.1410 |
+| A050h/A054h, A05Ch/A060h | time and busy time in the current up, down interval | p.347-350 |
+| A058h, A064h | busy time of the previous up, down interval | p.1288, p.1287 |
+
+- [G9] Interrupts exist on Gen9 (names only): GT interrupt 2 (ISR 44320h, IMR 44324h, IIR, IER up to 4432Ch) bits 1/2
+  Geyserville down/up evaluation interval, 4 P-state down threshold, 5 up threshold, 6 frequency down time-out during
+  RC6, 8 engines idle, 10-13 frequency up/down from NFADFL and unslice control (skl02c-al p.947-948; kbl02c-al same).
+
+### 17.4 If nobody ever asks
+
+- [G8] A024h resets to 0: GT writes no request to the PCU and keeps the hardware counters at 0 (p.1360-1362). What clock
+  the power controller then gives the render engine is not stated anywhere (GAPS). Firmware may have set any of these.
+- Check: read A008h, A01Ch, A024h after wake; time a fixed job (PIPE_CONTROL timestamps are in a fixed time base, not
+  GT clocks), then raise the request and time it again.
+- Link to the ring / last-level-cache clock: nothing found beyond the word "MLC ratio" for the GT ratio. No coupling rule
+  or ring frequency register is documented (GAPS).
+
+### 17.5 Render standby (RC6) and force wake [G8 unless marked]
+
+| Offset | Register | Page |
+|---|---|---|
+| A090h | RC control: 31 hardware state machine enable, 27 evaluation-interval method, 28 time-out method, 20 RC1e, 18 RC6 (17, 16 deeper states unused on BDW); "enable modes first, then bit 31; disable modes first, then bit 31" | p.1357-1358 |
+| A094h | software target state 18:16 (000 RC0, 100 RC6) | p.1359 |
+| A0A8h-A0C0h | RC evaluation interval, idle hysteresis (A0ACh, not above 5 ms), promotion timers, minimum RC0 time (A0B0h) | p.1338-1344, p.1599 |
+| A098h-A0A4h | wake-rate limits, wake counter | p.1350-1353 |
+
+- Force wake keeps the GT from powering down (bdw-vol02c p.535); no volume says it raises or holds a frequency. A held
+  force wake and the clock request are separate mechanisms as far as documented.
+- CHV asks for force wake around ELSP writes (chv-vol02c p.325).
+
+### 17.6 EU, subslice and slice power gating
+
+- [G9] R_PWR_CLK_STATE bit 31 = 0 means "no specific power state", all other bits ignored (skl02c-mz p.639-640). It must
+  be set and valid only when slice shutdown is used or render power gating is enabled in "POWERGATE_ENABLE" (p.640), a
+  register not listed. On GT2 the documented way to leave everything as it is, is 0.
+- [G9] With bit 31 set: subslice and EU fields restrict what is powered (16.9); values below the maximum cost throughput.
+- [G9] Per-slice / per-subslice power gate control registers exist (skl/kbl02c, "Power Gate Control Request"); they are
+  hardware messaging registers, not a driver interface.
+
+### 17.7 What can limit linear-buffer throughput (reset defaults worth checking)
+
+Read each register after wake before changing anything: firmware may already differ from the reset value.
+
+| Setting | Reset value | Why it matters | Source |
+|---|---|---|---|
+| PAT entries 40E0h/40E4h (8 bytes; entry 0 = bits 7:0 of 40E0h) [G9] | 03030303h both: every entry 03h | byte = 1:0 type (3 WB), 3:2 target where 00 = "Override to eLLC Only. This setting overrides the memory_object_control_state", 5:4 age. A part without eDRAM then may not use the LLC at all for PPGTT pages whose PTE selects such an entry. Try 3Bh (WB, LLC only, age 3) or 3Fh (eLLC/LLC, age 3) and measure | apl-vol02b p.1066-1067; skl02c-mz p.526-527, p.663-664 |
+| L3CNTLREG 7034h | default 0 (fields show 30h) | with no ways assigned the data port has no L3 allocation; see 16.9 for 60000060h (GT2) | skl02c-al p.1103 |
+| 4A30h bit 31 [G9] | 0 (0200FE00h) | "Color and Z TLBs ... single memory request per cycle. To achieve a higher throughput ... mmio 04A30h [31] needs to be enabled". The register page calls bit 31 reserved | skl05 p.139, kbl05 p.139, apl-vol04 p.8; skl02c-mz p.1348 |
+| B004h bit 7 | 0 (29124100h) | "always needs to be programmed to 1 as part of the BIOS sequence" (GAPS TSV credit fix); firmware should have | skl02c-al p.112 |
+| GFX MOCS C800h+4n | index 0 = 30h (use page table), 9 = 3Bh (WB, LLC/eLLC, age 3); 1:0 = 3 at indexes 7-9 and 13-15 | surfaces naming index 0 take the type from the PAT above | skl02c-al p.790-808; values of 1-15 read from their pages |
+| LNCF MOCS B020h+4n (two per register) | L3CC = WB only at indexes 9, 25, 41, 57; index 0 = "use binding table", most others UC | data-port writes through any other index bypass L3 | skl02c-al p.1144 ff. (and pages for B024h-B09Ch) |
+| GT_MODE 7008h | 0: 8x8 subslice hashing, no cross-slice hashing on GT2 | hashing choice affects rasteriser balance, not stated as a slow default | skl02c-al p.955-956 |
+| B004h bit 30 (L3 bank hash disable) | 0 = hashing on | leave | p.112 |
+| 9008h IDI control | 181h | QoS and eDRAM hashing only; SKL needs no programming | skl02c-al p.1067 |
+| L3SQCREG1 B100h | 00810000h: 32 general, 8 high-priority credits | documented defaults | p.1121 |
+
+- Color (render cache) writes are not an L3 client: the L3 pools are SLM, URB, DC, instruction/state, constants,
+  textures (skl07 p.746). Linear render targets therefore depend on the LLC/memory path (PAT, MOCS), not on L3 ways.
+- Linear surfaces cost more than tiled ones; a linear base not cache-line aligned is "a very large performance hit in
+  addition" (kbl-vol07 p.106, sampling section). Render surface base and pitch should be 64-byte aligned (inference for
+  writes).

@@ -204,6 +204,11 @@ struct Hand {
 		if (M(43)) { reset(); wr(0x20d0, 0x00010000); wr(0x941c, 2); }
 		if (M(44)) { reset(); wr(0x941c, 2); wait(50); wr(0x941c, 2); }
 		if (M(47) || M(48)) stop();
+		if (M(58)) wr(0xa008, 100u << 23);
+		if (M(59)) { c.cfg.rpCaps = 0; wr(0xa008, 21u << 23); }
+		if (M(60)) rd(0x138124);
+		if (M(61)) { c.cfg.ringClock = true; c.cfg.mailbox = 3; wr(0x138124, 0x8000001a); wait(100000); rd(0x138124); }
+		if (M(62)) wr(0x4a30, 0x80000000);
 		if (M(55)) wr(0xc8f8, 1);
 		if (M(56)) wr(0xc800, 1);
 		if (M(57)) { wr(0xb020, 0x00300011); job(a, 4); elsp(&a, nullptr); wait(1000); }
@@ -271,6 +276,11 @@ const struct { int n; const char *name, *expect; } mistakes[] = {
 	{ 55, "reserved cache table entry written", "reserved for the hardware" },
 	{ 56, "cache table written although it is to be left alone", "left alone" },
 	{ 57, "skip caching in a cache table", "L3 entry 0" },
+	{ 58, "a frequency above the part's highest", "outside the part's limits" },
+	{ 59, "a frequency with limits that make no sense", "make no sense" },
+	{ 60, "mailbox touched unasked", "no ring clock was asked for" },
+	{ 61, "mailbox touched again after it never answered", "long after" },
+	{ 62, "a register written that nothing says to", "nothing says to" },
 };
 
 void report(const char *name, int checks, int bad) {
@@ -382,6 +392,26 @@ int main() {
 		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
 		report("model accepts the cache tables of SPEC D14", 2, (h.done() != 1) + !h.c.violations.empty());
 		tables = false;
+	}
+	{
+		mistake = 0;
+		Hand h;
+		h.start();
+		int bad = 0;
+		bad += h.rd(0xa01c) >> 23 != 21;
+		h.wr(0xa008, 69u << 23);                       // without the mode: not honoured
+		h.wait(1000);
+		h.rd(0xa01c);
+		bad += h.rd(0xa01c) >> 23 != 21;
+		h.wr(0xa168, 0x7fffffff);
+		h.wr(0xa024, 0xd92);
+		h.wait(100);
+		bad += h.rd(0xa01c) >> 23 != 21;               // not at once
+		h.wait(1000);
+		h.rd(0xa01c);
+		bad += h.rd(0xa01c) >> 23 != 69;
+		for (auto &v : h.c.violations) printf("  violation: %s\n", v.c_str());
+		report("model follows a frequency request only in its mode, after a while", 5, bad + !h.c.violations.empty());
 	}
 	for (auto &m : mistakes) {
 		mistake = m.n;
