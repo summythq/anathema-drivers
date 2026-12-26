@@ -187,9 +187,9 @@ static void gaRegister(AnathemaGA *ga)
 		if (OSCompareAndSwapPtr(nullptr, ga, (void *volatile *)&slot)) return;
 	IOLog("anathema-ga: more than 8 accelerators: %p is not listed\n", ga);
 }
-// Is any accelerator's display pipe on? The memory-map hooks have no way to their accelerator; every accelerator here has
-// pipes on, or every one off (both follow metal_policy.h and anaiop, and a GPU without the display path gets no
-// accelerator with anametal), so "any" is the answer of each.
+// Is any accelerator's display pipe on? The memory-map hooks have no way to their accelerator. Mostly every accelerator here
+// has pipes on, or every one off; an accelerator without pipes beside one with them (an AnathemaNouveau card without anaiop
+// next to an Intel chip) is told "committed" too, which costs nothing: there are no GPU page tables to fill either way.
 static bool anyPipesOn()
 {
 	for (AnathemaGA *ga : gAccels)
@@ -245,6 +245,23 @@ bool anathemaNouveauCard(IOService *provider, uint32_t waitMs)
 			      "AnathemaHeads %d): not taking it\n", waitMs, fbs, heads ? (int)heads->unsigned32BitValue() : -1);
 			return false;
 		}
+		IOSleep(50);
+	}
+}
+
+// Does AnathemaFB drive this device's screen? Its start publishes "AnathemaFBModes"; a framebuffer that is only being probed
+// has no such property. Waited for briefly: it matches the same device and outranks IONDRVFramebuffer.
+bool anathemaOwnScreen(IOService *pci, uint32_t waitMs)
+{
+	for (uint32_t waited = 0;; waited += 50) {
+		bool found = false;
+		if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
+			while (OSObject *o = it->getNextObject())
+				if (IOService *s = OSDynamicCast(IOService, o))
+					found = found || (s->metaCast("AnathemaFB") && s->getProperty("AnathemaFBModes"));
+			it->release();
+		}
+		if (found || waited >= waitMs) return found;
 		IOSleep(50);
 	}
 }
@@ -333,6 +350,15 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	// doesn't even match (Info.plist), so any other Intel chip stays on the software path
 	const bool gen9 = anaGen9Desktop(pciID, pci && pci->getProperty(kAnaGen9DesktopKey));
 	const bool path = virtio || nouveau || gen9;
+	if (gen9) {
+		uint32_t off = 0;
+		const bool given = PE_parse_boot_argn("anametal", &off, sizeof off);
+		// "AnathemaMetalOff": AnathemaGen9 has taken the chip back since it marked it
+		if (!anaGen9Takes(gen9, anathemaOwnScreen(pci, 3000), given, off) || pci->getProperty("AnathemaMetalOff")) {
+			IOLog("anathema-ga: Intel %08x: no screen of AnathemaFB's, anametal=0 or the chip taken back: no accelerator\n", pciID);
+			return false;
+		}
+	}
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
@@ -407,6 +433,13 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 				stats->release();
 			}
 			IOLog("anathema-ga: Metal plugin AnathemaMetal (AnathemaMetalDevice) on this accelerator, %llu MiB\n", vram >> 20);
+		}
+		// AnathemaGen9 may have taken the chip back while this start ran: what was just named goes again
+		if (gen9 && pci->getProperty("AnathemaMetalOff")) {
+			pci->setProperty("AnathemaMetal", false);
+			((IOService *)self)->removeProperty("MetalPluginName");
+			((IOService *)self)->removeProperty("MetalPluginClassName");
+			((IOService *)self)->removeProperty("IOAccelDisplayPipeCapabilities");
 		}
 		((IOService *)self)->registerService();
 	}

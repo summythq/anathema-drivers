@@ -19,6 +19,10 @@
 // on the PCI device of an Intel chip whose driver (AnathemaGen9, only with its boot-arg) offers it to the desktop for this start
 #define kAnaGen9DesktopKey "AnathemaGen9Desktop"
 static inline bool anaGen9Desktop(uint32_t pciID, bool marked) { return (pciID & 0xffff) == 0x8086 && marked; }
+// Whether a marked chip gets an accelerator and AGDC at all: only where AnathemaFB drives its screen (under IONDRVFramebuffer the
+// pipes are offered, none becomes active and the screen stays at the boot text), and not with anametal=0 (an Intel chip had
+// neither without Metal)
+static inline bool anaGen9Takes(bool gen9, bool ownScreen, bool hasArg, uint32_t value) { return gen9 && ownScreen && !(hasArg && value == 0); }
 
 enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on
