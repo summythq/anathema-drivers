@@ -1,0 +1,194 @@
+Anathema Gen9 graphics test
+kernel: 6.12.117+deb13-amd64
+chip: 00:02.0 0300: 8086:3e92
+lockdown (Secure Boot): [none] integrity confidentiality
+---- kernel lines before the test
+[    0.020445] DMAR: IOMMU enabled
+[    0.055106] DMAR: Host address width 39
+[    0.055107] DMAR: DRHD base: 0x000000fed90000 flags: 0x0
+[    0.055114] DMAR: dmar0: reg_base_addr fed90000 ver 1:0 cap 1c0000c40660462 ecap 19e2ff0505e
+[    0.055117] DMAR: DRHD base: 0x000000fed91000 flags: 0x1
+[    0.055121] DMAR: dmar1: reg_base_addr fed91000 ver 1:0 cap d2008c40660462 ecap f050da
+[    0.055123] DMAR: RMRR base: 0x0000008ad70000 end: 0x0000008ad8ffff
+[    0.055125] DMAR: RMRR base: 0x0000008d800000 end: 0x0000008fffffff
+[    0.055127] DMAR-IR: IOAPIC id 2 under DRHD base  0xfed91000 IOMMU 1
+[    0.055128] DMAR-IR: HPET id 0 under DRHD base 0xfed91000
+[    0.055130] DMAR-IR: Queued invalidation will be enabled to support x2apic and Intr-remapping.
+[    0.056970] DMAR-IR: Enabled IRQ remapping in x2apic mode
+[    0.228380] pci 0000:00:02.0: [8086:3e92] type 00 class 0x030000 PCIe Root Complex Integrated Endpoint
+[    0.228389] pci 0000:00:02.0: BAR 0 [mem 0xa1000000-0xa1ffffff 64bit]
+[    0.228395] pci 0000:00:02.0: BAR 2 [mem 0x90000000-0x9fffffff 64bit pref]
+[    0.228399] pci 0000:00:02.0: BAR 4 [io  0x4000-0x403f]
+[    0.228416] pci 0000:00:02.0: Video device with shadowed ROM at [mem 0x000c0000-0x000dffff]
+[    0.291394] pci 0000:00:02.0: vgaarb: setting as boot VGA device
+[    0.291394] pci 0000:00:02.0: vgaarb: bridge control possible
+[    0.291394] pci 0000:00:02.0: vgaarb: VGA device added: decodes=io+mem,owns=io+mem,locks=none
+[    0.317120] DMAR: No ATSR found
+[    0.317121] DMAR: No SATC found
+[    0.317122] DMAR: IOMMU feature fl1gp_support inconsistent
+[    0.317124] DMAR: IOMMU feature pgsel_inv inconsistent
+[    0.317125] DMAR: IOMMU feature nwfs inconsistent
+[    0.317126] DMAR: IOMMU feature pasid inconsistent
+[    0.317127] DMAR: IOMMU feature eafs inconsistent
+[    0.317128] DMAR: IOMMU feature prs inconsistent
+[    0.317129] DMAR: IOMMU feature nest inconsistent
+[    0.317130] DMAR: IOMMU feature mts inconsistent
+[    0.317131] DMAR: IOMMU feature sc_support inconsistent
+[    0.317132] DMAR: IOMMU feature dev_iotlb_support inconsistent
+[    0.317133] DMAR: dmar0: Using Queued invalidation
+[    0.317137] DMAR: dmar1: Using Queued invalidation
+[    0.317386] pci 0000:00:02.0: Adding to iommu group 0
+[    0.318799] DMAR: Intel(R) Virtualization Technology for Directed I/O
+---- giving the chip to vfio-pci
+---- program
+note    chip 3e92 (Coffee Lake GT2), PCI revision 0, graphics control 01c1
+note    device reset offered: yes; aperture 256 MB
+note    global table: 1048576 entries; present: 8192 (and 0 filler), the highest at 8191
+note    our part of it begins at entry 65536 (256 MB); nothing below is written
+note    our DMA addresses begin at 1000000000: a DMAR fault far below is the display reading the firmware's picture
+note    running: start
+note    g9Start took 3853 us; force wake answered in 312 us, TLB invalidation in 1 us
+note    [DQ 10] device 3e92, PCI revision 0
+note    fuses: 911c=00000000 9120=2288d144 9134=00800000 9138=00000000 913c=00000000
+note    [DQ 3] after the start: 2b00=00000000 91b8=00000000 91bc=00000000 91c0=00000000 91c4=00000000
+note    [DQ 6, MQ 4] reset during the start: 106 us; reset_ctrl after release 00000000 (ready drops) (FACTS L6)
+note    [MQ 5] context status pointer after that reset, before the core writes it: 00000007 (FACTS L3)
+note    [DQ 9] fault register around that reset: before 00000000, after 00000000, now 00000000
+note    [DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same: hwstam imr emr nonpriv0 2b00 91b8 0d00 4090 pat_lo
+note    [DQ 5, DQ 6, MQ 4] hws_pga was 10040000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] gfx_mode was 00008000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20d4 was 00000004, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20e0 was 00004000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] l3sqcreg4 was 40200000, is 40400000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7004 was 000029c2, is 00002980 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7300 was 00008830, is 00000800 after the reset
+note    [DQ 5, DQ 6, MQ 4] e4f0 was ffff8120, is ffff0020 after the reset
+ok      start
+note    running: a store by a batch
+note    one job, from submit to finished: 291 us
+note    [DQ 1, DQ 2] a job ran with the context restore batch (no MI_BATCH_BUFFER_END, bit 27); eir=00000000
+note    [MQ 2] context control: given 000f0008, saved ffff0008 (FACTS L1)
+note    [MQ 1, DQ 4] ring: tail given 000000a0, saved head 000000a0 tail 000000a0
+note    [FACTS L1] saved image: dword 54h 0000209c, 55h feff0000 (MI_MODE expected there)
+note    [MQ 7] highest dword of the image not zero: 01a6c of 05800 (status page first)
+note    [MQ 7] status page of the context, dwords 16-27: 4 of 12 not zero
+note    [MQ 6, DQ 12] register offsets found in the saved image (register@dword): 2580@e2 7004@390 7014@396 7300@39e 7304@3a0 20c8@42 7034@212 e100@432 e180@434 e184@436 e188@438 e194@43a e4f0@3c2
+note    [DQ 4] image did not change in the 5 ms after the core saw the engine idle
+ok      a store by a batch
+note    running: 16 batches in one job
+ok      16 batches in one job
+note    running: two clients, neither sees the other's memory
+ok      two clients, neither sees the other's memory
+note    running: a read-only page stays unchanged
+note    a write to a read-only page: dropped, the job finished
+note    [DQ 9] fault register: 00000000
+ok      a read-only page stays unchanged
+note    running: 100 turns
+note    100 jobs of two clients in turns: 53193 us
+ok      100 turns
+note    running: the ring wraps
+note    600 jobs of one client: 39659 us, ring ends passed: 7
+ok      the ring wraps
+note    running: other memory at the same address
+note    [DQ 8] new memory at an old address was seen at once, with the tables kept and with them rebuilt
+ok      other memory at the same address
+note    running: an endless batch is ended, the other client goes on
+note    [DQ 12, DQ 14] a client reads 2580 = 00000004
+note    [DQ 12, DQ 14] a client reads 7004 = 000029c2
+note    [DQ 12, DQ 14] a client reads 7014 = 00000100
+note    [DQ 12, DQ 14] a client reads 7300 = 00008830
+note    [DQ 12, DQ 14] a client reads 7304 = 00000000
+note    [DQ 12, DQ 14] a client reads 20c8 = 00000000
+note    [DQ 12, DQ 14] a client reads 7034 = 60000060
+note    [DQ 12, DQ 14] a client reads b118 = 40200000
+note    [DQ 12, DQ 14] a client reads e100 = 00008050
+note    [DQ 12, DQ 14] a client reads e180 = 00002000
+note    [DQ 12, DQ 14] a client reads e184 = 00000002
+note    [DQ 12, DQ 14] a client reads e188 = 00008030
+note    [DQ 12, DQ 14] a client reads e194 = 00000014
+note    [DQ 12, DQ 14] a client reads e4f0 = ffff8120
+note    [DQ 12, DQ 14] a client reads 2b00 = 00000000
+note    [DQ 12, DQ 14] a client reads 91b8 = 00000000
+note    an endless batch with a limit of 200 ms was ended after 200567 us
+note    -- the engine as the endless batch had it, before the reset
+note       ring_tail=000000a0 ring_head=00000054 ring_start=10052000 ring_ctl=00003001 acthd=00100000 acthd_hi=00000000 ipeir=00000000 ipehr=18800101 instdone=ffdfffff
+note       bb_addr=00100001 bb_addr_hi=00000000 mi_mode=00000000 eir=00000000 esr=00000000 fault=00000000 reset_ctrl=00000000 execlist_status=00044032 execlist_context=00000003
+note       csb_ptr=00000505 instdone_sc=ffffffff instdone_sampler=ffffffff instdone_row=ffffffff
+note      status entry 0: reason 00000814 context 00000003
+note      status entry 1: reason 00000818 context 00000002
+note      status entry 2: reason 00000001 context 00000000
+note      status entry 3: reason 00000814 context 00000004
+note      status entry 4: reason 00000818 context 00000002
+note      status entry 5: reason 00000001 context 00000000
+note      status last written 00000005 (skl-vol02d p.281-285)
+note    [DQ 6, MQ 4] reset of the hung engine: 103 us; reset_ctrl after release 00000000 (ready drops) (FACTS L6)
+note    [MQ 5] context status pointer after that reset, before the core writes it: 00000007 (FACTS L3)
+note    [DQ 9] fault register around that reset: before 00000000, after 00000000, now 00000000
+note    [DQ 5, DQ 6, MQ 4, MQ 11] across that reset, same: hwstam imr emr nonpriv0 2b00 91b8 0d00 4090 pat_lo
+note    [DQ 5, DQ 6, MQ 4] hws_pga was 10040000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] gfx_mode was 00008000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20d4 was 00000004, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 20e0 was 00004000, is 00000000 after the reset
+note    [DQ 5, DQ 6, MQ 4] l3sqcreg4 was 40200000, is 40400000 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7004 was 000029c2, is 00002980 after the reset
+note    [DQ 5, DQ 6, MQ 4] 7300 was 00008830, is 00000800 after the reset
+note    [DQ 5, DQ 6, MQ 4] e4f0 was ffff8120, is ffff0020 after the reset
+note    [DQ 12] the innocent client reads the same 16 registers after the reset
+ok      an endless batch is ended, the other client goes on
+note    running: stop
+note    g9Stop took 1583 us
+ok      stop
+note    running: start again
+note    g9Stop took 1553 us
+ok      start again
+note    the proofs took 1206 ms
+end     ALL PASSED
+program ended with status 0
+---- kernel lines after the test
+[    0.020445] DMAR: IOMMU enabled
+[    0.055106] DMAR: Host address width 39
+[    0.055107] DMAR: DRHD base: 0x000000fed90000 flags: 0x0
+[    0.055114] DMAR: dmar0: reg_base_addr fed90000 ver 1:0 cap 1c0000c40660462 ecap 19e2ff0505e
+[    0.055117] DMAR: DRHD base: 0x000000fed91000 flags: 0x1
+[    0.055121] DMAR: dmar1: reg_base_addr fed91000 ver 1:0 cap d2008c40660462 ecap f050da
+[    0.055123] DMAR: RMRR base: 0x0000008ad70000 end: 0x0000008ad8ffff
+[    0.055125] DMAR: RMRR base: 0x0000008d800000 end: 0x0000008fffffff
+[    0.055127] DMAR-IR: IOAPIC id 2 under DRHD base  0xfed91000 IOMMU 1
+[    0.055128] DMAR-IR: HPET id 0 under DRHD base 0xfed91000
+[    0.055130] DMAR-IR: Queued invalidation will be enabled to support x2apic and Intr-remapping.
+[    0.056970] DMAR-IR: Enabled IRQ remapping in x2apic mode
+[    0.228380] pci 0000:00:02.0: [8086:3e92] type 00 class 0x030000 PCIe Root Complex Integrated Endpoint
+[    0.228389] pci 0000:00:02.0: BAR 0 [mem 0xa1000000-0xa1ffffff 64bit]
+[    0.228395] pci 0000:00:02.0: BAR 2 [mem 0x90000000-0x9fffffff 64bit pref]
+[    0.228399] pci 0000:00:02.0: BAR 4 [io  0x4000-0x403f]
+[    0.228416] pci 0000:00:02.0: Video device with shadowed ROM at [mem 0x000c0000-0x000dffff]
+[    0.291394] pci 0000:00:02.0: vgaarb: setting as boot VGA device
+[    0.291394] pci 0000:00:02.0: vgaarb: bridge control possible
+[    0.291394] pci 0000:00:02.0: vgaarb: VGA device added: decodes=io+mem,owns=io+mem,locks=none
+[    0.317120] DMAR: No ATSR found
+[    0.317121] DMAR: No SATC found
+[    0.317122] DMAR: IOMMU feature fl1gp_support inconsistent
+[    0.317124] DMAR: IOMMU feature pgsel_inv inconsistent
+[    0.317125] DMAR: IOMMU feature nwfs inconsistent
+[    0.317126] DMAR: IOMMU feature pasid inconsistent
+[    0.317127] DMAR: IOMMU feature eafs inconsistent
+[    0.317128] DMAR: IOMMU feature prs inconsistent
+[    0.317129] DMAR: IOMMU feature nest inconsistent
+[    0.317130] DMAR: IOMMU feature mts inconsistent
+[    0.317131] DMAR: IOMMU feature sc_support inconsistent
+[    0.317132] DMAR: IOMMU feature dev_iotlb_support inconsistent
+[    0.317133] DMAR: dmar0: Using Queued invalidation
+[    0.317137] DMAR: dmar1: Using Queued invalidation
+[    0.317386] pci 0000:00:02.0: Adding to iommu group 0
+[    0.318799] DMAR: Intel(R) Virtualization Technology for Directed I/O
+[   28.625465] VFIO - User Level meta-driver version: 0.3
+[   28.652481] vfio-pci 0000:00:02.0: vgaarb: deactivate vga console
+[   28.652484] vfio-pci 0000:00:02.0: vgaarb: VGA decodes changed: olddecodes=io+mem,decodes=io+mem:owns=io+mem
+[   29.691012] DMAR: DRHD: handling fault status reg 3
+[   29.691016] DMAR: [DMA Read NO_PASID] Request device [00:02.0] fault addr 0x8e6c0000 [fault reason 0x06] PTE Read access is not set
+[   29.691443] DMAR: DRHD: handling fault status reg 3
+[   29.691447] DMAR: [DMA Read NO_PASID] Request device [00:02.0] fault addr 0x8e6c0000 [fault reason 0x06] PTE Read access is not set
+[   29.691708] DMAR: DRHD: handling fault status reg 3
+[   29.691712] DMAR: [DMA Read NO_PASID] Request device [00:02.0] fault addr 0x8e6c4000 [fault reason 0x06] PTE Read access is not set
+[   29.691958] DMAR: DRHD: handling fault status reg 3
+---- end of report
