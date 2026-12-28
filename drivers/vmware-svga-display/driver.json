@@ -1,0 +1,10 @@
+{
+  "id": "io.github.mikedunkin.vmware-svga-display",
+  "name": "VMware SVGA display",
+  "version": "1.2.1",
+  "maker": "MikeDunkin",
+  "about": "Display driver for VMware's virtual graphics card. Lists resolutions and follows the VMware window with Autofit Guest (needs VMware Tools). No 3D. After Autofit, other sizes return on restart.",
+  "licence": "MIT",
+  "macos": "26C62",
+  "hardware": ["pci:15ad:0405"]
+}
