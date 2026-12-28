@@ -94,6 +94,7 @@ enum agpu_param {
     AGPU_PARAM_BIND_OPS_MAX     = 0x108,/* most ops in one VM_BIND (4096) */
     AGPU_PARAM_SURFACE_FENCE_BUDGET_NS  = 0x109, /* 1.1: longest a frame waits for its surface's write fences */
     AGPU_PARAM_SURFACE_FENCE_PENALTY_NS = 0x10a, /* 1.1: a late writer is then not waited for this long */
+    AGPU_PARAM_DEVICE_LOST      = 0x125,/* 0 while the connection is fine, else 1; a driver may not have it */
 };
 
 enum { AGPU_DRIVER_NVCLEAN = 1, AGPU_DRIVER_NOUVEAU = 2 };
