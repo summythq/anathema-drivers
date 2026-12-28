@@ -1,5 +1,6 @@
 /*
- * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE (10ec:c852), behind include/wifi_backend.h.
+ * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE and RTL8852AE (rtw89_cards.h), behind
+ *  include/wifi_backend.h.
  *
  *  - The chip code is Realtek's rtw89 (linux/), driven by rtw89_sta.c, which is the only thing this file talks to.
  *    rtw89_xnu.cpp has the IOKit side.
@@ -32,8 +33,11 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../include/wifi_backend.h"
 #include "rtw89_sta.h"
 #include "rtw89_xnu.h"
+#include "rtw89_cards.h"
 #include "../wpa/wpa.h"
 #include "../iwl/bss_params.h"
+#include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
@@ -49,9 +53,9 @@ enum {
 	kMaxIes = 2048,           /* elements kept of each */
 	kBssMaxAgeMs = 6000,      /* scan results older than this are not joined without a fresh scan */
 	kKeyingMs = 10000,        /* time for the 4-way handshake */
-	kScanMs = 20000,          /* two firmware scans, of 11 and 27 channels, take about five seconds */
+	kScanMs = 40000,          /* 38 channels take about five seconds; joined eleven, in 33 pieces, and on a slow link each piece
+	                           * first waits up to half a second for the frames the card still has */
 	kScanHoldMs = 5000,       /* a scan keeps frames waiting this long at most */
-	kAnswerMs = 400,          /* for an authentication or association response */
 	kTxSlots = 128,           /* frames of the system on their way to the driver, which queues 512 more */
 	kTxFrame = 1600,
 	kNotes = 1 << 20,         /* bytes of received frames between two looks of the interrupt thread */
@@ -110,9 +114,66 @@ int wifiErr(int e)
 	}
 }
 
+/* A card whose registers were damaged can go on answering, its firmware too, and hear nothing more: no error ever says so. So when
+ * scans of channels where there were networks find none, kScans in a row and for kMs, it gets its reset. That can as well be
+ * a PC that was carried away, so kRestarts times only, with a pause that doubles; hearing networks for kGoodMs forgives them.
+ * A card whose own driver measured wrong answers, and then right ones, is no guess: its reset waits less and is not counted among
+ * those, but its pause doubles too, up to kGoodMs, so a card that goes wrong again and again is never reset in a tight loop. */
+struct DeafCard {
+	enum { kScans = 4, kRestarts = 3 };
+	static constexpr uint64_t kMs = 10000, kPauseMs = 60000, kGoodMs = 600000, kRightMs = 20000;
+	uint64_t at[4] = {};                                    /* by channel: networks were heard there */
+	uint64_t since = 0, restartAt = 0, rightAt = 0;
+	unsigned scans = 0, restarts = 0, rights = 0;
+
+	void heard(unsigned channel, uint64_t now)
+	{
+		at[channel >> 6 & 3] |= 1ull << (channel & 63);
+		scans = 0;
+		if (restarts && now - restartAt >= kGoodMs)
+			restarts = 0;
+	}
+	/* a scan that began at T0 found no network. True: restart the card */
+	bool nothing(const WiFiScanRequest &q, uint64_t t0, uint64_t now)
+	{
+		bool there = !q.nChannels && (at[0] | at[1] | at[2] | at[3]);
+		for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
+			there |= at[q.channels[i] >> 6 & 3] >> (q.channels[i] & 63) & 1;
+		if (!there)
+			return false;
+		if (!scans++)
+			since = t0;
+		return scans >= kScans && now - since >= kMs && restart(now);
+	}
+	/* a restart is wanted. True: go ahead */
+	bool restart(uint64_t now)
+	{
+		if (restarts >= kRestarts || (restarts && now - restartAt < kPauseMs << (restarts - 1)))
+			return false;
+		scans = 0;
+		restarts++;
+		restartAt = now;
+		return true;
+	}
+	/* the card answered wrongly and is right again. True: go ahead */
+	bool restartRight(uint64_t now)
+	{
+		uint64_t pause = rights ? kRightMs << (rights - 1) : 0;
+		if (rights && now - rightAt < (pause < kGoodMs ? pause : kGoodMs))
+			return false;
+		if (now - rightAt >= 2 * kGoodMs)
+			rights = 0;
+		if (rights < 6)
+			rights++;
+		scans = 0;
+		rightAt = now;
+		return true;
+	}
+};
+
 class Rtw89Backend : public WiFiBackend {
 public:
-	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c) : pci(p), client(c) { bzero(&wpa, sizeof wpa); }
+	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c, const struct rtw89_card *k = &rtw89_cards[0]) : pci(p), client(c), card(k) { bzero(&wpa, sizeof wpa); }
 	~Rtw89Backend() override;
 	bool attach();
 
@@ -140,13 +201,16 @@ public:
 private:
 	IOPCIDevice *pci;
 	WiFiBackendClient *client;
+	const struct rtw89_card *card;
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false, startAnew = false;
 	IONotifier *sleepWake = nullptr;
+	DeafCard deaf;						/* the control thread's */
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
 	StartGate gate;                                         /* powerOn() or powerOff() runs: the driver may not be freed */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -166,6 +230,8 @@ private:
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
+	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
+	void dropSecret() { anxWipe(joinReq.passphrase, sizeof joinReq.passphrase); anxWipe(joinReq.pmk, sizeof joinReq.pmk); joinReq.hasPMK = 0; }
 	uint8_t joinIEs[256];
 	uint16_t discReason = 0;
 	uint8_t mgmtFrame[1600];
@@ -199,6 +265,7 @@ private:
 
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
 	uint32_t waitScan(uint32_t mask, uint32_t ms);
+	bool rightAgain();
 	void clearEvents(uint32_t mask) { IOLockLock(evLock); events &= ~mask; IOLockUnlock(evLock); }
 	void handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint8_t channel);
 	void handleData(const uint8_t *eth, uint32_t len);
@@ -214,6 +281,7 @@ private:
 	void unprobe();
 	int restartIfNeeded();
 	int doScan(const WiFiScanRequest &q);
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	int shake();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
@@ -654,7 +722,8 @@ int Rtw89Backend::probe()
 	char fw[33] = {};
 	rtw_sta_info(permMac, fw, &bands);
 	fw[32] = 0;
-	snprintf(fwName, sizeof fwName, "rtw8852c_fw-2 %s", fw);
+	const char *file = card->firmware;
+	snprintf(fwName, sizeof fwName, "%.*s %s", (int)(strlen(file) - 4) /* without .bin */, file, fw);
 	memcpy(mac, userMacSet ? userMac : permMac, 6);
 	return 0;
 }
@@ -669,7 +738,7 @@ void Rtw89Backend::unprobe()
 
 int Rtw89Backend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); unprobe(); rtw_xnu_run(false); });
 }
 
 int Rtw89Backend::start()
@@ -679,6 +748,7 @@ int Rtw89Backend::start()
 	IOLockLock(evLock);
 	events = 0;
 	req = REQ_NONE;
+	dropSecret();
 	IOLockUnlock(evLock);
 	uint64_t t0 = nowMs();
 	bool again = probed;
@@ -696,7 +766,7 @@ int Rtw89Backend::start()
 		r = rtw_sta_start(userMacSet ? userMac : nullptr);
 		if (r && again && !asleep) {
 			/* the card may have been without power, or its firmware dead: from the beginning, once */
-			LOG("the Realtek card did not start (%d): once more from its reset", r);
+			LOG("the card did not start (%d): once more from its reset", r);
 			unprobe();
 			r = probe();
 			if (!r)
@@ -704,7 +774,7 @@ int Rtw89Backend::start()
 		}
 	}
 	if (r) {
-		LOG("the Realtek card did not start (%d)", r);
+		LOG("the card did not start (%d)", r);
 		unprobe();
 		rtw_xnu_run(false);
 		return wifiErr(r) == kWiFiErrTimeout ? kWiFiErrTimeout : kWiFiErrIO;
@@ -714,7 +784,9 @@ int Rtw89Backend::start()
 	dropTx();
 	struct rtw_xnu_counts c;
 	rtw_xnu_counts(&c);
-	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
+	WiFiCapabilities who;			/* asked for, not fwName: the other chips on this code have files of their own, or none */
+	getCapabilities(&who);
+	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", strcmp(who.firmware, "none") ? who.firmware : who.chip, nowMs() - t0,
 	    c.msi ? "MSI" : "no MSI", c.irqs, c.polled);
 	up = true;
 	return kWiFiOK;
@@ -757,7 +829,7 @@ void Rtw89Backend::getCapabilities(WiFiCapabilities *c) const
 	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
 	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
 	c->maxScanSSIDs = 1;
-	strlcpy(c->chip, "Realtek RTL8852CE Wi-Fi 6E", sizeof c->chip);
+	strlcpy(c->chip, card->chip, sizeof c->chip);
 	strlcpy(c->firmware, fwName, sizeof c->firmware);
 }
 
@@ -776,12 +848,27 @@ int Rtw89Backend::restartIfNeeded()
 	return wifiErr(r);
 }
 
+/* the driver measured wrong answers of the card, and right ones since: is it time for its new start? */
+bool Rtw89Backend::rightAgain()
+{
+	if (!rtw_sta_start_anew() || !deaf.restartRight(nowMs()))
+		return false;
+	LOG("the card answered wrongly for a time and is right again: it starts anew (%u)", deaf.rights);
+	return true;
+}
+
 /* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
  * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
 uint32_t Rtw89Backend::waitScan(uint32_t mask, uint32_t ms)
 {
 	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
-	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	uint32_t got = 0;
+	/* (a deaf card's scans take all of kScanMs, one after the other for a join: its new start does not wait for them) */
+	for (uint64_t end = nowMs() + ms; !got && nowMs() < end; ) {
+		got = waitEvents(mask | (keys ? EV_EAPOL : 0), 1000);
+		if (!got && rightAgain())
+			got = mask & EV_FW_ERROR;
+	}
 	if (!(got & EV_EAPOL))
 		return got;
 	if (!(got & mask)) {
@@ -823,6 +910,8 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		if (!got) {
 			LOG("the scan did not end");
 			waitEvents(EV_SCAN_DONE, 1000);
+			if (linkState == kLinkUp)
+				post(EV_BEACON_MISS);   /* is the card back on our channel? checkAp() asks the AP */
 		}
 	}
 	scanning = false;
@@ -838,6 +927,14 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		LOG("scan: %d networks, %d of them on 5 GHz, strongest %d dBm", seen, five, best);
 	else
 		LOG("scan: no network");
+	if (seen) {
+		for (int i = 0; i < kMaxScan; i++)
+			if (bss[i].valid && bss[i].seenAt >= t0)
+				deaf.heard(bss[i].r.channel, nowMs());
+	} else if (up && linkState != kLinkUp && !(got & (EV_FW_ERROR | EV_QUIT)) && deaf.nothing(q, t0, nowMs())) {
+		LOG("nothing heard any more where there were networks: the card starts anew (%u)", deaf.restarts);
+		post(EV_FW_ERROR);
+	}
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
@@ -868,6 +965,8 @@ void Rtw89Backend::setLink(uint32_t state, int reason)
 	if (linkState == state)
 		return;
 	linkState = state;
+	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	sayAt = state == kLinkUp ? nowMs() + 30000 : 0;
@@ -895,6 +994,15 @@ int Rtw89Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uin
 	memcpy(have.key, key, 16);
 	have.set = true;
 	return kWiFiOK;
+}
+
+/* a leave, another join or the end of the driver came while we ask */
+bool Rtw89Backend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
 }
 
 int Rtw89Backend::doJoin(const WiFiJoinParams &p)
@@ -977,10 +1085,10 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 
 	/* authentication: open system */
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		static const uint8_t open[6] = { 0, 0, 1, 0, 0, 0 };    /* algorithm 0, transaction 1, status 0 */
 		rtw_sta_tx_mgmt(0x00b0, open, sizeof open);
-		if (!(waitEvents(EV_AUTH, kAnswerMs) & EV_AUTH))
+		if (!(waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH))
 			continue;
 		IOLockLock(evLock);
 		uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
@@ -993,6 +1101,11 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 			return kWiFiErrAuth;
 		}
 		ok = true;
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("authentication timed out");
@@ -1011,9 +1124,9 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		return wifiErr(n);
 	}
 	ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		rtw_sta_tx_mgmt(0x0000, body, (size_t)n);
-		if (!(waitEvents(EV_ASSOC, kAnswerMs) & EV_ASSOC))
+		if (!(waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC))
 			continue;
 		uint8_t ies[sizeof mgmtFrame];
 		IOLockLock(evLock);
@@ -1029,6 +1142,11 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		}
 		ok = true;
 		r = rtw_sta_associated(aid, ies, iesLen);
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");
@@ -1340,7 +1458,7 @@ void Rtw89Backend::ctlLoop()
 		__sync_synchronize();
 		if ((got & EV_WOKE) && !up) {
 			ctlBusy = false;
-			client->wifiFatalError(kWiFiErrIO);
+			client->wifiFatalError(kWiFiErrSlept);
 			continue;
 		}
 		if (!up) {
@@ -1361,6 +1479,12 @@ void Rtw89Backend::ctlLoop()
 				    s.rx_dropped, s.rx_replayed, s.beacons);
 			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
+			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
+				LOG("every frame from the access point counts as sent before: the link is made anew");
+				doDisconnect(1 /* unspecified */, true);
+			}
+			if (!(got & EV_FW_ERROR) && rightAgain())
+				got |= EV_FW_ERROR;
 		}
 		if (got & EV_FW_ERROR) {
 			fatal();
@@ -1395,6 +1519,7 @@ void Rtw89Backend::ctlLoop()
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
 		WiFiJoinParams jp = joinReq;
+		dropSecret();
 		uint8_t jpIEs[sizeof joinIEs];
 		if (jp.extraIEs) {
 			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
@@ -1412,6 +1537,8 @@ void Rtw89Backend::ctlLoop()
 				setLink(kLinkDown, e);
 			else if (e)
 				client->wifiLinkChanged(kLinkDown, e);
+			if (e)
+				anxWipe(&wpa, sizeof wpa);
 			break;
 		}
 		case REQ_DISCONNECT:
@@ -1420,6 +1547,7 @@ void Rtw89Backend::ctlLoop()
 		default:
 			break;
 		}
+		anxWipe(&jp, sizeof jp);
 		ctlBusy = false;
 	}
 }
@@ -1540,20 +1668,20 @@ anxwifi::WiFiBackend *anxwifi_rtw89_create(IOService *, void *pciv, anxwifi::WiF
 	if (!pci || pci->configRead16(kIOPCIConfigVendorID) != 0x10ec)
 		return nullptr;
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
-	if (dev != 0xc852) {
-		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE only)\n", dev);
+	const struct rtw89_card *card = rtw89_card_find(dev);
+	if (!card) {
+		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE and RTL8852AE only)\n", dev);
 		return nullptr;
 	}
 	rtw_xnu_reserve();
 	const uint8_t *fw;
 	size_t fwLen;
-	if (rtw_os_firmware("rtw89/rtw8852c_fw-2.bin", &fw, &fwLen)) {
-		static const char *const files[] = { "rtw8852c_fw-2.bin" };
-		anx_fw_need(files, 1);          /* the front end waits for it (anxFwAwait) and starts the card again */
+	if (rtw_os_firmware(card->firmware, &fw, &fwLen)) {
+		anx_fw_need(&card->firmware, 1);          /* the front end waits for it (anxFwAwait) and starts the card again */
 		IOLog("AnathemaWiFi: no Realtek firmware for 10ec:%04x in this build, nor read from the disk yet\n", dev);
 		return nullptr;
 	}
-	Rtw89Backend *b = new Rtw89Backend(pci, client);
+	Rtw89Backend *b = new Rtw89Backend(pci, client, card);
 	if (b && !b->attach()) {
 		delete b;
 		b = nullptr;

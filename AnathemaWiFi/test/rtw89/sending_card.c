@@ -50,18 +50,33 @@ static void changed(void)
 }
 
 static unsigned dice(void) { static unsigned x = 1; return (x = x * 1103515245 + 12345) >> 16; }
+unsigned card_asked, card_answers;		/* questions to the access point; the one it answers, 0: none */
+static bool answer;
+void (*card_on_mgmt)(void);			/* a question went out: called without the lock */
+void (*card_answer)(const uint8_t *f, unsigned len);	/* what the access point says to it */
+void card_pull(bool out) { rtw_os_lock(); S.dead = out; rtw_os_unlock(); }
+static bool asked;
 /* up to N frames go out, or are thrown away unsent */
 static void out(unsigned n, bool sent)
 {
-	if (sent && !(regs[R_AX_CTN_DRV_TXEN / 4] & B_AX_CTN_TXEN_ALL_MASK_V1))
+	if (sent && !(regs[TXEN / 4] & TXEN_ALL))
 		return;							/* it was told to send nothing */
 	for (; n && from != to; n--, from++) {
 		struct sk_buff *s = has[from % ARRAY_SIZE(has)].s;
 		bool enc = has[from % ARRAY_SIZE(has)].enc;
 		const struct ieee80211_hdr *h = (const void *)s->data;
 		unsigned at = ieee80211_is_data_qos(h->frame_control) ? 26 : 24;
+		if (IV && enc && ieee80211_is_data(h->frame_control)) {		/* without its header nobody can decrypt it */
+			card_seen.clear += s->data[at + 3] != 0x20 || s->data[at + 2];
+			at += IV;
+		}
 		if (sent && (h->frame_control & 0xfc) == 0xc0)
 			card_seen.bye++;
+		if (sent && (h->frame_control & 0xfc) == 0x40) {
+			asked = true;
+			if (++card_asked == card_answers)
+				answer = true;
+		}
 		if (sent && ieee80211_is_data(h->frame_control)) {
 			if (s->len > at + 8 && s->data[at + 6] == 0x88 && s->data[at + 7] == 0x8e) {
 				card_seen.eapol++;
@@ -101,7 +116,17 @@ void card_time(unsigned n)
 		out(n, true);
 	if (change.left && !--change.left)
 		changed();
+	bool say = answer, tell = asked;
+	answer = asked = false;
 	rtw_os_unlock();
+	if (tell && card_on_mgmt)
+		card_on_mgmt();
+	if (say && card_answer) {
+		u8 f[24 + 12 + sizeof ies80] = { 0x50 };		/* a probe response, to us, from the access point */
+		memcpy(f + 4, "\x00\xe0\x4c\x12\x34\x56", 6); memcpy(f + 10, ap, 6); memcpy(f + 16, ap, 6);
+		memcpy(f + 36, ies80, sizeof ies80);
+		card_answer(f, sizeof f);
+	}
 }
 /* N commands that have nothing to do with keys: a real driver sends some ten a second */
 void card_commands(unsigned n) { rtw_os_lock(); dev->fw.h2c_seq += n; rtw_os_unlock(); }
@@ -112,7 +137,7 @@ void card_second(void) { rtw_sta_poll(); }
 bool card_given_up(void) { return S.dead; }
 unsigned card_limit(unsigned set) { return set ? S.meter.limit = set : S.meter.limit; }
 /* power off and on */
-void card_anew(void) { rtw_os_lock(); out(~0u, false); back(); card_stuck = card_lose = card_dumb = 0; regs[R_AX_CTN_DRV_TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
+void card_anew(void) { rtw_os_lock(); out(~0u, false); back(); card_stuck = card_lose = card_dumb = 0; regs[TXEN / 4] = ~0u; S.dead = false; rtw_os_unlock(); }
 
 int card_begin(void)
 {

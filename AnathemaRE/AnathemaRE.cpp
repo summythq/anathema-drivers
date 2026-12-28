@@ -14,7 +14,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include "../shared/pci_quiet.h"
+#include "../shared/pci_again.h"
+#include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
+#include "../shared/pci_d3.h"
+#include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -41,6 +45,14 @@ class AnathemaRE : public IOEthernetController {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
+        if (provider == pci && provider->isOpen(this)) provider->close(this);
+        return IOEthernetController::didTerminate(provider, options, defer);
+    }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
+    }
     void free() override;
 
     bool createWorkLoop() override;
@@ -53,7 +65,8 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
-    bool asleep;
+    bool asleep, sleepsD3, attached;    /* attached: the chip is set up and stop() has not begun */
+    IOReturn sleepGated(void *stopping, void *, void *, void *);
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -80,6 +93,9 @@ public:
 private:
     struct rl_softc sc;
     IOPCIDevice *pci;
+    AnaPCIBack back;
+    AnaRxWatch rxWatch;
+    uint8_t bar;                        /* the one with the registers */
     IOMemoryMap *map;
 
     IOWorkLoop *workLoop;
@@ -105,6 +121,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     void updateLink();
     void updateStats();
     bool interruptFilter(IOFilterInterruptEventSource *src);
@@ -208,6 +225,7 @@ bool AnathemaRE::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaRE::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -306,7 +324,7 @@ bool AnathemaRE::lostInterrupt(bool confirm) {
 /* A chip that stands still: one line with what it says of itself, then start it anew, and the output queue too */
 void AnathemaRE::resetChip(const char *why) {
     unsigned int c = sc.rl_txq_considx;
-    LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
+    if (!sc.sc_card.pause) LOG("%s: chip reset; tx prod %u cons %u (cmdstat %08x), %u since the doorbell%s, rx at %u (cmdstat %08x), isr %04x "
         "imr %04x cmd %02x poll %02x txcfg %08x rxcfg %08x timer %08x/%08x phy %02x", why, sc.rl_txq_prodidx, c,
         OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked, kickPending ? " (pending)" : "",
         sc.rl_rx_considx, OSSwapLittleToHostInt32(sc.rl_rx_list[sc.rl_rx_considx].rl_cmdstat), CSR_READ_2(&sc, RL_ISR),
@@ -315,7 +333,7 @@ void AnathemaRE::resetChip(const char *why) {
         CSR_READ_1(&sc, RL_GMEDIASTAT));
     sc.sc_resets++;
     if (stats) stats->outputErrors++;
-    re_init(&sc);
+    re_fault(&sc);
     txUnkicked = 0;
     rxStuckTicks = 0;
     updateLink();   /* the link is being negotiated again: say so, even if it is back before the next tick */
@@ -332,6 +350,20 @@ void AnathemaRE::publishState() {
 
 void AnathemaRE::tick(IOTimerEventSource *src) {
     if (!enabled) return;
+    if (asleep && sleepsD3) { src->setTimeoutMS(1000); return; }     /* in D3 it answers nothing */
+    if (anaPCIBack(&back, pci, bar, sc.sc_running)) LOG("the card lost its power, its settings are back");
+    if (int r = re_recover(&sc)) {
+        if (r < 0) LOG("the card %s, trying again now and then", re_gone(&sc) ? "no longer answers" : "cannot be set up");
+        else if (r == 1) LOG("the card works again");
+        txUnkicked = 0;
+        irqRecheck = false;
+        txDone();
+    }
+    if (!sc.sc_running) {     /* nothing to serve, no register to ask */
+        updateLink();
+        src->setTimeoutMS(1000);
+        return;
+    }
     bool polling = irqLossy >= kLossyMax;
     if (lostInterrupt(!polling)) {
         if (!polling) {
@@ -357,6 +389,11 @@ void AnathemaRE::tick(IOTimerEventSource *src) {
     re_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls re_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) resetChip("nothing sent for 5 s");
+    if (int look = anaRxLook(&rxWatch, sc.rl_rx_considx, sc.rl_rx_desc_cnt,
+            [this](uint32_t i) { return ((volatile struct rl_desc *)sc.rl_rx_list)[i].rl_cmdstat & OSSwapHostToLittleInt32(RL_RDESC_STAT_OWN); })) {
+        if (look == kRxServe) serve();
+        else resetChip("receiving stands still");
+    }
     updateLink();
     updateStats();
     /* the receiver has no timer in re(4): it stands still when the chip counts frames it had no place for, second after
@@ -392,11 +429,13 @@ bool AnathemaRE::start(IOService *provider) {
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
-    pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     pci->setBusMasterEnable(false);     /* on in re_init, once the chip has our ring addresses */
+    anaKeepBack(pci);
     pci->setMemoryEnable(true);
     /* re(4): the 64-bit memory BAR at 0x18 first, else the 32-bit one at 0x14 */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    bar = map ? kIOPCIConfigBaseAddress2 : kIOPCIConfigBaseAddress1;
     if (!map) map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
     if (!map) { LOG("cannot map the register BAR"); goto fail; }
 
@@ -441,6 +480,7 @@ bool AnathemaRE::start(IOService *provider) {
          * The chip's first reset comes BEFORE its interrupt: macOS 27.3 switches bus mastering on by itself while a driver
          * registers a message interrupt, and a chip that still has the last owner's ring addresses reads and writes there.
          */
+        if (re_gone(&sc)) { LOG("the card does not answer"); goto fail; }
         if (re_attach(&sc) != 0) goto fail;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::interrupt),
@@ -482,8 +522,10 @@ bool AnathemaRE::start(IOService *provider) {
         setCurrentMedium(mediumAuto);
     }
 
+    attached = true;
     queue = getOutputQueue();
-    if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
+    if (!attachInterface((IONetworkInterface **)&netif, false)) { attached = false; LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
     registerService();
@@ -497,6 +539,8 @@ fail:
 }
 
 void AnathemaRE::stop(IOService *provider) {
+    if (workLoop)   /* no sleepGated beside or after this */
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaRE::sleepGated), this, this);
     if (netif) {
         detachInterface(netif, true);
         netif->release();
@@ -511,6 +555,7 @@ void AnathemaRE::stop(IOService *provider) {
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaRE");
     if (pci) pci->close(this);
     super::stop(provider);
 }
@@ -624,7 +669,8 @@ UInt32 AnathemaRE::outputPacket(mbuf_t m, void *) {
 
 /*
  * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
- * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
+ * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again. Without S3 the chip
+ * keeps its power and goes to D3 (shared/pci_d3.h).
  */
 IOReturn AnathemaRE::registerWithPolicyMaker(IOService *policyMaker) {
     static IOPMPowerState states[2] = {
@@ -634,7 +680,18 @@ IOReturn AnathemaRE::registerWithPolicyMaker(IOService *policyMaker) {
     return policyMaker->registerPowerDriver(this, states, 2);
 }
 
+/* before D3: the chip stopped, also if the family left the interface up, and the PHY off, which would go on holding a link */
+IOReturn AnathemaRE::sleepGated(void *stopping, void *, void *, void *) {
+    if (stopping) attached = false;
+    if (!attached) return kIOReturnSuccess;
+    if (enabled) re_stop(&sc);      /* set up again by re_recover */
+    re_phy_off(&sc);
+    return kIOReturnSuccess;
+}
+
 IOReturn AnathemaRE::setPowerState(unsigned long state, IOService *) {
+    if (!state && !asleep && sleepsD3 && workLoop && attached)
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaRE::sleepGated), this);
     if (state && asleep) {
         pci->setMemoryEnable(true);
         LOG("awake");
@@ -642,6 +699,7 @@ IOReturn AnathemaRE::setPowerState(unsigned long state, IOService *) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
     asleep = state == 0;
+    anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     return IOPMAckImplied;
 }
 
@@ -652,7 +710,7 @@ IOReturn AnathemaRE::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaRE::setHardwareAddress(const IOEthernetAddress *addr) {
     memcpy(sc.sc_enaddr, addr->bytes, ETHER_ADDR_LEN);
-    if (enabled) {
+    if (enabled && !(asleep && sleepsD3)) {
         re_init(&sc);   /* writes IDR0-5 with the config registers unlocked */
         updateLink();
         txDone();       /* the old ring's frames are gone, and with them the interrupt a stalled queue waits for */
@@ -696,7 +754,8 @@ IOReturn AnathemaRE::selectMedium(const IONetworkMedium *medium) {
         sc.mii_media_sel_fdx = medium == medium1000 || medium == medium100f || medium == medium10f;
     }
     setSelectedMedium(medium);
-    if (enabled) {
+    if (enabled && !(asleep && sleepsD3)) {
+        re_begin(&sc, 500);
         rgephy_service(&sc, MII_MEDIACHG);
         updateLink();
     }

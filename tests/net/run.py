@@ -3,7 +3,7 @@
 """Our network drivers on QEMU's chip models, on the host: no macOS, no guest. See harness.cpp.
 usage: run.py [-t TREE] [-q QEMU] [--trace DIR] [--mutate] [MODEL...]        TREE: a folder with AnathemaEM, shared, ... (default: this one)
 QEMU without our models (hw/net) knows only e1000, e1000e and igb; the others are skipped then."""
-import argparse, concurrent.futures as cf, os, re, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
@@ -11,13 +11,14 @@ HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
 MODELS = {
     "e1000e": ("EM", "", "e1000"), "i219": ("EM", "", "i219"), "i219-flush": ("EM", "device-id=0x156f,x-flush-required=on", "i219"), "i219-lpt": ("EM", "device-id=0x153a", "e1000"),
     "igb": ("EM", "", "igb"), "i210": ("EM", "", "igb"),
-    "e1000": ("GbE", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
+    "e1000": ("GbE", "", "e1000"), "e1000-em": ("EM", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
     "igc": ("IGC", "", "igc"), "x520": ("IX", "", "ix"), "x550": ("IX", "", "ix"),
     "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
     "rtl8168": ("RE", "", "re"), "rtl8125": ("RGE", "", "rge"), "rtl8126": ("RGE", "", "rge"), "ar8171": ("ALC", "", "alc"),
+    "vmxnet3": ("VMX", "", "vmx"), "vmxnet3-tap": ("VMX", "", "vmx"),   # -tap: on a tap device in a network namespace of our own, so that QEMU offers large receive and checked sums
 }
 FORWARD = """IOKit/IOLib.h IOKit/IOWorkLoop.h IOKit/IOTimerEventSource.h IOKit/IOFilterInterruptEventSource.h IOKit/IOInterruptEventSource.h
-IOKit/IOBufferMemoryDescriptor.h IOKit/IODMACommand.h IOKit/IOMessage.h IOKit/IOMapper.h IOKit/IODeviceMemory.h IOKit/IOService.h IOKit/IOTypes.h IOKit/pci/IOPCIDevice.h IOKit/network/IOEthernetController.h
+IOKit/IOBufferMemoryDescriptor.h IOKit/IODMACommand.h IOKit/IOMessage.h IOKit/IOMapper.h IOKit/IODeviceMemory.h IOKit/IOService.h IOKit/IOPlatformExpert.h IOKit/IOTypes.h IOKit/pci/IOPCIDevice.h IOKit/network/IOEthernetController.h
 IOKit/network/IOEthernetInterface.h IOKit/network/IOEthernetStats.h IOKit/network/IOGatedOutputQueue.h IOKit/network/IOBasicOutputQueue.h
 IOKit/network/IONetworkMedium.h IOKit/network/IONetworkStats.h IOKit/network/IONetworkData.h IOKit/network/IOPacketQueue.h sys/systm.h net/kpi_interface.h net/ethernet.h sys/kpi_mbuf.h libkern/libkern.h
 libkern/OSByteOrder.h libkern/OSAtomic.h machine/endian.h sys/errno.h kern/clock.h mach/mach_time.h libkern/c++/OSString.h libkern/c++/OSNumber.h pexpert/pexpert.h""".split()
@@ -35,26 +36,37 @@ def build(tree, drv, tmp, edits=()):
     k = d / f"Anathema{drv}"; src = [k / f"Anathema{drv}.cpp"]
     if drv in SUB: src += sorted((k / SUB[drv]).glob("*.c")) + sorted((k).glob("ix_glue.c"))
     else: src += [k / s for s in SHARED.get(drv) or []]
-    objs = []; flags = ["-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
+    objs = []; san = ["-fsanitize=address,bounds,shift-exponent,integer-divide-by-zero", "-fno-sanitize-recover=all"] if os.getenv("SAN") else []
+    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
     for s in src + [HERE / "harness.cpp"]:
         o = tmp / (s.name + ".o"); c = s.suffix == ".c"
         r = subprocess.run([os.getenv("CC", "clang") if c else os.getenv("CXX", "clang++"), *([] if c else ["-std=gnu++17", "-fpermissive"]), *flags, "-c", s, "-o", o], capture_output=True, text=True)
         if r.returncode: raise SystemExit(f"{drv}: {s.name} does not compile\n" + "\n".join(re.sub(r"^/.*/src/", "", l) for l in r.stderr.splitlines() if "error:" in l) + "\n"[:3000])
         objs.append(o)
-    subprocess.run([os.getenv("CXX", "clang++"), *objs, "-o", tmp / "t"], check=True)
+    subprocess.run([os.getenv("CXX", "clang++"), *objs, *san, "-rdynamic", "-o", tmp / "t"], check=True)
     return tmp / "t"
+
+
+os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0")   # the fake media dictionary keeps none
 
 
 def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
     drv, props, row = MODELS[model]; n = tmp / "n"; n.mkdir(exist_ok=True); ram = n / "ram"
     with open(ram, "wb") as f: f.truncate(256 << 20)
-    dev = f"{model.split('-')[0]},netdev=n0,addr=04.0,mac=52:54:00:12:34:56,romfile=" + ("," + props if props else "")
-    q = subprocess.Popen([qemu, "-L", "/usr/share/qemu", "-machine", "q35,accel=qtest,memory-backend=m", "-nodefaults", "-display", "none", "-m", "256",
+    dev = f"{model.split('-')[0]},netdev=n0,addr=04.0,id=dut,mac=52:54:00:12:34:56,romfile=" + ("," + props if props else "")
+    tap = model.endswith("-tap");
+    netdev = "tap,id=n0,ifname=t0,script=no,downscript=no,vnet_hdr=on" if tap else f"dgram,id=n0,local.type=unix,local.path={n}/qemu,remote.type=unix,remote.path={n}/us"
+    q = subprocess.Popen(["unshare", "-rn", "sh", "-c", 'ip tuntap add t0 mode tap vnet_hdr && echo 1 > /proc/sys/net/ipv6/conf/t0/disable_ipv6 && ip link set t0 mtu 9000 up && exec "$@"', "sh"] * tap + [qemu, "-L", "/usr/share/qemu", "-machine", "q35,accel=qtest,memory-backend=m", "-nodefaults", "-display", "none", "-m", "256",
         "-object", f"memory-backend-file,id=m,size=256M,mem-path={ram},share=on", "-qtest", f"unix:{n}/qt,server=on,wait=off", "-qtest-log", "none", "-qmp", f"unix:{n}/qmp,server=on,wait=off",
-        "-netdev", f"dgram,id=n0,local.type=unix,local.path={n}/qemu,remote.type=unix,remote.path={n}/us", "-device", dev], stderr=open(n / "err", "w"))
+        "-netdev", netdev, "-device", dev], stderr=open(n / "err", "w"))
     try:
-        r = subprocess.run([exe, row, n / "qt", n / "qmp", n, ram, *args], stdout=subprocess.PIPE, text=True, errors="replace", timeout=limit)
-        return r.returncode, r.stdout + ("" if r.stdout else (n / "err").read_text()[:400])
+        if tap:   # QEMU keeps the process number: unshare and sh only exec
+            for _ in range(100):
+                if (n / "qt").exists(): break
+                time.sleep(0.1)
+        r = subprocess.run((["nsenter", "-t", str(q.pid), "-U", "-n", "--preserve-credentials", "env", "TAP=1"] if tap else []) + [exe, row, n / "qt", n / "qmp", n, ram, *args], stdout=subprocess.PIPE, text=True, errors="replace", timeout=limit)
+        if r.returncode < 0: r.stdout += f"FAIL  ended by signal {-r.returncode}\n"
+        return r.returncode, r.stdout + ("" if r.stdout and "QEMU went away" not in r.stdout else (n / "err").read_text()[-400:])
     except subprocess.TimeoutExpired as e: return 99, (e.stdout or b"").decode(errors="replace") + "FAIL  no end\n"
     finally: q.kill(); q.wait(); ram.unlink(); shutil.rmtree(n)
 
@@ -64,12 +76,11 @@ def main():
     a.add_argument("--trace", type=Path); a.add_argument("--build", action="store_true", help="compile only"); a.add_argument("--mutate", action="store_true"); a.add_argument("-s", default="", help="scenarios, comma separated"); a.add_argument("-j", type=int, default=3); a.add_argument("models", nargs="*"); o = a.parse_args()
     known = subprocess.run([o.q, "-L", "/usr/share/qemu", "-device", "help"], capture_output=True, text=True).stdout
     models = [m for m in o.models or MODELS if f'"{m.split("-")[0]}"' in known or print(f"{m}: this QEMU has no such model, skipped")]
-    old = {d for d, _, _ in MODELS.values() if "pci_quiet.h" not in (o.t / f"Anathema{d}/Anathema{d}.cpp").read_text()}
-    if not o.models and old: print("not converted to shared/pci_quiet.h, skipped:", *sorted(old)); models = [m for m in models if MODELS[m][0] not in old]
     jobs = [(m, None, ()) for m in models]
     if o.mutate:
         import mutants
-        jobs = [(m, name, e) for m in models for name, e in mutants.of(MODELS[m][0], o.t)]
+        jobs = [(m, name, e) for m in models for name, e in mutants.of(MODELS[m][0], o.t)
+                if (m, name) != ("e1000", "left on after the interrupt")]   # no message interrupts there: macOS switches nothing on
     def one(j):
         m, name, edits = j
         with tempfile.TemporaryDirectory(dir=os.getenv("TMPDIR")) as t:

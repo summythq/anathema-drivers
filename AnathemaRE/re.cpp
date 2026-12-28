@@ -71,7 +71,6 @@ struct re_fifo {
 	const struct re_eri *eri;	/* when to fetch and to store, levels for pause frames */
 };
 
-#define DELAY(us)	IODelay(us)
 #define htole32(x)	OSSwapHostToLittleInt32(x)
 #define letoh32(x)	OSSwapLittleToHostInt32(x)
 #define swap32(x)	OSSwapInt32(x)
@@ -270,8 +269,10 @@ re_gmii_readreg(struct rl_softc *sc, int phy, int reg)
 
 	if (reg == RL_GMEDIASTAT) {
 		rval = CSR_READ_1(sc, RL_GMEDIASTAT);
-		return (rval);
+		return (rval == 0xff ? 0 : rval);	/* a card that is gone has no link */
 	}
+	if (sc->sc_waitfails >= RE_DEAD_WAITS)
+		return (0);
 
 	CSR_WRITE_4(sc, RL_PHYAR, reg << 16);
 
@@ -283,7 +284,8 @@ re_gmii_readreg(struct rl_softc *sc, int phy, int reg)
 	}
 
 	if (i == RL_PHY_TIMEOUT) {
-		RE_LOG(sc, "PHY read failed");
+		if (sc->sc_waitfails++ == 0 && !sc->sc_goneSaid)
+			RE_LOG(sc, "PHY read failed");
 		return (0);
 	}
 
@@ -298,6 +300,8 @@ re_gmii_writereg(struct rl_softc *sc, int phy, int reg, int data)
 	u_int32_t	rval;
 	int		i;
 
+	if (sc->sc_waitfails >= RE_DEAD_WAITS)
+		return;
 	CSR_WRITE_4(sc, RL_PHYAR, (reg << 16) |
 	    (data & RL_PHYAR_PHYDATA) | RL_PHYAR_BUSY);
 
@@ -308,7 +312,7 @@ re_gmii_writereg(struct rl_softc *sc, int phy, int reg, int data)
 		DELAY(25);
 	}
 
-	if (i == RL_PHY_TIMEOUT)
+	if (i == RL_PHY_TIMEOUT && sc->sc_waitfails++ == 0 && !sc->sc_goneSaid)
 		RE_LOG(sc, "PHY write failed");
 
 	DELAY(20);
@@ -401,6 +405,24 @@ re_iff(struct rl_softc *sc)
 	CSR_WRITE_4(sc, RL_RXCFG, rxfilt);
 }
 
+/* the card no longer answers: every register reads as ones; or it answers for no chip we know (all zeros, after a loss of
+ * power or behind a sick bridge): changing single bits of such registers would write the nonsense back. Read twice, so that
+ * one bad read does not stop a card that works. */
+int
+re_gone(struct rl_softc *sc)
+{
+	uint32_t v = 0;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		v = CSR_READ_4(sc, RL_TXCFG);
+		if (v != 0xffffffff && (!sc->sc_hwrev ||
+		    (v & RL_TXCFG_HWREV) == sc->sc_hwrev))
+			return (0);
+	}
+	return (1);
+}
+
 void
 re_reset(struct rl_softc *sc)
 {
@@ -413,7 +435,7 @@ re_reset(struct rl_softc *sc)
 		if (!(CSR_READ_1(sc, RL_COMMAND) & RL_CMD_RESET))
 			break;
 	}
-	if (i == RL_TIMEOUT)
+	if (i == RL_TIMEOUT && !re_gone(sc) && !sc->sc_goneSaid)
 		RE_LOG(sc, "reset never completed!");
 
 	if (sc->rl_flags & RL_FLAG_MACRESET)
@@ -677,6 +699,7 @@ re_attach(struct rl_softc *sc)
 	 * Reset the adapter, then our (empty) rings in place of whatever addresses the last owner left: from here on it does
 	 * no harm if somebody else lets the chip transfer (macOS does while the interrupt is registered).
 	 */
+	re_begin(sc, 1000);
 	re_reset(sc);
 	re_load_rings(sc);
 
@@ -1085,8 +1108,15 @@ re_txeof(struct rl_softc *sc)
 void
 re_tick(struct rl_softc *sc)
 {
+	re_begin(sc, 500);
+	if (sc->sc_waitfails == sc->sc_waitseen)
+		sc->sc_waitfails = 0;
+	sc->sc_waitseen = sc->sc_waitfails;
 	rgephy_service(sc, MII_TICK);
 
+	if (sc->sc_idleintrs > RE_IDLE_INTRS && sc->sc_running)
+		CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
+	sc->sc_idleintrs = 0;
 	if ((sc->rl_flags & RL_FLAG_LINK) == 0)
 		re_miibus_statchg(sc);
 }
@@ -1128,9 +1158,10 @@ re_intr(struct rl_softc *sc)
 
 		if (status & RL_ISR_SYSTEM_ERR) {
 			sc->sc_resets++;
-			RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
+			if (!sc->sc_card.pause)
+				RE_LOG(sc, "system error, isr %04x cmd %02x txcfg %08x: chip reset",
 			    status, CSR_READ_1(sc, RL_COMMAND), CSR_READ_4(sc, RL_TXCFG));
-			re_init(sc);
+			re_fault(sc);
 			/* an output queue that waited for the old ring goes on */
 			sc->sc_txdone(sc->sc_ctx);
 			claimed = 1;
@@ -1165,6 +1196,12 @@ re_intr(struct rl_softc *sc)
 		}
 	}
 
+	if (!sc->sc_running)
+		return (claimed);
+	if (tx | rx)
+		sc->sc_idleintrs = 0;
+	else if (++sc->sc_idleintrs > RE_IDLE_INTRS)
+		return (claimed);	/* a status bit that never clears: re_tick turns them on again */
 	CSR_WRITE_2(sc, RL_IMR, sc->rl_intrs);
 
 	return (claimed);
@@ -1339,6 +1376,50 @@ re_tx_free(struct rl_softc *sc)
 	return (free);
 }
 
+/*
+ * The PHY off for sleep without wake-on-LAN, and on again, as Realtek's BSD
+ * driver does it (re_phy_power_down, re_phy_power_up).  Nothing is stored in
+ * the chip for good.  RL_PMCH is written only from a value that came twice.
+ */
+static int
+re_pmch(struct rl_softc *sc, uint8_t *val)
+{
+	*val = CSR_READ_1(sc, RL_PMCH);
+	return (!re_gone(sc) && CSR_READ_1(sc, RL_PMCH) == *val);
+}
+
+void
+re_phy_off(struct rl_softc *sc)
+{
+	uint8_t val;
+
+	/* their management firmware may be using the link */
+	if (sc->sc_hwrev == RL_HWREV_8168DP || sc->sc_hwrev == RL_HWREV_8168EP ||
+	    sc->sc_hwrev == RL_HWREV_8168FP)
+		return;
+	if (!re_begin(sc, 100))
+		return;
+	sc->sc_phyoff = 1;
+	re_gmii_writereg(sc, 1, 0x1f, 0);
+	re_gmii_writereg(sc, 1, MII_BMCR, BMCR_AUTOEN | BMCR_PDOWN);
+	if ((sc->rl_flags & RL_FLAG_PHYWAKE_PM) && re_pmch(sc, &val))
+		CSR_WRITE_1(sc, RL_PMCH, val & ~0x80);
+}
+
+static void
+re_phy_on(struct rl_softc *sc)
+{
+	uint8_t val;
+
+	if ((sc->rl_flags & RL_FLAG_PHYWAKE_PM) && re_pmch(sc, &val))
+		CSR_WRITE_1(sc, RL_PMCH, val | 0x80);
+	re_gmii_writereg(sc, 1, 0x1f, 0);
+	if (sc->rl_flags & RL_FLAG_PHYWAKE)
+		re_gmii_writereg(sc, 1, 0x0e, 0);
+	re_gmii_writereg(sc, 1, MII_BMCR, BMCR_AUTOEN);
+	sc->sc_phyoff = 0;
+}
+
 int
 re_init(struct rl_softc *sc)
 {
@@ -1352,7 +1433,13 @@ re_init(struct rl_softc *sc)
 	/*
 	 * Cancel pending I/O and free all RX/TX buffers.
 	 */
+	sc->sc_waitfails = 0;
 	re_stop(sc);
+	if (!re_begin(sc, 1500))
+		return (-1);
+
+	if (sc->sc_phyoff)
+		re_phy_on(sc);
 
 	/* Put controller into known state. */
 	re_reset(sc);
@@ -1402,6 +1489,13 @@ re_init(struct rl_softc *sc)
 	re_tx_list_init(sc);
 
 	re_load_rings(sc);
+	/* a card that takes no writes still has other addresses: it must not transfer */
+	if (CSR_READ_4(sc, RL_RXLIST_ADDR_LO) != RL_ADDR_LO(sc->rl_rx_list_pa) ||
+	    CSR_READ_4(sc, RL_RXLIST_ADDR_HI) != RL_ADDR_HI(sc->rl_rx_list_pa) ||
+	    CSR_READ_4(sc, RL_TXLIST_ADDR_LO) != RL_ADDR_LO(sc->rl_tx_list_pa) ||
+	    CSR_READ_4(sc, RL_TXLIST_ADDR_HI) != RL_ADDR_HI(sc->rl_tx_list_pa) ||
+	    !anaInTime(&sc->sc_card))
+		return (-1);
 
 	/*
 	 * Not before: until here the chip may still hold the ring addresses of whoever had it last (the firmware's network
@@ -1478,8 +1572,51 @@ re_init(struct rl_softc *sc)
 
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	rgephy_service(sc, MII_MEDIACHG);
+	if (sc->sc_waitfails >= RE_DEAD_WAITS || !anaInTime(&sc->sc_card)) {
+		re_stop(sc);
+		return (-1);
+	}
 
 	return (0);
+}
+
+/* The running chip reports a bus error or stands still: set it up again, at once the first time. If that did not help for
+ * a minute it stays off, and re_recover tries again after growing pauses. */
+void
+re_fault(struct rl_softc *sc)
+{
+	if (anaTrouble(&sc->sc_card))
+		re_init(sc);
+	else
+		re_stop(sc);
+}
+
+/* Once a second while the interface is on: notice a card that no longer answers, and set a stopped one up again. Returns 2
+ * when it runs again, 1 when it has for a minute after the log said it does not, -1 when the log should say that (once). */
+int
+re_recover(struct rl_softc *sc)
+{
+	int first;
+
+	if (sc->sc_running) {
+		/* no PHY access ends any more: the registers stand still */
+		if (!re_gone(sc) && sc->sc_waitfails < RE_DEAD_WAITS) {
+			anaFine(&sc->sc_card);
+			if (sc->sc_goneSaid && !sc->sc_card.pause) {
+				sc->sc_goneSaid = 0;
+				return (1);
+			}
+			return (0);
+		}
+		re_stop(sc);
+	} else if (!anaAgain(&sc->sc_card))
+		return (0);
+	else if (re_init(sc) == 0)
+		return (2);
+	anaFailed(&sc->sc_card);
+	first = !sc->sc_goneSaid;
+	sc->sc_goneSaid = 1;
+	return (first ? -1 : 0);
 }
 
 /*
@@ -1491,6 +1628,7 @@ re_stop(struct rl_softc *sc)
 {
 	int	i;
 
+	re_begin(sc, 500);
 	sc->sc_timer = 0;
 	sc->rl_flags &= ~RL_FLAG_LINK;
 	sc->rl_timerintr = 0;
@@ -1514,7 +1652,7 @@ re_stop(struct rl_softc *sc)
 				break;
 			DELAY(20);
 		}
-		if (i == 0)
+		if (i == 0 && !re_gone(sc) && !sc->sc_goneSaid)
 			RE_LOG(sc, "stopping TX poll timed out!");
 		CSR_WRITE_1(sc, RL_COMMAND, 0x00);
 	} else if (sc->rl_flags & RL_FLAG_CMDSTOP) {
@@ -1527,7 +1665,7 @@ re_stop(struct rl_softc *sc)
 					break;
 				DELAY(100);
 			}
-			if (i == 0)
+			if (i == 0 && !sc->sc_goneSaid)
 				RE_LOG(sc, "stopping TXQ timed out!");
 		}
 	} else

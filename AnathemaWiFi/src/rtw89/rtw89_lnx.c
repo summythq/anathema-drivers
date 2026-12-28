@@ -5,6 +5,11 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#endif
+#endif
 #include "rtw89_80211.h"
 #include "rtw89_sta.h"
 
@@ -139,7 +144,7 @@ void kfree(const void *p)
 		return;
 	m = (struct mem *)(uintptr_t)p - 1;
 	if (m->magic != MEM_MAGIC) {
-		rtw_os_log("rtw89: freeing %p, which isn't allocated\n", p);	/* leak it: better than a damaged heap */
+		rtw_os_log(RTW_LOG_NAME ": freeing %p, which isn't allocated\n", p);	/* leak it: better than a damaged heap */
 		return;
 	}
 	m->magic = 0;
@@ -236,7 +241,7 @@ static u8 *blk_new(size_t n, u64 *bus)
 	}
 	if (b.bus + n > 1ULL << 32) {
 		/* a descriptor could hold 36 bits, but everything here was promised to lie below 4 GB */
-		rtw_os_log("rtw89: DMA memory at %llx, out of reach\n", (unsigned long long)b.bus);
+		rtw_os_log(RTW_LOG_NAME ": DMA memory at %llx, out of reach\n", (unsigned long long)b.bus);
 		rtw_os_dma_free(b.handle);
 		return NULL;
 	}
@@ -279,7 +284,7 @@ static void blk_free(const void *p, bool keep)
 {
 	struct blk *b = blk_find(p);
 	if (!b || b->va != p) {
-		rtw_os_log("rtw89: %p isn't DMA memory\n", p);
+		rtw_os_log(RTW_LOG_NAME ": %p isn't DMA memory\n", p);
 		return;
 	}
 	if (keep && nspare < ARRAY_SIZE(spare))
@@ -364,6 +369,11 @@ struct sk_buff *dev_alloc_skb(unsigned int n)
 		s->os = (void *)(uintptr_t)c;
 	}
 	s->data = s->head + NET_SKB_PAD;
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+	__msan_allocated_memory(s->head, (size_t)(s->end - s->head));	/* host tests: what an older packet left in it isn't written by this one */
+#endif
+#endif
 	skb_out++;
 	return s;
 }
@@ -375,7 +385,7 @@ void kfree_skb(struct sk_buff *s)
 		return;
 	c = (uintptr_t)s->os;
 	if (!s->data) {
-		rtw_os_log("rtw89: packet %p freed twice\n", (void *)s);
+		rtw_os_log(RTW_LOG_NAME ": packet %p freed twice\n", (void *)s);
 		return;
 	}
 	s->data = NULL;
@@ -396,7 +406,7 @@ unsigned rtw_skb_outstanding(void) { return skb_out; }
 void rtw_skb_free_all(void)
 {
 	if (skb_out)
-		rtw_os_log("rtw89: %u packets were never freed\n", skb_out);
+		rtw_os_log(RTW_LOG_NAME ": %u packets were never freed\n", skb_out);
 	for (unsigned c = 0; c < CLS_OWN; c++)
 		while (cls_free[c]) {
 			struct sk_buff *s = cls_free[c];
@@ -415,7 +425,7 @@ void *skb_put(struct sk_buff *s, unsigned int n)
 	u8 *p = skb_tail_pointer(s);
 	if (n > skb_tailroom(s)) {
 		/* the caller writes there whatever comes back; end in the log and a panic, not in another packet's memory */
-		rtw_os_log("rtw89: %u bytes don't fit behind %u\n", n, s->len);
+		rtw_os_log(RTW_LOG_NAME ": %u bytes don't fit behind %u\n", n, s->len);
 		__builtin_trap();
 	}
 	s->len += n;
@@ -425,7 +435,7 @@ void *skb_put(struct sk_buff *s, unsigned int n)
 void *skb_push(struct sk_buff *s, unsigned int n)
 {
 	if (n > skb_headroom(s)) {
-		rtw_os_log("rtw89: %u bytes don't fit in front\n", n);
+		rtw_os_log(RTW_LOG_NAME ": %u bytes don't fit in front\n", n);
 		__builtin_trap();
 	}
 	s->data -= n;
@@ -474,11 +484,20 @@ void complete_all(struct completion *c)
 		(void)rtw_os_wait(chan, (end) && (end) - __now < NSEC_PER_SEC ? (end) - __now : NSEC_PER_SEC); } \
 	__ok; })
 
+#define STOOD_NS (NSEC_PER_SEC / 2)		/* so much too late is no ordinary delay */
 unsigned long wait_for_completion_timeout(struct completion *c, unsigned long ms)
 {
 	u64 now = rtw_os_now_ns(), end = ms > 1UL << 40 ? 0 : now + ms * NSEC_PER_MSEC + 1;
-	if (!WAIT(c, c->done, end))
-		return 0;
+	if (!WAIT(c, c->done, end)) {
+		/* The PC stood still over the end of the wait (a paused VM, a long hold of all processors). The answer may be in the card with
+		 * nobody to take it yet: once more, and only once */
+		now = rtw_os_now_ns();
+		if (now - end < STOOD_NS)
+			return 0;
+		end = now + ms * NSEC_PER_MSEC + 1;
+		if (!WAIT(c, c->done, end))
+			return 0;
+	}
 	if (c->done < UINT_MAX / 2)
 		c->done--;
 	now = rtw_os_now_ns();
@@ -494,7 +513,7 @@ void wiphy_lock(struct wiphy *w)
 {
 	(void)w;
 	if (wiphy_owner == rtw_os_self()) {
-		rtw_os_log("rtw89: wiphy lock taken twice\n");
+		rtw_os_log(RTW_LOG_NAME ": wiphy lock taken twice\n");
 		__builtin_trap();
 	}
 	(void)WAIT(&wiphy_chan, !wiphy_owner, 0ULL);
@@ -534,7 +553,7 @@ bool rtw_work_queue(struct work_struct *w, unsigned long ms, bool again)
 	if (was && !again)
 		return false;
 	if (!w->func) {
-		rtw_os_log("rtw89: a work without a function\n");
+		rtw_os_log(RTW_LOG_NAME ": a work without a function\n");
 		return false;
 	}
 	w->due = rtw_os_now_ns() + (u64)ms * NSEC_PER_MSEC;
@@ -766,8 +785,9 @@ int rtw_lnx_interrupt(int hard)
 		if (!n->on || !n->scheduled)
 			continue;
 		n->running = 1;
-		if (n->poll(n, NAPI_POLL_WEIGHT))
-			r |= RTW_LNX_WORK;
+		int found = n->poll(n, NAPI_POLL_WEIGHT);
+		if (found)
+			r = (r | RTW_LNX_WORK) + (found << 8);
 		n->running = 0;
 		rtw_os_wake(n);
 		if (i < nnapi && n->on && n->scheduled)

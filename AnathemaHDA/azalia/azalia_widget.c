@@ -155,7 +155,15 @@ azalia_codec_init(codec_t *this)
 		return -1;
 	}
 	this->wend = this->wstart + COP_NSUBNODES(result);
-	this->w = mallocarray(this->wend, sizeof(widget_t), M_DEVBUF,
+	/*
+	 * Anathema: a node that isn't there is no reason to write into
+	 * memory that isn't ours: one place for each number there can be.
+	 */
+	if (this->wend > AZ_NODES || this->audiofunc >= AZ_NODES) {
+		printf("%s: invalid node structure\n", XNAME(this));
+		return -1;
+	}
+	this->w = mallocarray(AZ_NODES, sizeof(widget_t), M_DEVBUF,
 	    M_NOWAIT | M_ZERO);
 	if (this->w == NULL) {
 		printf("%s: out of memory\n", XNAME(this));
@@ -371,6 +379,79 @@ azalia_codec_init(codec_t *this)
 		return err;
 
 	return 0;
+}
+
+int
+azalia_resume_codec(codec_t *this)
+{
+	widget_t *w, was;
+	uint32_t result, config;
+	int i, j, err;
+
+	err = azalia_comresp(this, this->audiofunc, CORB_SET_POWER_STATE,
+ 	    CORB_PS_D0, &result);
+	if (err) {
+		DPRINTF(("%s: power audio func error: result=0x%8.8x\n",
+		    __func__, result));
+	}
+	DELAY(100);
+
+	if (this->qrks & AZ_QRK_DOLBY_ATMOS)
+		azalia_codec_init_dolby_atmos(this);
+
+	FOR_EACH_WIDGET(this, i) {
+		w = &this->w[i];
+		if (w->widgetcap & COP_AWCAP_POWER) {
+			azalia_comresp(this, w->nid, CORB_SET_POWER_STATE,
+			    CORB_PS_D0, &result);
+			DELAY(100);
+		}
+		if (w->type == COP_AWTYPE_PIN_COMPLEX) {
+			/*
+			 * Anathema: what is connected to the pin is the
+			 * firmware's to say, and is lost with the power.
+			 * Where it was not written again, put back what
+			 * the pin said at boot.
+			 */
+			config = w->d.pin.config;
+			if (!azalia_comresp(this, w->nid,
+			    CORB_GET_CONFIGURATION_DEFAULT, 0, &result) &&
+			    result != config)
+				for (j = 0; j < 4; j++)
+					azalia_comresp(this, w->nid,
+					    CORB_SET_CONFIGURATION_DEFAULT_1 + j,
+					    (config >> (8 * j)) & 0xff, NULL);
+			/*
+			 * Anathema: this asks the pin again.  It cannot
+			 * have become another one: after an odd answer
+			 * the old description holds, or a speaker is
+			 * gone until the next restart.
+			 */
+			was = *w;
+			for (j = 0; j < 3; j++) {
+				err = azalia_widget_init_pin(w, this);
+				if (!err && w->d.pin.config == config &&
+				    w->d.pin.cap == was.d.pin.cap)
+					break;
+				*w = was;
+			}
+		}
+		/* Anathema: azalia_codec_init chose a DAC for each jack */
+		if (w->selected >= 0 && w->nconnections > 1)
+			azalia_comresp(this, w->nid,
+			    CORB_SET_CONNECTION_SELECT_CONTROL, w->selected,
+			    NULL);
+		if (this->qrks & AZ_QRK_WID_MASK)
+			azalia_codec_widget_quirks(this, w->nid);
+	}
+
+	if (this->qrks & AZ_QRK_GPIO_MASK) {
+		err = azalia_codec_gpio_quirks(this);
+		if (err)
+			return err;
+	}
+
+	return(0);
 }
 
 int
@@ -769,7 +850,7 @@ azalia_codec_select_spkrdac(codec_t *this)
 				break;
 		}
 		if (j == nconv) {
-			if (conv == this->spkr_dac)
+			if (conv == this->spkr_dac && this->speaker != -1)
 				fspkr = 1;
 			convs[nconv++] = conv;
 			if (nconv == this->na_dacs)
@@ -1907,13 +1988,45 @@ azalia_widget_init_pin(widget_t *this, const codec_t *codec)
 	return 0;
 }
 
+/*
+ * Anathema: an entry with its high bit set ends a range that the one before it
+ * started. A codec that talks nonsense gets no more than AZ_CONNS places,
+ * and no number for which there is no widget.
+ */
+static int
+azalia_widget_connections(const codec_t *codec, nid_t nid, int length,
+    int bits, nid_t *list, int *n)
+{
+	uint32_t result;
+	int err, i, k, conn, last, from, end = 1 << (bits - 1);
+
+	*n = last = 0;
+	for (i = 0; i < length;) {
+		err = azalia_comresp(codec, nid,
+		    CORB_GET_CONNECTION_LIST_ENTRY, i, &result);
+		if (err)
+			return err;
+		for (k = 0; i < length && (k < 32 / bits); k++, i++) {
+			conn = (result >> (k * bits)) & ((1 << bits) - 1);
+			from = conn;
+			if (*n > 0 && (conn & end)) {
+				conn &= ~end;
+				from = last + 1;
+			}
+			for (; from <= conn && *n < AZ_CONNS; from++)
+				list[(*n)++] = from < AZ_NODES ? from : 0;
+			last = conn;
+		}
+	}
+	return 0;
+}
+
 int
 azalia_widget_init_connection(widget_t *this, const codec_t *codec)
 {
 	uint32_t result;
 	int err;
-	int i, j, k;
-	int length, nconn, bits, conn, last;
+	int length, nconn, bits;
 
 	this->selected = -1;
 	if ((this->widgetcap & COP_AWCAP_CONNLIST) == 0)
@@ -1934,54 +2047,18 @@ azalia_widget_init_connection(widget_t *this, const codec_t *codec)
 
 	/*
 	 * 'length' is the number of entries, not the number of
-	 * connections.  Find the number of connections, 'nconn', so
-	 * enough space can be allocated for the list of connected
-	 * nids.
+	 * connections.
 	 */
-	nconn = last = 0;
-	for (i = 0; i < length;) {
-		err = azalia_comresp(codec, this->nid,
-		    CORB_GET_CONNECTION_LIST_ENTRY, i, &result);
-		if (err)
-			return err;
-		for (k = 0; i < length && (k < 32 / bits); k++) {
-			conn = (result >> (k * bits)) & ((1 << bits) - 1);
-			/* If high bit is set, this is the end of a continuous
-			 * list that started with the last connection.
-			 */
-			if ((nconn > 0) && (conn & (1 << (bits - 1))))
-				nconn += (conn & ~(1 << (bits - 1))) - last;
-			else
-				nconn++;
-			last = conn;
-			i++;
-		}
-	}
-
-	this->connections = mallocarray(nconn, sizeof(nid_t), M_DEVBUF, M_NOWAIT);
+	this->connections = mallocarray(AZ_CONNS, sizeof(nid_t), M_DEVBUF,
+	    M_NOWAIT | M_ZERO);
 	if (this->connections == NULL) {
 		printf("%s: out of memory\n", XNAME(codec->az));
 		return ENOMEM;
 	}
-	for (i = 0; i < nconn;) {
-		err = azalia_comresp(codec, this->nid,
-		    CORB_GET_CONNECTION_LIST_ENTRY, i, &result);
-		if (err)
-			return err;
-		for (k = 0; i < nconn && (k < 32 / bits); k++) {
-			conn = (result >> (k * bits)) & ((1 << bits) - 1);
-			/* If high bit is set, this is the end of a continuous
-			 * list that started with the last connection.
-			 */
-			if ((i > 0) && (conn & (1 << (bits - 1)))) {
-				for (j = 1; i < nconn && j <= conn - last; j++)
-					this->connections[i++] = last + j;
-			} else {
-				this->connections[i++] = conn;
-			}
-			last = conn;
-		}
-	}
+	err = azalia_widget_connections(codec, this->nid, length, bits,
+	    this->connections, &nconn);
+	if (err)
+		return err;
 	this->nconnections = nconn;
 
 	if (nconn > 0) {
@@ -1990,6 +2067,8 @@ azalia_widget_init_connection(widget_t *this, const codec_t *codec)
 		if (err)
 			return err;
 		this->selected = CORB_CSC_INDEX(result);
+		if (this->selected >= nconn)
+			this->selected = 0;
 	}
 	return 0;
 }

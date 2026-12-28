@@ -1,6 +1,7 @@
 // PCI configuration access and the PCI root bridge. Copyright Anathema.
 #include "anacpi.h"
 #include "ranges.h"
+#include "rootread.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -15,6 +16,8 @@ void kprintf(const char *, ...);
 static volatile uint8_t *gEcam;
 static unsigned gEcamStart, gEcamEnd;
 static IOSimpleLock *gConfigLock;
+// Before anything asks for a configuration register: false without memory for the lock.
+bool anacpiPCIReady(void) { return gConfigLock || (gConfigLock = IOSimpleLockAlloc()); }
 
 static inline void out32(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" :: "a"(v), "Nd"(p)); }
 static inline uint32_t in32(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
@@ -44,7 +47,6 @@ uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg,
     volatile uint8_t *p = ecamAddress(bus, dev, fn, reg);
     if (p) return width == 8 ? *p : width == 16 ? *(volatile uint16_t *)p : *(volatile uint32_t *)p;
     if (reg >= 0x100) return 0xffffffffu >> (32 - width);
-    if (!gConfigLock) gConfigLock = IOSimpleLockAlloc();
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(gConfigLock);
     out32(0xcf8, 0x80000000u | bus << 16 | dev << 11 | fn << 8 | (reg & 0xfc));
     uint32_t v = width == 8 ? in8(0xcfc + (reg & 3)) : width == 16 ? in16(0xcfc + (reg & 2)) : in32(0xcfc);
@@ -59,7 +61,6 @@ void anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, ui
         return;
     }
     if (reg >= 0x100) return;
-    if (!gConfigLock) gConfigLock = IOSimpleLockAlloc();
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(gConfigLock);
     out32(0xcf8, 0x80000000u | bus << 16 | dev << 11 | fn << 8 | (reg & 0xfc));
     if (width == 8) out8(0xcfc + (reg & 3), value); else if (width == 16) out16(0xcfc + (reg & 2), value); else out32(0xcfc, value);
@@ -375,9 +376,20 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
 }
 
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
-UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfc), 32); }
-UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfe), 16); }
-UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return anacpiConfigRead(ADDR(s, o), 8); }
+
+static AnRootKnown gKnown;
+
+static uint32_t rootRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width) {
+    return anRootRead(gKnown, bus, dev, fn, reg, width, anacpiConfigRead, [=](unsigned behind) {
+        static volatile uint32_t said;
+        if (!__sync_fetch_and_or(&said, 1))
+            kprintf("AnathemaPCIRoot: QEMU's port %02x:%02x.%x says it has no card, but one answers on bus %02x: such ports are "
+                    "reported with their card (said once)\n", bus, dev, fn, behind);
+    });
+}
+UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfc), 32); }
+UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return rootRead(ADDR(s, o & 0xfe), 16); }
+UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return rootRead(ADDR(s, o), 8); }
 void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32); }
 void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16); }
 void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { anacpiConfigWrite(ADDR(s, o), d, 8); }

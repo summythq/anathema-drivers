@@ -57,6 +57,7 @@ public:
 	int addDataQueue() override;
 	bool allocRings() override;
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc) override;
+	int installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6]) override;
 	void removePairwiseKey() override;
 	void configureTlc() override;
 	int protectSession() override;
@@ -148,6 +149,7 @@ private:
 	void putTfd(DmaBlock &ring, uint32_t idx, uint64_t pa, uint32_t len);
 	int waitAlive(const char *what);
 	int readNvm();
+	bool findMac(const uint8_t *mo, int nMo);
 	int nvmSection(uint16_t sec, uint8_t *out, uint32_t max);
 	int initPaging();
 	int sendPhyCfg(bool init);
@@ -167,12 +169,14 @@ private:
 
 IwlGen1Backend::~IwlGen1Backend()
 {
-	powerOff();
+	ctlEnd();
+	stopCard();                             /* (powerOff() does nothing any more once the driver goes) */
 	for (unsigned i = 0; i < nPhyDb; i++)
 		IOFree(phyDb[i].data, phyDb[i].len);
 	nPhyDb = 0;
-	freeDma(fwBuf); freeDma(kwPage); freeDma(scdBc); freeDma(cmdRing); freeDma(dataRing); freeDma(idleRing);
-	for (auto &b : paging) freeDma(b);
+	static_assert(6 + NUM_OF_FW_PAGING_BLOCKS <= sizeof left / sizeof *left, "no room for the blocks");
+	leave(fwBuf); leave(kwPage); leave(scdBc); leave(cmdRing); leave(dataRing); leave(idleRing);
+	for (auto &b : paging) leave(b);
 }
 
 bool IwlGen1Backend::allocRings()
@@ -317,11 +321,7 @@ bool IwlGen1Backend::nicInit()
 		LOG("no memory for the rings");
 		return false;
 	}
-	bzero(rxUsed.va, rxUsed.len);
-	bzero(rxStatus.va, rxStatus.len);
-	rxRead = 0;
-	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		((uint64_t *)rxFree.va)[i] = (rxBufs.pa + (uint64_t)i * kRbSize) | (i + 1);
+	rxFill();
 	__sync_synchronize();
 	wrPrph(RFH_RXF_DMA_CFG, 0);
 	wrPrph(RFH_RXF_RXQ_ACTIVE, 0);
@@ -591,7 +591,7 @@ int IwlGen1Backend::sendCmd(uint16_t id, uint8_t, const void *data, uint32_t len
 	const uint32_t hdr = sizeof(iwl_cmd_header_wide);
 	if (hdr + len > kCmdBufSize)
 		return kWiFiErrInval;
-	if (fwDead)
+	if (fwDead || givesUp())
 		return kWiFiErrIO;
 	IOLockLock(cmdLock);
 	uint32_t idx = cmdWrite & (kQueueSize - 1);
@@ -617,9 +617,11 @@ int IwlGen1Backend::sendCmd(uint16_t id, uint8_t, const void *data, uint32_t len
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
-		LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
-		ret = fwDead ? kWiFiErrIO : kWiFiErrTimeout;
-		if (!fwDead)
+		bool cut = givesUp();
+		if (!cut)
+			LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
+		ret = fwDead || cut ? kWiFiErrIO : kWiFiErrTimeout;
+		if (!fwDead && !cut)
 			fwFailed("command timeout");
 	} else if (resp && respLen) {
 		uint32_t n = cmdRespLen < *respLen ? cmdRespLen : *respLen;
@@ -847,6 +849,27 @@ int IwlGen1Backend::nvmSection(uint16_t sec, uint8_t *out, uint32_t max)
 	return (int)got;
 }
 
+/* the address: the CSR strap, else the OTP's (iwl_set_hw_address_from_csr); on cards that have neither there, the NVM's MAC
+ * override section, else the WFMP registers (iwm_set_hw_address_8000) */
+bool IwlGen1Backend::findMac(const uint8_t *mo, int nMo)
+{
+	uint8_t m[6];
+	bool sure = macFrom(CSR_MAC_ADDR0_STRAP, CSR_MAC_ADDR1_STRAP, m) || macFrom(CSR_MAC_ADDR0_OTP, CSR_MAC_ADDR1_OTP, m);
+	if (!sure && nMo >= 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM + 6) {
+		memcpy(m, mo + 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM, 6);
+		sure = macOk(m);
+	}
+	if (!sure) {
+		uint32_t a0 = rdPrph(WFMP_MAC_ADDR_0), a1 = rdPrph(WFMP_MAC_ADDR_1);
+		m[0] = a0 >> 24; m[1] = a0 >> 16; m[2] = a0 >> 8; m[3] = a0; m[4] = a1 >> 8; m[5] = a1;
+		sure = macOk(m);
+	}
+	if (!sure && !macRead)
+		return false;
+	keepMac(sure ? m : permMac, sure);
+	return true;
+}
+
 /* iwm_nvm_init + iwm_parse_nvm_data: antennas, channels, whether the firmware wants a country (LAR), the address */
 int IwlGen1Backend::readNvm()
 {
@@ -873,6 +896,7 @@ int IwlGen1Backend::readNvm()
 		flags[n] = le16(reg + 2 * (NVM_CHANNELS_EXTENDED + n));
 	skuFlags = skuCaps;
 	setChannelMap(flags, n);                        /* (the same order; it leaves out the bands the SKU has not) */
+	keepChannelMap();
 	for (uint8_t ch : nvmChannels)
 		if (n && channelOk(ch))
 			chan[nChan++] = ch;
@@ -884,27 +908,10 @@ int IwlGen1Backend::readNvm()
 		return kWiFiErrIO;
 	}
 
-	/* the address: the CSR strap, else the OTP's (iwl_set_hw_address_from_csr); on cards that have neither there,
-	 * the NVM's MAC override section, else the WFMP registers (iwm_set_hw_address_8000) */
-	auto flip = [this](uint32_t a0, uint32_t a1) {
-		mac[0] = a0 >> 24; mac[1] = a0 >> 16; mac[2] = a0 >> 8; mac[3] = a0; mac[4] = a1 >> 8; mac[5] = a1;
-	};
-	auto valid = [this] {
-		static const uint8_t reserved[6] = { 0x02, 0xcc, 0xaa, 0xff, 0xee, 0x00 }, zero[6] = {};
-		return !(mac[0] & 1) && memcmp(mac, zero, 6) && memcmp(mac, reserved, 6);
-	};
-	flip(rd(CSR_MAC_ADDR0_STRAP), rd(CSR_MAC_ADDR1_STRAP));
-	if (!valid())
-		flip(rd(CSR_MAC_ADDR0_OTP), rd(CSR_MAC_ADDR1_OTP));
-	if (!valid() && nMo >= 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM + 6)
-		memcpy(mac, mo + 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM, 6);
-	if (!valid())
-		flip(rdPrph(WFMP_MAC_ADDR_0), rdPrph(WFMP_MAC_ADDR_1));
-	if (!valid()) {
+	if (!findMac(mo, nMo)) {
 		LOG("no MAC address in the NVM");
 		return kWiFiErrIO;
 	}
-	memcpy(permMac, mac, 6);
 	LOG("NVM version 0x%04x, SKU 0x%x, tx/rx antennas 0x%x/0x%x, %u channels, LAR %s, MAC %02x:%02x:%02x:%02x:%02x:%02x",
 	    version, skuCaps, validTx, validRx, nChan, lar ? "on" : "off", mac[0], mac[1], mac[2], mac[3], mac[4],
 	    mac[5]);
@@ -1085,17 +1092,18 @@ int IwlGen1Backend::updateCountry(uint16_t mcc, uint8_t source)
 	uint8_t rsp[16 + 4 * 64];
 	uint32_t n = sizeof rsp;
 	int e = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
-	if (e || n < 16) {
-		LOG("LAR: country \"%c%c\" failed (%d, %u bytes): scans may stay passive", mcc >> 8, mcc & 0xff, e, n);
+	/* the count is the device's: more than arrived, or none, is no answer */
+	uint32_t count = !e && n >= 16 ? le32(rsp + 12) : 0, flags[64];
+	if (e || !count || count > (n - 16) / 4 || count > 64) {
+		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, %u channels): the card's own channels, scans may stay passive", mcc >> 8,
+		    mcc & 0xff, e, n, count);
+		ownChannelMap();
 		return e ? e : kWiFiErrIO;
 	}
-	uint32_t count = le32(rsp + 12), flags[64];
 	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", rsp[5], rsp[4], le32(rsp), rsp[7], count);
-	if (count <= (n - 16) / 4 && count <= 64) {
-		for (uint32_t i = 0; i < count; i++)
-			flags[i] = le32(rsp + 16 + 4 * i);
-		setChannelMap(flags, count);
-	}
+	for (uint32_t i = 0; i < count; i++)
+		flags[i] = le32(rsp + 16 + 4 * i);
+	setChannelMap(flags, count);
 	return kWiFiOK;
 }
 
@@ -1333,7 +1341,7 @@ int IwlGen1Backend::protectSession()
 	t.max_frags = TE_V2_FRAG_NONE;
 	t.max_delay = 500;
 	t.interval = 1;
-	t.duration = 900;
+	t.duration = kSessionTu;
 	t.repeat = 1;
 	t.policy = TE_V2_NOTIF_HOST_EVENT_START | TE_V2_NOTIF_HOST_EVENT_END | TE_V2_START_IMMEDIATELY;
 	iwl_time_event_resp r;
@@ -1370,7 +1378,7 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 	k.sta_id = kStaId;
 	k.key_offset = pairwise ? 0 : 1 + (idx & 3);
 	k.key_flags = STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP |
-	    (((uint16_t)idx << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK) | (pairwise ? 0 : STA_KEY_MULTICAST);
+	    (((uint16_t)idx << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK) | (!pairwise ? STA_KEY_MULTICAST : pmf.on ? STA_KEY_MFP : 0);
 	memcpy(k.key, key, len > 16 ? 16 : len);
 	if (rsc) {
 		/* the packet number, most significant byte first (rsc has it the other way around), with a hole at bytes 2
@@ -1394,6 +1402,23 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 	int r = sendCmd(ADD_STA_KEY, 0, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	keyTaken(pairwise, idx, key, len, !r);
+	return r;
+}
+
+/* iwl_mvm_send_sta_igtk */
+int IwlGen1Backend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6])
+{
+	if (!(fw.capa[IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT / 32] & 1u << IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT % 32))
+		return kWiFiErrUnsupported;             /* another layout, of older firmware */
+	iwl_mvm_mgmt_mcast_key_cmd k;
+	bzero(&k, sizeof k);
+	k.ctrl_flags = STA_KEY_FLG_CCM;
+	memcpy(k.igtk, key, 16);
+	k.key_id = idx;
+	k.sta_id = kStaId;
+	k.receive_seq_cnt = anx_ccmp_pn_le(ipn);
+	int r = sendCmd(MGMT_MCAST_KEY, 0, &k, sizeof k);
+	anxWipe(&k, sizeof k);
 	return r;
 }
 

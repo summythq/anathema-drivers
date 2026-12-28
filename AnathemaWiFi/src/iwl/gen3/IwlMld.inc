@@ -46,7 +46,7 @@ int IwlBackend::mldLinkConfig(uint32_t action, uint32_t changes, bool active)
 		l.short_slot = bp.shortSlot;
 		l.protection_flags = bp.erpProtect ? LINK_PROT_FLG_TGG_PROTECT : 0;
 		for (int i = 0; i < 4; i++) {
-			l.ac[i].cw_min = 15; l.ac[i].cw_max = 1023; l.ac[i].aifsn = 2; l.ac[i].fifos_mask = acFifoMask(i);
+			l.ac[i].cw_min = 15; l.ac[i].cw_max = 1023; l.ac[i].aifsn = 2; l.ac[i].fifos_mask = txFifoMask(i);
 		}
 		l.bi = cur.r.beaconInterval ? cur.r.beaconInterval : 100;
 		l.dtim_interval = l.bi * bp.dtimPeriod;
@@ -65,6 +65,8 @@ int IwlBackend::mldStaConfig(bool assoc)
 	memcpy(s.peer_link_address, cur.r.bssid, 6);
 	s.station_type = STATION_TYPE_PEER;
 	s.assoc_id = assoc ? aid : 0;
+	/* (iwl_mvm_mld_cfg_sta) firmware that knows the field drops frames in clear that should have come protected */
+	s.mfp = pmf.on && (fw.capa[IWL_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT / 32] & 1u << IWL_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT % 32);
 	int r = sendCmd(WIDE_ID(MAC_CONF_GROUP, STA_CONFIG_CMD), 0, &s, sizeof s);
 	if (!r)
 		staAdded = true;

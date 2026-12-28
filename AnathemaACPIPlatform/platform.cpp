@@ -1,6 +1,10 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
+#include "device_power.h"
 #include "anacpi.h"
+#include "identity.h"
 #include "irq.h"
+#include "vectors.h"
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -10,6 +14,7 @@
 extern "C" {
 #include "acpi.h"
 #include "accommon.h"
+#include "gpu_name.h"
 void kprintf(const char *, ...);
 }
 
@@ -54,6 +59,13 @@ bool AnathemaPlatform::initACPI() {
     const char *step = "AcpiInitializeSubsystem";
     ACPI_STATUS s = AcpiInitializeSubsystem();
     if (ACPI_SUCCESS(s)) { step = "AcpiInitializeTables"; s = AcpiInitializeTables(NULL, 32, FALSE); }
+    if (ACPI_SUCCESS(s)) {
+        // AcpiInitializeTables says yes also without the DSDT (no memory to map it), and AcpiLoadTables then reads
+        // the table with the number 0xffffffff
+        ACPI_TABLE_HEADER *dsdt;
+        step = "the DSDT"; s = AcpiGetTable((char *)ACPI_SIG_DSDT, 1, &dsdt);
+        if (ACPI_SUCCESS(s)) AcpiPutTable(dsdt);
+    }
     if (ACPI_SUCCESS(s)) { step = "AcpiLoadTables"; s = AcpiLoadTables(); }
     if (ACPI_SUCCESS(s)) { step = "AcpiEnableSubsystem"; s = AcpiEnableSubsystem(ACPI_FULL_INITIALIZATION); }
     if (ACPI_SUCCESS(s)) {
@@ -68,22 +80,27 @@ bool AnathemaPlatform::initACPI() {
     return true;
 }
 
-void AnathemaPlatform::publishTables() {
+// Whatever of the PC is missing because there was no memory for it is said in the log: nothing else would show why.
+static void noMemory(const char *what, const char *whose = "") { IOLog("AnathemaACPI: no memory for %s%s\n", what, whose); }
+
+bool AnathemaPlatform::publishTables() {
     tables = OSDictionary::withCapacity(24);
     OSDictionary *visible = OSDictionary::withCapacity(24);
+    if (!tables || !visible) { OSSafeReleaseNULL(tables); OSSafeReleaseNULL(visible); noMemory("the list of ACPI tables"); return false; }
     ACPI_TABLE_HEADER *h;
-    for (UINT32 i = 0; ACPI_SUCCESS(AcpiGetTableByIndex(i, &h)); i++) {
+    ACPI_STATUS got;
+    for (UINT32 i = 0; (got = AcpiGetTableByIndex(i, &h)) != AE_BAD_PARAMETER; i++) {      // that is the end of the list
+        if (ACPI_FAILURE(got)) { IOLog("AnathemaACPI: ACPI table %u: %s\n", (unsigned)i, AcpiFormatException(got)); continue; }
         char key[12];
         char sig[5] = { 0 };
         memcpy(sig, h->Signature, 4);
         strlcpy(key, sig, sizeof(key));
         for (int n = 1; tables->getObject(key); n++) snprintf(key, sizeof(key), "%s-%d", sig, n);
         if (OSData *d = OSData::withBytes(h, h->Length)) {
-            tables->setObject(key, d);
             // IOPCIFamily turns VT-d on when it sees DMAR; there is no interrupt remapping support here
-            if (strcmp(sig, "DMAR")) visible->setObject(key, d);
+            if (!tables->setObject(key, d) || (strcmp(sig, "DMAR") && !visible->setObject(key, d))) noMemory("ACPI table ", key);
             d->release();
-        }
+        } else noMemory("ACPI table ", key);
         if (!strcmp(sig, "MCFG") && h->Length >= 60) {
             const uint8_t *e = (const uint8_t *)h + 44;
             uint64_t base; uint16_t segment;
@@ -91,8 +108,9 @@ void AnathemaPlatform::publishTables() {
             if (!segment) anacpiSetEcam(base, e[10], e[11]);
         }
     }
-    setProperty("ACPI Tables", visible);
+    if (!setProperty("ACPI Tables", visible)) noMemory("the list of ACPI tables");
     visible->release();
+    return true;
 }
 
 void AnathemaPlatform::parseMADT(UInt32 *lapics, UInt32 *ncpus) {
@@ -171,11 +189,36 @@ void AnathemaPlatform::startCPUs() {
 
 extern "C" void anathema_sse_start(void);        // ssealign/trap.c
 
+// The serial number, only when the loader was given a generated identity: the kernel publishes the platform's
+// serial from IOPlatformSerialNumber (IOPlatformExpert::publishPlatformUUIDAndSerial), and the x86 base class has no
+// parser for the device tree's "serial-number", so it is set here, before NVRAM registration publishes it.
+static void publishSerial(IOService *dev) {
+    OSData *d = OSDynamicCast(OSData, dev->getProperty("serial-number"));
+    char serial[33];
+    if (!d || dev->getProperty(kIOPlatformSerialNumberKey)) return;
+    if (!anTextFromData((const uint8_t *)d->getBytesNoCopy(), d->getLength(), serial)) {
+        IOLog("AnathemaACPI: the device tree's serial-number is malformed; no serial\n");
+        return;
+    }
+    OSString *s = OSString::withCString(serial);
+    if (s && dev->setProperty(kIOPlatformSerialNumberKey, s)) IOLog("AnathemaACPI: generated identity: serial number published\n");
+    else noMemory("the serial number");
+    OSSafeReleaseNULL(s);
+}
+
 bool AnathemaPlatform::start(IOService *provider) {
+    publishSerial(provider);
     ioapicName = OSSymbol::withCString("io-apic");
-    nextMessagedVector = 0x70;
+    vectorsLock = IOLockAlloc();
+    vectorsBeyond = kAnVectors;
+    if (!vectorsLock || !ioapicName || !anacpiPCIReady()) {
+        if (vectorsLock) { IOLockFree(vectorsLock); vectorsLock = NULL; }
+        OSSafeReleaseNULL(ioapicName);
+        noMemory("the platform driver");
+        return false;
+    }
     if (!initACPI()) return false;
-    publishTables();
+    if (!publishTables()) return false;
     if (!super::start(provider)) return false;      // calls configure()
     publishResource("ACPI", this);
     publishResource("IORTC", this);
@@ -203,13 +246,30 @@ const char *AnathemaPlatform::excludeList(void) { return "()"; }
 // have to be here: IODTPlatformExpert takes the machine name from the device tree's "model" and the model name from its
 // "compatible", and ours is "ACPI" (this driver matches on it).
 bool AnathemaPlatform::getMachineName(char *name, int max) { strlcpy(name, "x86_64", max); return true; }
-bool AnathemaPlatform::getModelName(char *name, int max) { strlcpy(name, "Anathema1,1", max); return true; }
+// The device tree's "model" is Anathema1,1, or the model of a generated identity (\anathema\xmacid).
+bool AnathemaPlatform::getModelName(char *name, int max) {
+    IOService *dev = getProvider();
+    OSData *m = dev ? OSDynamicCast(OSData, dev->getProperty("model")) : NULL;
+    char model[33];
+    if (!m || !anTextFromData((const uint8_t *)m->getBytesNoCopy(), m->getLength(), model)) strlcpy(model, "Anathema1,1", sizeof(model));
+    strlcpy(name, model, max);
+    return true;
+}
 
 // ---- the drive macOS starts from ----
 
 // Apple's NVMe driver calls a drive external unless its PCI device has "built-in". The loader's /anathema-start-drive
 // says which drive is macOS's own and inside the PC, if one is: pci-path is the number of the root bus, then device and
 // function of each bridge on the way and of the drive (crates/anathema-xboot/src/builtin.rs).
+static bool isVMD(IOPCIDevice *device) {
+    return device->configRead16(kIOPCIConfigVendorID) == 0x8086 && device->configRead32(kIOPCIConfigRevisionID) >> 16 == 0x0104;
+}
+// A PCI Express port with a slot for plugging while the PC runs (surprise or hot-plug), as port() in builtin.rs tells it.
+static bool canBePlugged(IOPCIDevice *bridge) {
+    IOByteCount at = 0;
+    if (!bridge->extendedFindPCICapability(kIOPCIPCIExpressCapability, &at) || !at) return false;
+    return (bridge->configRead16(at + 2) & 0x100) && (bridge->configRead32(at + 0x14) & 0x60);
+}
 static bool isStartDrive(IOPCIDevice *device) {
     IORegistryEntry *node = IORegistryEntry::fromPath("/anathema-start-drive", gIODTPlane);
     if (!node) return false;
@@ -219,20 +279,54 @@ static bool isStartDrive(IOPCIDevice *device) {
     unsigned at = data ? data->getLength() : 0;
     const uint8_t *path = at ? (const uint8_t *)data->getBytesNoCopy() : NULL;
     bool same = at >= 3 && at % 2;
+    bool behindVMD = false, plugged = false;
     while (same && at > 1) {
         at -= 2;
         same = device && device->getDeviceNumber() == path[at] && device->getFunctionNumber() == path[at + 1] &&
                (at > 1 || device->getBusNumber() == path[0]);
         IOService *bus = device ? device->getProvider() : NULL;
-        device = bus ? OSDynamicCast(IOPCIDevice, bus->getProvider()) : NULL;
+        IOService *above = bus ? bus->getProvider() : NULL;
+        device = OSDynamicCast(IOPCIDevice, above);
+        // the bus behind Intel VMD: its host bridge is on a nub of AnathemaVMD, which is on the VMD's PCI device. Its ports
+        // were not looked at by the loader if the firmware keeps them to itself, so it is done here
+        for (int i = 0; above && !device && i < 2; i++) {
+            above = above->getProvider();
+            device = OSDynamicCast(IOPCIDevice, above);
+        }
+        behindVMD = behindVMD || (device && device != (bus ? bus->getProvider() : NULL));
+        if (at > 1 && device && !isVMD(device)) plugged = plugged || canBePlugged(device);
     }
     OSSafeReleaseNULL(value);
-    return same && !device;     // the last one was on the root bus
+    return same && !device && !(behindVMD && plugged);     // the last one was on the root bus
+}
+
+// The PC's own network ports: IONetworkInterface takes IOBuiltin from "built-in" on the controller's provider, and only
+// a built-in port can be the primary interface, as on an Intel Mac.
+static void markBuiltinNetwork(IOPCIDevice *device) {
+    if (device->getProperty("built-in")) return;
+    uint32_t code = device->configRead32(kIOPCIConfigRevisionID) >> 8;
+    if (!anBuiltinNetwork(code, device->getProperty(kIOPCITunnelledKey) != NULL)) return;
+    uint8_t one = 1;
+    if (OSData *d = OSData::withBytes(&one, 1)) { device->setProperty("built-in", d); d->release(); }
+    kprintf("AnathemaACPI: %s (class %06x) is a built-in network port\n", device->getName(), code);
+}
+
+// What System Information and About This Mac call a graphics card: "model" on its PCI device. No Apple driver matches
+// on it, and one that names its card (AMD's does) writes over it.
+static void nameGraphics(IOPCIDevice *device) {
+    uint32_t id = device->configRead32(kIOPCIConfigVendorID), rev = device->configRead32(kIOPCIConfigRevisionID);
+    if (rev >> 24 != 0x03 || device->getProperty("model")) return;      // display controllers only
+    char name[96];
+    anGPUName(id, id >> 16, rev, name, sizeof(name));
+    if (OSData *d = OSData::withBytes(name, strlen(name) + 1)) { device->setProperty("model", d); d->release(); }
+    kprintf("AnathemaACPI: %s is %s\n", device->getName(), name);
 }
 
 // the kernel asks for every service just before it looks for a driver
 bool AnathemaPlatform::platformAdjustService(IOService *service) {
     IOPCIDevice *device = OSDynamicCast(IOPCIDevice, service);
+    if (device) markBuiltinNetwork(device);
+    if (device) nameGraphics(device);
     if (device && device->configRead32(kIOPCIConfigRevisionID) >> 8 == 0x010802 && isStartDrive(device)) {
         uint8_t one = 1;
         if (OSData *d = OSData::withBytes(&one, 1)) { device->setProperty("built-in", d); d->release(); }
@@ -243,28 +337,27 @@ bool AnathemaPlatform::platformAdjustService(IOService *service) {
 
 // ---- device nubs ----
 
-static void addInterrupt(OSArray *controllers, OSArray *specifiers, const OSSymbol *name, uint32_t gsi, uint32_t flags) {
+static bool addInterrupt(OSArray *controllers, OSArray *specifiers, const OSSymbol *name, uint32_t gsi, uint32_t flags) {
     uint32_t spec[2] = { gsi, flags };
-    if (OSData *d = OSData::withBytes(spec, sizeof(spec))) {
-        specifiers->setObject(d);
-        controllers->setObject(name);
-        d->release();
-    }
+    OSData *d = OSData::withBytes(spec, sizeof(spec));
+    bool done = d && specifiers->setObject(d) && controllers->setObject(name);
+    OSSafeReleaseNULL(d);
+    return done;        // if not, the two lists no longer fit together: the caller drops them
 }
 
-struct Resources { AnathemaPlatform *platform; OSArray *memory, *controllers, *specifiers; };
+struct Resources { AnathemaPlatform *platform; OSArray *memory, *controllers, *specifiers; bool shortOf; };
 
 // Apple's ACPI platform tags a range of I/O ports with kIOACPIIOSpace (1; memory is kIOACPIMemorySpace, 0), and its
 // drivers check that tag before they treat the address as a port: ApplePVPanicISA::start (27.3 KDK) refuses its
 // device unless getTag() & 1, so QEMU's pvpanic (QEMU0001, port 0x505) found no driver without it.
 enum { kAnaACPIMemorySpace = 0, kAnaACPIIOSpace = 1 };
 
-static void addRange(OSArray *memory, uint64_t base, uint64_t len, bool io = false) {
+static void addRange(Resources *r, uint64_t base, uint64_t len, bool io = false) {
     if (!len) return;
-    if (IODeviceMemory *m = IODeviceMemory::withRange(base, len)) {
-        m->setTag(io ? kAnaACPIIOSpace : kAnaACPIMemorySpace);
-        memory->setObject(m); m->release();
-    }
+    IODeviceMemory *m = IODeviceMemory::withRange(base, len);
+    if (m) m->setTag(io ? kAnaACPIIOSpace : kAnaACPIMemorySpace);
+    if (!m || !r->memory->setObject(m)) r->shortOf = true;      // drivers take their ranges by number: one may not be left out
+    OSSafeReleaseNULL(m);
 }
 
 static void addIRQ(Resources *r, uint32_t irq, bool isa, uint32_t flags) {
@@ -277,18 +370,18 @@ static void addIRQ(Resources *r, uint32_t irq, bool isa, uint32_t flags) {
     }
     if (!r->platform->ioapic || gsi >= kAnIOAPICMaxGSI) return;
     r->platform->ioapic->flags[gsi] = flags;
-    addInterrupt(r->controllers, r->specifiers, r->platform->ioapicName, gsi, flags);
+    if (!addInterrupt(r->controllers, r->specifiers, r->platform->ioapicName, gsi, flags)) r->shortOf = true;
 }
 
 static ACPI_STATUS addResource(ACPI_RESOURCE *res, void *context) {
     Resources *r = (Resources *)context;
     ACPI_RESOURCE_ADDRESS64 a;
     switch (res->Type) {
-    case ACPI_RESOURCE_TYPE_IO:           addRange(r->memory, res->Data.Io.Minimum, res->Data.Io.AddressLength, true); break;
-    case ACPI_RESOURCE_TYPE_FIXED_IO:     addRange(r->memory, res->Data.FixedIo.Address, res->Data.FixedIo.AddressLength, true); break;
-    case ACPI_RESOURCE_TYPE_MEMORY32:     addRange(r->memory, res->Data.Memory32.Minimum, res->Data.Memory32.AddressLength); break;
+    case ACPI_RESOURCE_TYPE_IO:           addRange(r, res->Data.Io.Minimum, res->Data.Io.AddressLength, true); break;
+    case ACPI_RESOURCE_TYPE_FIXED_IO:     addRange(r, res->Data.FixedIo.Address, res->Data.FixedIo.AddressLength, true); break;
+    case ACPI_RESOURCE_TYPE_MEMORY32:     addRange(r, res->Data.Memory32.Minimum, res->Data.Memory32.AddressLength); break;
     case ACPI_RESOURCE_TYPE_FIXED_MEMORY32:
-        addRange(r->memory, res->Data.FixedMemory32.Address, res->Data.FixedMemory32.AddressLength); break;
+        addRange(r, res->Data.FixedMemory32.Address, res->Data.FixedMemory32.AddressLength); break;
     case ACPI_RESOURCE_TYPE_IRQ:
         for (int i = 0; i < res->Data.Irq.InterruptCount; i++)
             addIRQ(r, res->Data.Irq.Interrupts[i], true, (res->Data.Irq.Triggering == ACPI_LEVEL_SENSITIVE ? 1 : 0) |
@@ -303,59 +396,69 @@ static ACPI_STATUS addResource(ACPI_RESOURCE *res, void *context) {
     case ACPI_RESOURCE_TYPE_ADDRESS16: case ACPI_RESOURCE_TYPE_ADDRESS32: case ACPI_RESOURCE_TYPE_ADDRESS64:
         if (ACPI_SUCCESS(AcpiResourceToAddress64(res, &a)) && a.ResourceType != ACPI_BUS_NUMBER_RANGE &&
             a.ProducerConsumer == ACPI_CONSUMER)
-            addRange(r->memory, a.Address.Minimum, a.Address.AddressLength, a.ResourceType == ACPI_IO_RANGE);
+            addRange(r, a.Address.Minimum, a.Address.AddressLength, a.ResourceType == ACPI_IO_RANGE);
         break;
     default: break;
     }
     return AE_OK;
 }
 
+// A device is published whole or not at all: without its name no driver finds it, and with half of its ranges a driver
+// would take the wrong one.
 static IOACPIPlatformDevice *makeNub(AnathemaPlatform *platform, ACPI_HANDLE handle) {
     ACPI_DEVICE_INFO *info;
-    if (ACPI_FAILURE(AcpiGetObjectInfo(handle, &info))) return NULL;
+    ACPI_STATUS got = AcpiGetObjectInfo(handle, &info);
+    if (ACPI_FAILURE(got)) { IOLog("AnathemaACPI: a device is left out: %s\n", AcpiFormatException(got)); return NULL; }
     char name[5] = { 0 };
     memcpy(name, &info->Name, 4);
     for (int i = 3; i > 0 && name[i] == '_'; i--) name[i] = 0;
 
     IOACPIPlatformDevice *nub = new IOACPIPlatformDevice;
     OSDictionary *props = OSDictionary::withCapacity(8);
-    if (!nub || !props || !nub->init(platform, handle, props)) { OSSafeReleaseNULL(nub); OSSafeReleaseNULL(props); ACPI_FREE(info); return NULL; }
+    if (!nub || !props || !nub->init(platform, handle, props)) { OSSafeReleaseNULL(nub); OSSafeReleaseNULL(props); ACPI_FREE(info); noMemory("the ACPI device ", name); return NULL; }
     props->release();
+    bool whole = true;
     nub->setName(name);
 
     const char *hid = (info->Valid & ACPI_VALID_HID) ? info->HardwareId.String : NULL;
     const char *primary = hid ? hid : name;
-    if (OSData *d = OSData::withBytes(primary, strlen(primary) + 1)) { nub->setProperty("name", d); d->release(); }
+    if (OSData *d = OSData::withBytes(primary, strlen(primary) + 1)) { whole = nub->setProperty("name", d) && whole; d->release(); } else whole = false;
     if (OSData *d = OSData::withCapacity(32)) {
-        if (hid) d->appendBytes(hid, strlen(hid) + 1);
+        if (hid) whole = d->appendBytes(hid, strlen(hid) + 1) && whole;
         if (info->Valid & ACPI_VALID_CID)
             for (UINT32 i = 0; i < info->CompatibleIdList.Count; i++)
-                d->appendBytes(info->CompatibleIdList.Ids[i].String, strlen(info->CompatibleIdList.Ids[i].String) + 1);
-        if (d->getLength()) nub->setProperty("compatible", d);
+                whole = d->appendBytes(info->CompatibleIdList.Ids[i].String, strlen(info->CompatibleIdList.Ids[i].String) + 1) && whole;
+        if (d->getLength()) whole = nub->setProperty("compatible", d) && whole;
         d->release();
+    } else whole = false;
+    if (hid) {
+        OSString *s = OSString::withCString(hid);
+        whole = s && nub->setProperty(gIOACPIHardwareIDKey, s) && whole;
+        OSSafeReleaseNULL(s);
     }
-    if (hid) nub->setProperty(gIOACPIHardwareIDKey, (OSObject *)OSString::withCString(hid));
     char location[24] = { 0 };
     if (info->Valid & ACPI_VALID_ADR) {
-        nub->setProperty("_ADR", info->Address, 64);
+        whole = nub->setProperty("_ADR", info->Address, 64) && whole;
         snprintf(location, sizeof(location), "%llx", (unsigned long long)info->Address);
     }
     if (info->Valid & ACPI_VALID_UID) {
-        if (OSString *s = OSString::withCString(info->UniqueId.String)) { nub->setProperty(gIOACPIUniqueIDKey, s); s->release(); }
+        OSString *s = OSString::withCString(info->UniqueId.String);
+        whole = s && nub->setProperty(gIOACPIUniqueIDKey, s) && whole;
+        OSSafeReleaseNULL(s);
         if (!location[0]) strlcpy(location, info->UniqueId.String, sizeof(location));
     }
     if (location[0]) nub->setLocation(location);
     ACPI_FREE(info);
 
-    Resources r = { platform, OSArray::withCapacity(4), OSArray::withCapacity(2), OSArray::withCapacity(2) };
-    AcpiWalkResources(handle, (char *)"_CRS", addResource, &r);
+    Resources r = { platform, OSArray::withCapacity(4), OSArray::withCapacity(2), OSArray::withCapacity(2), false };
+    whole = whole && r.memory && r.controllers && r.specifiers &&
+            AcpiWalkResources(handle, (char *)"_CRS", addResource, &r) != AE_NO_MEMORY && !r.shortOf;
     // the PCI root's windows are the bridge's business, not device registers
-    if (r.memory->getCount()) nub->setDeviceMemory(r.memory);
-    if (r.controllers->getCount()) {
-        nub->setProperty(gIOInterruptControllersKey, r.controllers);
-        nub->setProperty(gIOInterruptSpecifiersKey, r.specifiers);
-    }
-    r.memory->release(); r.controllers->release(); r.specifiers->release();
+    if (whole && r.memory->getCount()) nub->setDeviceMemory(r.memory);
+    if (whole && r.controllers->getCount())
+        whole = nub->setProperty(gIOInterruptControllersKey, r.controllers) && nub->setProperty(gIOInterruptSpecifiersKey, r.specifiers);
+    OSSafeReleaseNULL(r.memory); OSSafeReleaseNULL(r.controllers); OSSafeReleaseNULL(r.specifiers);
+    if (!whole) { noMemory("the ACPI device ", name); nub->release(); return NULL; }
     return nub;
 }
 
@@ -368,21 +471,23 @@ static void walk(AnathemaPlatform *platform, ACPI_HANDLE parent, IORegistryEntry
         UInt64 status = 0x0f;
         ACPI_OBJECT value;
         ACPI_BUFFER buffer = { sizeof(value), &value };
-        if (ACPI_SUCCESS(AcpiEvaluateObjectTyped(child, (char *)"_STA", NULL, &buffer, ACPI_TYPE_INTEGER)))
-            status = value.Integer.Value;
+        ACPI_STATUS asked = AcpiEvaluateObjectTyped(child, (char *)"_STA", NULL, &buffer, ACPI_TYPE_INTEGER);
+        if (ACPI_SUCCESS(asked)) status = value.Integer.Value;
+        else if (asked == AE_NO_MEMORY) { noMemory("asking whether an ACPI device is there"); continue; }
         if (!(status & (ACPI_STA_DEVICE_PRESENT | ACPI_STA_DEVICE_FUNCTIONING))) continue;
         if (!(status & ACPI_STA_DEVICE_PRESENT)) { walk(platform, child, parentEntry, dtParent, depth + 1); continue; }
         IOACPIPlatformDevice *nub = makeNub(platform, child);
         if (!nub) continue;
-        nub->attachToParent(parentEntry, gIOACPIPlane);
+        bool placed = nub->attachToParent(parentEntry, gIOACPIPlane);
         AnathemaPlatform::prepareEvents(child, nub);
         // also in the device tree plane, as Apple's ACPI platform does (with \_SB left out, so PCI0@0 sits under the
         // root): IOPCIFamily hangs the PCI devices under the root bridge's node in that plane, and without a parent
         // there no IODeviceTree path resolves. diskarbitrationd builds every disk's bus path that way and refused
         // to create any disk ("unable to create disk"), so diskutil and the Finder saw none and nothing mounted.
         bool scope = !strcmp(nub->getName(), "_SB");
-        if (!scope && dtParent) nub->attachToParent(dtParent, gIODTPlane);
-        if (nub->attach(platform)) nub->registerService();
+        if (!scope && dtParent) placed = nub->attachToParent(dtParent, gIODTPlane) && placed;
+        if (nub->attach(platform)) nub->registerService(); else placed = false;
+        if (!placed) noMemory("the registry entry of ", nub->getName());
         walk(platform, child, nub, scope ? dtParent : nub, depth + 1);
         nub->release();
     }
@@ -401,19 +506,28 @@ IOReturn AnathemaPlatform::registerInterruptController(OSSymbol *name, IOInterru
     OSNumber *base = OSDynamicCast(OSNumber, ic->getProperty("Base Vector Number"));
     OSNumber *count = OSDynamicCast(OSNumber, ic->getProperty("Vector Count"));
     UInt32 first = base ? base->unsigned32BitValue() : 0, n = count ? count->unsigned32BitValue() : 0;
-    if (n && !first) {
-        first = nextMessagedVector;
-        nextMessagedVector += n;
-        ic->setProperty("Base Vector Number", first, 32);
+    UInt32 asked = first;
+    IOLockLock(vectorsLock);
+    AnVectorVerdict verdict = anClaimVectors(dispatch, (uint32_t)kAnVectors, &vectorsBeyond, ic, &first, n);
+    IOLockUnlock(vectorsLock);
+    if (verdict == kAnVectorsRefused) {
+        IOLog("AnathemaACPI: interrupt controller %s refused: it wants numbers 0x%x to 0x%x, and others have some of them\n",
+              name->getCStringNoCopy(), (unsigned)asked, (unsigned)(asked + n - 1));
+        return kIOReturnNoResources;
     }
-    for (UInt32 v = first; first && v < first + n && v < kAnVectors; v++) dispatch[v] = ic;
+    if (verdict != kAnVectorsGiven)
+        IOLog("AnathemaACPI: interrupt controller %s has numbers 0x%x to 0x%x, %s\n", name->getCStringNoCopy(),
+              (unsigned)first, (unsigned)(first + n - 1), verdict == kAnVectorsMoved ?
+              "after the processors' own, which are taken" : "which were given out before (no processor has them)");
+    if (first != asked) ic->setProperty("Base Vector Number", first, 32);     // it reads its numbers there
     return super::registerInterruptController(name, ic);
 }
 
 // `bus`: the namespace node whose _PRT is asked, a host bridge or a PCI-to-PCI bridge
 IOReturn AnathemaPlatform::routePCIInterrupt(void *bus, UInt32 device, UInt32 pin, UInt32 *vector) {
     ACPI_BUFFER prt = { ACPI_ALLOCATE_BUFFER, NULL };
-    if (ACPI_FAILURE(AcpiGetIrqRoutingTable(bus, &prt))) return kIOReturnNotFound;
+    ACPI_STATUS got = AcpiGetIrqRoutingTable(bus, &prt);
+    if (ACPI_FAILURE(got)) return got == AE_NO_MEMORY ? kIOReturnNoMemory : kIOReturnNotFound;
     IOReturn result = kIOReturnNotFound;
     for (ACPI_PCI_ROUTING_TABLE *e = (ACPI_PCI_ROUTING_TABLE *)prt.Pointer; e->Length;
          e = (ACPI_PCI_ROUTING_TABLE *)((uint8_t *)e + e->Length)) {
@@ -422,8 +536,11 @@ IOReturn AnathemaPlatform::routePCIInterrupt(void *bus, UInt32 device, UInt32 pi
         if (e->Source[0]) {                             // routed through a link device
             ACPI_HANDLE link;
             ACPI_BUFFER crs = { ACPI_ALLOCATE_BUFFER, NULL };
-            if (ACPI_FAILURE(AcpiGetHandle(bus, e->Source, &link)) ||
-                ACPI_FAILURE(AcpiGetCurrentResources(link, &crs))) break;
+            if (ACPI_FAILURE(got = AcpiGetHandle(bus, e->Source, &link)) ||
+                ACPI_FAILURE(got = AcpiGetCurrentResources(link, &crs))) {
+                if (got == AE_NO_MEMORY) result = kIOReturnNoMemory;
+                break;
+            }
             anacpiUsesLink(link);
             ACPI_RESOURCE *r = (ACPI_RESOURCE *)crs.Pointer;
             gsi = 0xffffffff;
@@ -448,17 +565,20 @@ IOReturn AnathemaPlatform::routePCIInterrupt(void *bus, UInt32 device, UInt32 pi
 }
 
 // The namespace node of a PCI device: the child with its _ADR, below the node of the bridge above it, or of the root.
-static ACPI_HANDLE pciNode(IOService *service) {
+// Without memory to look (*shortOf) nobody knows whether it has one.
+static ACPI_HANDLE pciNode(IOService *service, bool *shortOf) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, service);
     if (!pci) {
         IOACPIPlatformDevice *root = OSDynamicCast(IOACPIPlatformDevice, service);
         return root ? (ACPI_HANDLE)root->getDeviceHandle() : NULL;
     }
-    ACPI_HANDLE parent = pciNode(pci->getProvider() ? pci->getProvider()->getProvider() : NULL), child = NULL;
+    ACPI_HANDLE parent = pciNode(pci->getProvider() ? pci->getProvider()->getProvider() : NULL, shortOf), child = NULL;
     UInt64 address = (UInt64)pci->getDeviceNumber() << 16 | pci->getFunctionNumber();
     while (parent && ACPI_SUCCESS(AcpiGetNextObject(ACPI_TYPE_DEVICE, parent, child, &child))) {
         ACPI_DEVICE_INFO *info;
-        if (ACPI_FAILURE(AcpiGetObjectInfo(child, &info))) continue;
+        ACPI_STATUS got = AcpiGetObjectInfo(child, &info);
+        if (got == AE_NO_MEMORY) *shortOf = true;
+        if (ACPI_FAILURE(got)) continue;
         bool found = (info->Valid & ACPI_VALID_ADR) && info->Address == address;
         ACPI_FREE(info);
         if (found) return child;
@@ -471,10 +591,12 @@ static ACPI_HANDLE pciNode(IOService *service) {
 IOReturn AnathemaPlatform::resolvePCIInterrupt(IOService *provider, UInt32 device, UInt32 pin, UInt32 *vector) {
     if (!ioapic) return kIOReturnUnsupported;
     while (provider) {
-        ACPI_HANDLE bus = pciNode(provider);
+        bool shortOf = false;
+        ACPI_HANDLE bus = pciNode(provider, &shortOf);
+        if (!bus && shortOf) return kIOReturnNoMemory;      // the bus above would answer, with another device's interrupt
         IOReturn result = bus ? routePCIInterrupt(bus, device, pin, vector) : kIOReturnNotFound;
         IOPCIDevice *bridge = OSDynamicCast(IOPCIDevice, provider);
-        if (result == kIOReturnSuccess || !bridge) return result;
+        if (result == kIOReturnSuccess || result == kIOReturnNoMemory || !bridge) return result;
         pin = (pin + device) & 3;
         device = bridge->getDeviceNumber();
         provider = bridge->getProvider() ? bridge->getProvider()->getProvider() : NULL;
@@ -489,12 +611,17 @@ IOReturn AnathemaPlatform::callPlatformFunction(const OSSymbol *name, bool wait,
         IOService *device = (IOService *)p1;
         UInt32 *vectors = (UInt32 *)p2, n = (UInt32)(uintptr_t)p3;
         OSArray *controllers = OSArray::withCapacity(n), *specifiers = OSArray::withCapacity(n);
-        for (UInt32 i = 0; i < n; i++)
-            if (vectors[i] < kAnIOAPICMaxGSI) addInterrupt(controllers, specifiers, ioapicName, vectors[i], ioapic->flags[vectors[i]]);
-        device->setProperty(gIOInterruptControllersKey, controllers);
-        device->setProperty(gIOInterruptSpecifiersKey, specifiers);
-        controllers->release(); specifiers->release();
-        return kIOReturnSuccess;
+        bool done = controllers && specifiers;
+        for (UInt32 i = 0; done && i < n; i++)
+            if (vectors[i] < kAnIOAPICMaxGSI) done = addInterrupt(controllers, specifiers, ioapicName, vectors[i], ioapic->flags[vectors[i]]);
+        if (done && !(device->setProperty(gIOInterruptControllersKey, controllers) && device->setProperty(gIOInterruptSpecifiersKey, specifiers))) {
+            device->removeProperty(gIOInterruptControllersKey);     // both or neither
+            device->removeProperty(gIOInterruptSpecifiersKey);
+            done = false;
+        }
+        OSSafeReleaseNULL(controllers); OSSafeReleaseNULL(specifiers);
+        if (!done) noMemory("the interrupts of ", device->getName());
+        return done ? kIOReturnSuccess : kIOReturnNoMemory;
     }
     if (name->isEqualTo("GetMessagedInterruptAddress")) {
         UInt32 vector = (UInt32)(uintptr_t)p3, *out = (UInt32 *)p4;
@@ -514,23 +641,28 @@ SInt32 AnathemaPlatform::installDeviceInterruptForGPE(IOService *, UInt32, void 
 
 // ---- methods and tables ----
 
-static OSObject *toOS(const ACPI_OBJECT *o) {
+// NULL for what has no counterpart (a reference), and with *shortOf when there was no memory.
+static OSObject *toOS(const ACPI_OBJECT *o, bool *shortOf) {
+    OSObject *made = NULL;
     switch (o->Type) {
-    case ACPI_TYPE_INTEGER: return OSNumber::withNumber(o->Integer.Value, 64);
-    case ACPI_TYPE_STRING:  return OSString::withCString(o->String.Pointer);
-    case ACPI_TYPE_BUFFER:  return OSData::withBytes(o->Buffer.Pointer, o->Buffer.Length);
+    case ACPI_TYPE_INTEGER: made = OSNumber::withNumber(o->Integer.Value, 64); break;
+    case ACPI_TYPE_STRING:  made = OSString::withCString(o->String.Pointer); break;
+    case ACPI_TYPE_BUFFER:  made = OSData::withBytes(o->Buffer.Pointer, o->Buffer.Length); break;
     case ACPI_TYPE_PACKAGE: {
         OSArray *a = OSArray::withCapacity(o->Package.Count ? o->Package.Count : 1);
         for (UINT32 i = 0; a && i < o->Package.Count; i++) {
-            OSObject *e = toOS(&o->Package.Elements[i]);
-            if (!e) e = OSNumber::withNumber(0ULL, 64);        // keep the indices of the package
-            a->setObject(e);
+            OSObject *e = toOS(&o->Package.Elements[i], shortOf);
+            if (!e && !*shortOf) e = OSNumber::withNumber(0ULL, 64);        // keep the indices of the package
+            if (!e || !a->setObject(e)) { OSSafeReleaseNULL(e); a->release(); a = NULL; break; }
             e->release();
         }
-        return a;
+        made = a;
+        break;
     }
     default: return NULL;
     }
+    if (!made) *shortOf = true;
+    return made;
 }
 
 IOReturn AnathemaPlatform::validateObject(IOACPIPlatformDevice *device, const char *name) {
@@ -574,10 +706,11 @@ IOReturn AnathemaPlatform::evaluateObject(IOACPIPlatformDevice *device, const ch
     ACPI_BUFFER out = { ACPI_ALLOCATE_BUFFER, NULL };
     ACPI_STATUS s = AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)name, &args, &out);
     if (result) *result = NULL;
-    if (ACPI_FAILURE(s)) return s == AE_NOT_FOUND ? kIOReturnNotFound : kIOReturnError;
-    if (result && out.Pointer) *result = toOS((ACPI_OBJECT *)out.Pointer);
+    if (ACPI_FAILURE(s)) return s == AE_NOT_FOUND ? kIOReturnNotFound : s == AE_NO_MEMORY ? kIOReturnNoMemory : kIOReturnError;
+    bool shortOf = false;
+    if (result && out.Pointer) *result = toOS((ACPI_OBJECT *)out.Pointer, &shortOf);
     if (out.Pointer) AcpiOsFree(out.Pointer);
-    return kIOReturnSuccess;
+    return shortOf ? kIOReturnNoMemory : kIOReturnSuccess;     // not "yes" without an answer
 }
 IOReturn AnathemaPlatform::evaluateObject(IOACPIPlatformDevice *device, const OSSymbol *name, OSObject **result,
                                           OSObject *params[], IOItemCount nparams, IOOptionBits options) {
@@ -602,7 +735,9 @@ void AnathemaPlatform::releaseGlobalLock(IOService *, UInt32 token) { AcpiReleas
 
 // ---- address spaces ----
 
-struct SpaceHandler { IOACPIAddressSpaceHandler handler; void *context; };
+// never freed, a call may still be under way when its owner takes it back; used again for the next owner
+struct SpaceHandler { IOACPIAddressSpaceHandler handler; void *context; ACPI_HANDLE node; IOACPIAddressSpaceID space; volatile UInt32 busy; SpaceHandler *next; };
+static SpaceHandler *gSpaces;
 
 static ACPI_STATUS spaceTrampoline(UINT32 function, ACPI_PHYSICAL_ADDRESS address, UINT32 width, UINT64 *value,
                                    void *context, void *) {
@@ -616,20 +751,28 @@ static ACPI_STATUS spaceTrampoline(UINT32 function, ACPI_PHYSICAL_ADDRESS addres
 
 IOReturn AnathemaPlatform::registerAddressSpaceHandler(IOACPIPlatformDevice *device, IOACPIAddressSpaceID space,
                                                        IOACPIAddressSpaceHandler handler, void *context, IOOptionBits) {
-    SpaceHandler *h = IONew(SpaceHandler, 1);       // kept: ACPICA may call it until it is removed
-    if (!h) return kIOReturnNoMemory;
-    h->handler = handler; h->context = context;
+    SpaceHandler *h = gSpaces;
+    while (h && !OSCompareAndSwap(0, 1, &h->busy)) h = h->next;
+    if (!h) {
+        if (!(h = IONew(SpaceHandler, 1))) return kIOReturnNoMemory;
+        h->busy = 1;
+        do h->next = gSpaces; while (!OSCompareAndSwapPtr(h->next, h, (void *volatile *)&gSpaces));
+    }
     ACPI_HANDLE node = device ? (ACPI_HANDLE)device->getDeviceHandle() : ACPI_ROOT_OBJECT;
-    if (ACPI_FAILURE(AcpiInstallAddressSpaceHandler(node, space, spaceTrampoline, NULL, h))) {
-        IODelete(h, SpaceHandler, 1);
-        return kIOReturnError;
+    h->handler = handler; h->context = context; h->node = node; h->space = space;
+    const ACPI_STATUS s = AcpiInstallAddressSpaceHandler(node, space, spaceTrampoline, NULL, h);
+    if (ACPI_FAILURE(s)) {
+        h->busy = 0;
+        return s == AE_NO_MEMORY ? kIOReturnNoMemory : kIOReturnError;
     }
     return kIOReturnSuccess;
 }
 void AnathemaPlatform::unregisterAddressSpaceHandler(IOACPIPlatformDevice *device, IOACPIAddressSpaceID space,
                                                      IOACPIAddressSpaceHandler, IOOptionBits) {
     ACPI_HANDLE node = device ? (ACPI_HANDLE)device->getDeviceHandle() : ACPI_ROOT_OBJECT;
-    AcpiRemoveAddressSpaceHandler(node, space, spaceTrampoline);
+    if (ACPI_FAILURE(AcpiRemoveAddressSpaceHandler(node, space, spaceTrampoline))) return;
+    for (SpaceHandler *h = gSpaces; h; h = h->next)
+        if (h->busy && h->node == node && h->space == space) { h->busy = 0; break; }
 }
 
 IOReturn AnathemaPlatform::readAddressSpace(UInt64 *value, IOACPIAddressSpaceID space, IOACPIAddress address,
@@ -672,9 +815,18 @@ void AnathemaPlatform::PMRegisterDevice(IOService *nub, IOService *device) {
 
 IOReturn AnathemaPlatform::setDevicePowerState(IOACPIPlatformDevice *device, UInt32 state) {
     static const char *method[] = { "_PS0", "_PS1", "_PS2", "_PS3" };
-    if (state > 3) return kIOReturnBadArgument;
-    AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)method[state], NULL, NULL);
-    return kIOReturnSuccess;
+    ACPI_HANDLE handle = (ACPI_HANDLE)device->getDeviceHandle(), found;
+    ACPI_STATUS status = AE_OK;
+    // looked up first: a method that uses a name nobody has fails with AE_NOT_FOUND too
+    switch (devicePower(state, [&](unsigned s) { return ACPI_SUCCESS(AcpiGetHandle(handle, (char *)method[s], &found)); },
+                        [&](unsigned s) { status = AcpiEvaluateObject(handle, (char *)method[s], NULL, NULL); return ACPI_SUCCESS(status); })) {
+        case kPowerDone: return kIOReturnSuccess;
+        case kPowerNoSuchState: return kIOReturnBadArgument;
+        case kPowerUnsupported: return kIOReturnUnsupported;
+        case kPowerFailed: break;
+    }
+    IOLog("AnathemaACPI: %s of %s failed: %s\n", method[state], device->getName(), AcpiFormatException(status));
+    return kIOReturnIOError;
 }
 IOReturn AnathemaPlatform::getDevicePowerState(IOACPIPlatformDevice *device, UInt32 *state) {
     UInt32 v = 0;

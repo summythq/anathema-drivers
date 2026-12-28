@@ -117,6 +117,7 @@ static void clear_screen(void)
     for (i = 0; i < size / 8; i++) ((volatile NvU64 *)va)[i] = 0;
     __asm__ volatile("sfence" ::: "memory");
     mk_unmap(va);
+    mk_picture_on(NULL, 0, 0, 0, "The graphics card didn't start. Continuing without it.");
     mk_trace("boot screen cleared");
 }
 
@@ -137,6 +138,14 @@ int nvc_card_gone(const nvc_gpu_desc *desc)
     mk_trace_pin_error("the card is gone: PMC_BOOT_0 reads all-ones (0xffffffff); it fell off the bus or was reset");
     mk_console("nvclean: the NVIDIA card no longer answers (reads all-ones)");
     return 1;
+}
+
+uint32_t nvc_card_look(const nvc_gpu_desc *desc)
+{
+    static volatile NvU32 *p;               /* one card draws the desktop, one thread asks, once a second: mapped once and kept */
+    if (nvc_card_id()) return nvc_card_ask();
+    if (!p) p = mk_map_phys(desc->bar[0].phys, 4, MK_CACHE_UNCACHED);
+    return p ? *p : 0;                      /* no mapping says nothing about the card */
 }
 
 /* Stop the time limit first, so it cannot fire in the middle of the undo; skip the clear if it already fired (drawing
@@ -191,6 +200,7 @@ static void guard_fire(void *unused)
         }
         after[i] = *guard_reg[i];
     }
+    mk_start_ran_late();            /* WindowServer must find a plain display when it goes on */
     mk_screen_force_release();      /* before any trace: the start's thread may hold the record's lock */
     mk_console("nvclean: the NVIDIA card did not finish starting in %u s: back to the boot screen", guard_secs);
     mk_trace_pin_error("time limit (%u s): BAR1 block 0x%08x -> 0x%08x, vf 0x%08x -> 0x%08x, drawing released", guard_secs,
@@ -464,6 +474,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     nv->dma_mask = ~0ULL;
     mk_memcpy(nv->cached_gpu_info.vbios_version, "??.??.??.??.??", 15);
 
+    nvc_card_watch_begin(desc);             /* card.c: before RM's first look at a register */
     d->queue = nvc_work_queue_create("nvc-gpu-queue");
     if (!d->queue) goto fail;
     nv->queue = d->queue;
@@ -504,7 +515,7 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
 
     note_watchdog();
     if (desc->headless) mk_console("nvclean: starting the NVIDIA card (GSP firmware); it has no outputs, the screen is another card's");
-    else mk_console("nvclean: starting the NVIDIA card (GSP firmware): the screen stands still meanwhile, at most %u s",
+    else mk_console("nvclean: Starting the graphics card ... The picture stands still meanwhile, usually for a few seconds, at most for %u.",
                     (unsigned)mk_start_limit_s());
     /* Nothing draws through BAR1 from here until the new surface is lit and the console points at it, or BAR1 is back
      * in physical mode. RM asks for a quiet console only around its own call (os_disable_console_access), but after it
@@ -573,14 +584,14 @@ fail:
 
 /* Nothing of ours calls into RM for this GPU any more: no interrupt (one being handled is waited for), no work item.
  * Linux does both between rm_disable_adapter and rm_shutdown_adapter (nv_shutdown_adapter). */
-static void quiet(nvc_dev *d)
+static int quiet(nvc_dev *d)
 {
     struct os_work_queue *q = d->queue;
     mk_mutex_lock(irq_lock);
     irq_on = 0;
     mk_mutex_unlock(irq_lock);
     d->nv.queue = d->queue = NULL;
-    if (q) nvc_work_queue_destroy(q);       /* runs what is queued first */
+    return q ? nvc_work_queue_destroy(q) : 0;       /* runs what is queued first */
 }
 
 /* The once-a-second timer arms itself again: the first wait lets a callback finish, the second takes back what it armed. */
@@ -601,7 +612,9 @@ void nvc_gpu_stop(void)
         nvc_stage("GPU stop");
         rm_disable_adapter(NULL, &d->nv);
     }
-    quiet(d);
+    /* RM still works on the card in there and holds d: nothing is taken away under it. nvc_the_dev stays, which refuses
+     * another start of the card, and the kext is never unloaded (gpu.cpp) */
+    if (quiet(d) != 0) { mk_console("nvclean: the NVIDIA card's driver is stuck and is left alone until the next restart"); return; }
     if (d->started) {
         rm_shutdown_adapter(NULL, &d->nv);
         d->started = 0;
@@ -612,7 +625,7 @@ void nvc_gpu_stop(void)
     if (d->event_locks) { rm_destroy_event_locks(NULL, &d->nv); d->event_locks = 0; }
     rc_timer_end(d);                        /* RM may have started it again meanwhile */
     if (d->rc_timer) { mk_timer_free(d->rc_timer); d->rc_timer = NULL; }
-    os_flush_work_queue(nvc_global_queue, NV_TRUE);     /* where items went after quiet() */
+    if (os_flush_work_queue(nvc_global_queue, NV_TRUE) != NV_OK) return;    /* where items went after quiet(); as above */
     nvc_the_dev = NULL;
     mk_free(d, sizeof(*d));
     /* rm_init_rm stays: RM's global state is kept for a later start, as Linux keeps it while the module is loaded */
@@ -644,6 +657,7 @@ void nvc_stack_report(const char *when)
     NvU32 n[MK_STACK_KINDS], least[MK_STACK_KINDS];
     int i;
     for (i = 0; i < MK_STACK_KINDS; i++) least[i] = mk_stack_least(i, &n[i]);
+    nvc_card_figures(1);
     mk_trace_pin("stack %s, least bytes never used: interrupts %u of %u calls, work items %u of %u, timers %u of %u", when,
                  least[MK_STACK_IRQ], n[MK_STACK_IRQ], least[MK_STACK_WORK], n[MK_STACK_WORK], least[MK_STACK_TIMER],
                  n[MK_STACK_TIMER]);

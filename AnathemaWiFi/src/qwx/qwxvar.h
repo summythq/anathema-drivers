@@ -52,6 +52,7 @@ extern uint32_t	qwx_debug;
 #endif
 
 #include "../mlme/tx_meter.h"
+#include "qwx_rxkey.h"
 
 struct qwx_softc;
 
@@ -601,6 +602,7 @@ struct hal_srng {
 
 			/* tail pointer last written to the device */
 			uint32_t written_tp;
+			uint32_t marked_tp;	/* used entries are marked up to here */
 		} dst_ring;
 
 		struct {
@@ -771,6 +773,9 @@ struct ath11k_hal {
 	/* HAL internal state for all SRNG rings.
 	 */
 	struct hal_srng srng_list[HAL_SRNG_RING_ID_MAX];
+	uint32_t odd_places;	/* the card named that are none */
+	uint32_t passed;	/* entries the card went past without writing */
+	uint32_t odd_bufs;	/* receive buffers whose number and address differ */
 
 	/* SRNG configuration table */
 	struct hal_srng_config srng_config[QWX_NUM_SRNG_CFG];
@@ -865,6 +870,7 @@ struct qwx_rx_msdu {
 	uint8_t is_frag;
 	uint8_t tid;
 	uint8_t keep_iv;	/* its packet number is the host's to check */
+	uint8_t ring;		/* REO ring, or DP_REO_DST_RING_MAX: none */
 	uint16_t peer_id;
 	uint16_t seq_no;
 };
@@ -1455,6 +1461,7 @@ struct dp_rxdma_ring {
 	struct qwx_rx_data *rx_data;
 #endif
 	int bufs_max;
+	int missing;		/* places without a buffer, no memory then */
 	uint8_t freemap[howmany(DP_RXDMA_BUF_RING_SIZE, 8)];
 };
 
@@ -1843,6 +1850,7 @@ struct qwx_softc {
 	uint32_t			sc_flags;
 	void				*sc_os;		/* the backend (QwxBackend.cpp) */
 	struct timeout			*sc_timeouts;	/* every timeout_set() one */
+	struct qwx_rx_mpdu		sc_rx_mpdu[DP_REO_DST_RING_MAX + 1];
 	int				sc_running;	/* the virtual interface is up: frames and scans may go */
 	int				sc_joined;	/* how far qwx_card_auth/assoc/run got: 0..3 */
 	struct qwx_node			sc_bss;		/* the one node: the AP we are with */
@@ -1894,7 +1902,7 @@ struct qwx_softc {
 	struct anx_tx_meter	sc_tx_meter;			/* how many data frames the card may have now */
 	uint32_t		sc_tx_nth, sc_tx_done_nth;	/* data frames given to the card; the latest one reported */
 	int			sc_tx_doubt, sc_tx_asked;	/* the watchdog took frames back; it sent an empty one */
-	uint64_t		sc_tx_done_at, sc_tx_look_at;
+	uint64_t		sc_tx_done_at, sc_tx_look_at, sc_looked_at;
 	uint32_t		qfullmsk;
 #define	QWX_MGMT_QUEUE_ID	31
 

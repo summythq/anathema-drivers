@@ -17,6 +17,7 @@
 #include <pexpert/pexpert.h>
 #include "../mk.h"
 #include "kext.h"
+#include "cutaddr.h"
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 extern "C" boolean_t lck_mtx_try_lock(lck_mtx_t *);   // what IOLockTryLock uses
@@ -576,7 +577,10 @@ void mk_timer_free(mk_timer *t)
 {
     if (!t) return;
     thread_call_cancel(t->tc);
-    if (!thread_call_free(t->tc)) mk_log("timer %p was armed again while being freed", t);
+    if (!thread_call_free(t->tc)) {
+        mk_log("timer %p was armed again while being freed: kept", t);
+        return;                 // it is going to run, and timerMain reads t
+    }
     IOFree(t, sizeof(*t));
 }
 
@@ -670,6 +674,18 @@ static PE_Video screenNew;
 static bool screenMove;
 
 // 0 when nothing draws any more; -1, with nothing held, when the framebuffer is open already.
+void mk_screen_hold_asleep(void)
+{
+    if (!screenLock) return;
+    IOLockLock(screenLock);
+    if (screenHolds++ == 0) {
+        IOService::getPlatform()->setConsoleInfo(nullptr, kPEDisableScreen);
+        screenHeldNs = mk_now_ns();
+    }
+    IOLockUnlock(screenLock);
+    IOSleep(20);            // writes still in other CPUs' write-combining buffers
+}
+
 int mk_screen_hold(void)
 {
     if (!screenLock) return 0;
@@ -684,6 +700,7 @@ int mk_screen_hold(void)
     if (!first) return 0;
     mk_trace_pin("boot screen: drawing stopped");
     IOSleep(20);        // writes still in other CPUs' write-combining buffers
+    picture_keep();
     return 0;
 }
 
@@ -745,9 +762,12 @@ void screen_move(const PE_Video *v)
 bool screen_is_open(void) { return screenOpened; }
 
 
+static uint32_t startLimit = 100;
+void mk_start_limit(uint32_t seconds) { startLimit = seconds; }
+
 uint32_t mk_start_limit_s(void)
 {
-    uint64_t s = mk_boot_arg("nvc_timeout", 100);
+    uint64_t s = mk_boot_arg("nvc_timeout", startLimit);
     return s < 10 ? 10 : s > 3600 ? 3600 : (uint32_t)s;
 }
 
@@ -760,8 +780,11 @@ void screen_start_pending(bool on)
     IOLockUnlock(screenLock);
 }
 
+static volatile bool screenWanted;     // WindowServer, or another program, has asked for the framebuffer
+bool screen_wanted(void) { return screenWanted; }
+
 // With screenLock held: waits until the start is over; is it? It ends by itself: once drawing is stopped, by its time limit.
-// Before that it waits for the Data volume, at most 30 s, and sets the resource manager up. The two limits here only back that up.
+// Before that it waits for the Data volume, at most 30 s once someone waits here, and sets the resource manager up. The two limits here only back that up.
 static bool screenWaitStart(uint64_t t0)
 {
     uint64_t deadline;
@@ -781,6 +804,7 @@ void screen_client_wait(void)
     if (!screenLock) return;
     uint64_t t0 = mk_now_ns();
     IOLockLock(screenLock);
+    screenWanted = true;
     bool waits = screenPending && !screenOpened, over = true;
     if (waits) {
         IOLockUnlock(screenLock);
@@ -848,16 +872,45 @@ int mk_boot_screen(mk_screen *s)
     return 1;
 }
 
-void mk_boot_screen_rebase(uint64_t bar1, uint64_t size)
+// The memory BARs of the graphics devices other than `card`. The registry is walked, not matched: a device that is not registered yet counts too.
+static unsigned otherDisplayBars(IOPCIDevice *card, AddrRange *out, unsigned max)
+{
+    unsigned n = 0;
+    IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+    OSOrderedSet *all = it ? it->iterateAll() : nullptr;        // starts again by itself when the registry changes
+    for (unsigned i = 0; all && i < all->getCount(); i++) {
+        IOPCIDevice *p = OSDynamicCast(IOPCIDevice, all->getObject(i));
+        if (!p || p == card || p->configRead32(kIOPCIConfigRevisionID) >> 24 != 0x03) continue;
+        for (unsigned m = 0; m < p->getDeviceMemoryCount() && n < max; m++) {
+            IODeviceMemory *mem = p->getDeviceMemoryWithIndex(m);
+            if (mem) out[n++] = { mem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), mem->getLength() };
+        }
+    }
+    OSSafeReleaseNULL(all);
+    OSSafeReleaseNULL(it);
+    return n;
+}
+
+bool mk_other_display(IOPCIDevice *card)
+{
+    AddrRange r;
+    return otherDisplayBars(card, &r, 1) != 0;
+}
+
+void mk_boot_screen_rebase(IOPCIDevice *card, uint64_t bar1, uint64_t size)
 {
     mk_screen sc;
     if (!mk_boot_screen(&sc)) return;
     mk_trace_pin("boot screen from the platform: 0x%llx %ux%u %u bpp pitch %u", sc.base, sc.width, sc.height, sc.depth,
                  sc.pitch);
     if (sc.base >= bar1 && sc.base < bar1 + size) return;
-    uint64_t lo = bar1 & 0xffffffffULL;
-    if (bar1 >> 32 && sc.base >> 32 == 0 && sc.base >= lo && sc.base < lo + size) {
-        bootScreen.base = bar1 + (sc.base - lo);
+    if (!cutAddress(sc.base, bar1, size, nullptr, 0)) return;
+    AddrRange others[32];
+    const uint64_t whole = cutAddress(sc.base, bar1, size, others, otherDisplayBars(card, others, 32));
+    if (!whole) {
+        mk_trace_pin("boot screen 0x%llx is another graphics card's, not the low half of BAR1's 0x%llx", sc.base, bar1);
+    } else {
+        bootScreen.base = whole;
         mk_trace_pin_error("boot screen 0x%llx is the low half of 0x%llx in BAR1: using the full address", sc.base,
                        bootScreen.base);
     }

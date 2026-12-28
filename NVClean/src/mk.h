@@ -146,8 +146,13 @@ int mk_boot_screen(mk_screen *s);       /* the firmware framebuffer macOS booted
 /* Stop everything that draws on the boot screen (kernel text and cursor, progress bar; a framebuffer open by
  * WindowServer waits), as Linux's console_lock does for RM. Counted: drawing resumes at the last release. Text printed
  * meanwhile still goes to the kernel log. From a thread that can block. */
+void mk_screen_hold_asleep(void);  /* the same with the framebuffer open: the caller knows that nobody draws (system sleep) */
 int mk_screen_hold(void);         /* -1: the framebuffer is open already, nothing held */
 void mk_screen_release(void);
+/* The picture from before the start and a line of text, on a surface that was just cleared: before it is shown. text NULL:
+ * nothing is wrong. va NULL: the firmware's own screen. off: before that surface goes away. (src/kext/bootpic.cpp) */
+void mk_picture_on(void *va, uint32_t pitch, uint32_t w, uint32_t h, const char *text);
+void mk_picture_off(void);
 /* Drop every hold at once (the start's time limit); the releases still to come then do nothing. */
 void mk_screen_force_release(void);
 void mk_random(void *buf, size_t n);
@@ -177,6 +182,7 @@ enum { MK_SYNC_NONE, MK_SYNC_ERRORS, MK_SYNC_ALL };
 void mk_trace_sync(int lines, int drive);
 /* 1: the boot before this one ended inside the start (a hang, a reset, a panic) */
 int mk_start_died(void);
+int mk_boot_died(void);                  /* the last boot stopped in the card's start; mk_start_died also counts the ones before it */
 
 /* ---- embedded firmware --------------------------------------------------------------------------------------- */
 /* The xz-compressed images linked into the kext by the build (see tools/embed_firmware.sh). */
@@ -209,7 +215,7 @@ enum {
     NVC_FAMILY_NONE = 0,
     NVC_FAMILY_TURING,          /* TU10x/TU11x: gsp_tu10x, PBUS/VF BAR1 block at 0x1704/0xB80F40, MMU format 2 */
     NVC_FAMILY_GB20X,           /* Blackwell GB202..GB207: gsp_ga10x, VF FUNC BAR1 block at 0xB80F60, MMU format 3 */
-    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA107 ran, the rest opt-in */
+    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
 };
 
 /* The GPU as the kext sees it: filled by the kext before nvc_gpu_start. */
@@ -240,19 +246,25 @@ typedef struct {
     uint16_t v_active, v_sync_start, v_sync_end, v_total;
     uint8_t h_sync_pos, v_sync_pos;
 } nvc_mode;
+#include "modes.h"
 
 typedef struct {
     nvc_mode mode;
+    nvc_timing shown;                           /* the monitor's timing; its size is not the picture's when the card scales */
     uint64_t phys;                              /* CPU physical address of the surface (in BAR1) */
     void *va;                                   /* kernel mapping, write-combined */
     uint32_t pitch;
     uint64_t size;
     uint8_t edid[512];
     uint32_t edid_len;
+    int dark;                                   /* no monitor: nobody sees it (kms.c) */
+    uint32_t serial;                            /* nvc_display_serial() as long as this is what the card shows */
 } nvc_display;
 
 /* The time limit for the whole start, seconds (boot-arg nvc_timeout, default 100, at least 10). */
 uint32_t mk_start_limit_s(void);
+void mk_start_limit(uint32_t seconds);  /* for this start, unless nvc_timeout is given */
+void mk_start_ran_late(void);           /* the time limit fired: before drawing is released (src/kext/fb.cpp) */
 
 /* progress, called from the start-up thread */
 typedef void nvc_progress_fn(void *ctx, const char *stage, int done, int ok);
@@ -264,6 +276,7 @@ typedef void nvc_progress_fn(void *ctx, const char *stage, int done, int ok);
  * nvc_display_start next. */
 int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx);
 void nvc_gpu_stop(void);
+int nvc_start_late(void);               /* 1: the start's time limit passed; what is stuck may still use the card */
 /* From the panic callback only (gpu.c, kms.c): the start's state, BAR1's two mode registers as found and now. */
 typedef struct nvc_panic_state { uint32_t vf, bus, vf_now, bus_now; int virt; } nvc_panic_state;
 enum { NVC_PANIC_BEFORE, NVC_PANIC_STARTING, NVC_PANIC_DONE, NVC_PANIC_LATE };
@@ -278,9 +291,27 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
+/* Monitors that come and go while the display is up: kms.c */
+int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
+void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
+uint32_t nvc_display_serial(void);
+int nvc_display_seen(void);                 /* a monitor is lit and still there */
+int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: the picture keeps its size, scaled if need be */
+int nvc_display_light(nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
+/* The modes of the lit monitor that the picture d shows can change to: so far the other rates at its size. The caller keeps l (zeroed at first) for as long as the
+ * machine runs, for the numbers. Returns how many, 0: d is not what the card shows any more. */
+int nvc_display_modes(nvc_modelist *l, const nvc_display *d);
+/* Changes to want, a mode of l whose picture has d's size; d is told what is shown then. 0: done. -1: refused, nothing has changed. -2: failed; the mode before is back with its picture,
+ * or the screen is dark and nvc_display_look finds the monitor again. */
+int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want);
+int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
 int nvc_display_flip_pending(void);
+void nvc_display_flip_forget(void);
+uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
+int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
 int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
 
 /* The GPU tests (gputest.c): start their own threads if nvc_gputest is 1 to 4, once the display is up. */

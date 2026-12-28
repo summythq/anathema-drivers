@@ -30,6 +30,7 @@ bool AnathemaAccel::start(IOService *provider)
 
 // ---- stage 2: an AGDC service for the GPU, so IOPresentment's device map finds one. The vendor hook logs
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
+#include "dpframe.h"
 #include "AGDC.h"
 #include "AnaScanout.h"
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -91,7 +92,9 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
                                              unsigned long *out, unsigned long *outSize, void *task)
 {
 	unsigned long osz = outSize ? *outSize : 0;
-	IOLog("anathema-agdc: attribute 0x%x in %p/%lu (first %lx) out %p/%lu\n", attribute, in, inSize,
+	static uint32_t calls;
+	const bool log = anaLogNow(calls++);    // (programs reach this through AGDC's user client)
+	if (log) IOLog("anathema-agdc: attribute 0x%x in %p/%lu (first %lx) out %p/%lu\n", attribute, in, inSize,
 	      (in && inSize >= 8) ? in[0] : 0UL, out, osz);
 	uint8_t *o = (uint8_t *)out;
 	// An NVIDIA card (AnathemaNouveau's: start let no other through) gets spec 19's answers in full. virtio-gpu and Bochs
@@ -117,7 +120,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			*(uint32_t *)o = 3;
 			*outSize = 4;
 		} else if (in && inSize >= 4) {
-			IOLog("anathema-agdc: GPUWrangler init flags 0x%x\n", *(uint32_t *)in);
+			if (log) IOLog("anathema-agdc: GPUWrangler init flags 0x%x\n", *(uint32_t *)in);
 		}
 		return kIOReturnSuccess;
 	case 0x5:   // set, no data, from AppleGPUWrangler for an adopted AGDC (spec 19 4.7)
@@ -127,7 +130,7 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 	              // pointers; AGDC turns them into registry IDs for user space (a registry ID here panics it)
 		IOService *fbs[8];
 		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
-		IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
+		if (log) IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
 		      n ? fbs[0]->getName() : "none", n ? fbs[0]->getRegistryEntryID() : 0ULL);
 		if (!o || osz < 0x44 || !n) return kIOReturnBadArgument;
 		if (osz < 0x3c + 8ul * n) n = (uint32_t)((osz - 0x3c) / 8);    // what fits in the reply (osz >= 0x44: n >= 1)
@@ -156,18 +159,12 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 			*(uint64_t *)(plane + 0x1c) = 1;
 			*(uint32_t *)(plane + 0x24 + 0x10) = 0x1;
 		}
-		if (q[1] == 0x02 && osz >= 0xc + 0x32c && anathemaDisplayPipesOn(getProvider())) {
-			// table 0x02 is gamma (gpu-cleanroom spec 15): one linear table for plane 0 (plane mask @4), type
-			// 0x200 @0x10, values 0.0..1.0 @0x20/@0x24 (floats, as bits), 256 points @0x28. With no entry for plane
-			// 0, CoreDisplay logged "Attempting to get capabilities from plane with no gamma"; the tables it now
-			// sends with transactions are ignored (identity, the pixels go out unchanged)
-			uint8_t *gm = o + 0xc;
-			*(uint64_t *)(gm + 0x04) = 1;
-			*(uint32_t *)(gm + 0x10) = 0x200;
-			*(uint32_t *)(gm + 0x20) = 0x00000000;   // 0.0f
-			*(uint32_t *)(gm + 0x24) = 0x3f800000;   // 1.0f
-			*(uint64_t *)(gm + 0x28) = 256;
-		}
+		// Table 0x02 is gamma, and it stays empty. With an entry there CoreDisplay hands its colour table to the
+		// display pipe (the transaction's post-gamma table) and leaves the pixels alone, and nothing here applies one:
+		// "Invert colors", Night Shift and the gamma ramps of apps did nothing. Without an entry it draws them into
+		// the frame on the GPU, as it always does with the greyscale filter. Its log line "Attempting to get
+		// capabilities from plane with no gamma" is harmless (gpu-cleanroom spec 15, 3.1). Only for a framebuffer that
+		// applies the table may an entry come back.
 		if (q[1] == 0x40 && osz >= 0xc + 0x32c) {
 			// table 0x40 is the inline buffer (IB). IOPresentment only builds InlineBufferDictionary from an
 			// entry with nonzero max height/width, and CoreDisplay calls the capabilities MALFORMED (0x2004,

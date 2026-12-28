@@ -1,3 +1,64 @@
+# The drivers
+
+As [kexts.json](../../../crates/anathema-core/data/kexts.json) has them on 2026-12-28; that file decides, this table is a copy. "Tested" is the best
+that has been seen, on at least one machine or card, not on every card named. An empty "open" means only that the list names nothing.
+
+| Driver | For | Tested on | Installed | Open |
+|---|---|---|---|---|
+| [AnathemaAMFI](AnathemaAMFI) | programs' signatures and entitlements | somebody's PC | yes |  |
+| [AnathemaSandbox](AnathemaSandbox/README.md) | the rules for programs, permission questions and downloads | emulated device only | yes |  |
+| [AnathemaACPIPlatform](AnathemaACPIPlatform) | the platform: interrupts, clock, power | somebody's PC | yes |  |
+| [AnathemaAccel](AnathemaAccel) | the display pipe without a graphics driver | somebody's PC | yes |  |
+| [AnathemaDriveGuard](AnathemaDriveGuard) | keeps macOS off the drives of a firmware RAID | emulated device only | yes |  |
+| [AnathemaVMD](AnathemaVMD) | NVMe drives behind Intel VMD; left out without AnathemaDriveGuard 1.1.0 or newer | emulated device only | yes | no real PC has run it, but it isn't marked new: the second collection would lack the driver of the drive macOS may lie on. anx_off=vmd leaves it out of a start |
+| [AnathemaRAID](AnathemaRAID) | a whole Intel RAID (mirror or stripe) as one drive, read only; left out without AnathemaDriveGuard 1.2.0 or newer | emulated device only | yes | no real RAID has met it, but it isn't marked new: it has no card of its own, looks at every drive's last sectors and never writes. anraid=0 leaves it out of a start |
+| [AnathemaUSB1](AnathemaUSB1) | USB 1.1 controllers of old PCs (UHCI, OHCI): keyboards and mice plugged straight into the PC | emulated device only | yes | no real PC has run it yet |
+| [AnathemaUSB2](AnathemaUSB2) | USB 2.0 controllers of PCs from before about 2013 (memory for Apple's own driver) | emulated device only | yes | no real PC has run it yet |
+| [AnathemaUSBMap](AnathemaUSBMap) | USB ports | somebody's PC | yes |  |
+| [AnathemaEM](AnathemaEM/README.md) | Intel gigabit Ethernet: 82540EM to I219, I210, I350 | somebody's PC | yes |  |
+| [AnathemaIGC](AnathemaIGC/README.md) | Intel 2.5 gigabit Ethernet: I225, I226 | emulated device only | yes |  |
+| [AnathemaRE](AnathemaRE) | Realtek gigabit Ethernet: RTL8111, RTL8168 | somebody's PC | yes |  |
+| [AnathemaRGE](AnathemaRGE) | Realtek 2.5 and 5 gigabit Ethernet: RTL8125, RTL8126 | somebody's PC | yes |  |
+| [AnathemaALC](AnathemaALC/README.md) | Killer E2200 to E2500 and Atheros AR816x, AR817x Ethernet | emulated device only | yes | no real PC has run it yet |
+| [AnathemaBGE](AnathemaBGE/README.md) | Broadcom gigabit Ethernet: BCM57765 family | emulated device only | yes | no real PC has run it yet |
+| [AnathemaAQ](AnathemaAQ/README.md) | Aquantia 2.5 to 10 gigabit Ethernet | emulated device only | yes | no real PC has run it yet |
+| [AnathemaIX](AnathemaIX/README.md) | Intel 10 gigabit Ethernet: 82599, X540, X550 | emulated device only | yes | no real PC has run it yet |
+| [AnathemaMSK](AnathemaMSK) | Marvell Yukon 2 gigabit Ethernet | emulated device only | yes | no real PC has run it yet |
+| [AnathemaVMX](AnathemaVMX/README.md) | the network card of VMware's virtual machines (vmxnet3) | emulated device only | yes | no real PC has run it yet |
+| [AnathemaAXEN](AnathemaAXEN) | USB Ethernet adapters with an ASIX AX88178A or AX88179 | emulated device only | no | waits for the loader's reset of the USB controllers to be seen with a real keyboard: without it QEMU's controller wrote into the kernel's memory, a panic in 15 of 15 VMs with this driver (2026-12-23); simulated only |
+| [AnathemaHDA](AnathemaHDA/README.md) | sound on the mainboard (HD Audio) | somebody's PC | yes |  |
+| [AnathemaSD](AnathemaSD) | SD card readers: Realtek PCI Express readers and standard ones (SDHCI) | emulated device only | yes | no real PC has run it yet |
+| [AnathemaFB](AnathemaFB) | displays of virtual machines | emulated device only | yes |  |
+| [AnathemaPS2](AnathemaPS2) | laptop keyboards and PS/2 touchpads | somebody's PC | yes |  |
+| [AnathemaI2CHID](AnathemaI2CHID) | laptop touchpads on I2C | somebody's PC | yes |  |
+| [AnathemaAMDGPIO](AnathemaAMDGPIO) | interrupts of AMD laptops' touchpads | emulated device only | yes |  |
+| [AnathemaGbE](AnathemaGbE) | Intel gigabit Ethernet, the older driver | emulated device only | only if the bundle has it | AnathemaEM drives the same cards |
+| [AnathemaWiFi](AnathemaWiFi/README.md) | Wi-Fi as an Ethernet interface: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE | emulated device only | only if the bundle has it | for trying a card; AnxWiFi80211 is the one with Wi-Fi in System Settings, and both match the same cards |
+| [AnxWiFi80211](AnxWiFi80211/README.md) | Wi-Fi: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE; the firmware is fetched on the person's PC | real card in a virtual machine | yes | no real PC has run it yet |
+| [AnathemaBTFirmware](AnathemaBTFirmware) | gives Intel's, Realtek's, MediaTek's and Qualcomm Atheros's (AR3012) USB Bluetooth controllers their firmware, which is fetched on the person's PC | emulated device only | only if the bundle has it | no real PC has run it yet; no real controller has had its firmware from it yet |
+| [NVClean](NVClean/README.md) | NVIDIA graphics: RTX 30 (GA104, GA107) and RTX 50; the firmware is fetched on the person's PC | real card in a virtual machine | yes |  |
+| [AnathemaMetalNub](AnathemaMetalNub/README.md) | test route from programs to an NVIDIA card | somebody's PC | no | NVClean needs no second route in an installation |
+| [AnathemaRadeon](AnathemaRadeon/README.md) | graphics and laptop panel of AMD's Ryzen 5000 processors (Cezanne, 1002:1638) | real card in a virtual machine | yes | no real PC has run it yet |
+| [AnathemaHSW](AnathemaHSW/README.md) | graphics of Intel's 4th generation Core processors (HD 4600) | real card in a virtual machine | no | no real PC has run it yet; not in 0.2.0 until its run on a real PC has passed |
+| [AnathemaPlatform](AnathemaPlatform) | laptop battery, lid and brightness | emulated device only | yes |  |
+| [AnathemaCPPC](AnathemaCPPC) | AMD processors reach their full clock sooner | somebody's PC | no | it ran on one processor, a Ryzen AI 7 350; the laptop stick (M27_LAPTOP=1) has it |
+| [AnathemaUSBConsole](AnathemaUSBConsole) | a console on a USB serial adapter | emulated device only | no | a tool for developers |
+| [AnathemaPVSCSI](AnathemaPVSCSI/README.md) | the disk controller of VMware's virtual machines (PVSCSI) | emulated device only | no | no real PC has run it yet; not chosen for an installation yet |
+
+Not drivers: `shared` (code several drivers use), `portable` (building on Linux), `tests` and `tools` (host tests and checks), `thirdparty-net` (fetches
+and builds other people's network kexts), `drivers` (drivers sent in, see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+# A new kext
+
+Add it to [kexts.json](../../../crates/anathema-core/data/kexts.json), which says whether an installation gets it; the
+core's tests fail until it is there. `always` means: linked into every collection, starts only for its own hardware and
+does nothing on any other PC. If it drives a network card, `compat.json` needs the card's ids too (a test compares them).
+A driver no real PC has run yet is `new`: it asks `anxOff("name")` ([shared/anx_off.h](shared/anx_off.h)) before it touches its
+card, `compat.json` says "new", and a PC with that card gets a second collection without the new drivers. If three starts
+in a row do not reach macOS, the loader goes back to that one by itself. Take `new` out when somebody's PC has run it.
+`anx_off=msk,ix` in the boot arguments (`anathema/xargs.txt` on the boot partition) leaves drivers out by hand.
+`build-all.sh OUTDIR` builds every kext an installation gets, for a bundle.
+
 # AnathemaAccel: a software GPU for QEMU's VGA framebuffer
 
 27's WindowServer presents only through IOPresentment, which needs an accelerator and an AGDC service for the
@@ -71,6 +132,25 @@ A port of OpenBSD's igc(4): one queue pair, one MSI-X vector, checksum offload, 
 A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vector), checksum offload,
 10G/5G/2.5G/1G/100M media, and SFP+ modules (optics and direct-attach cables) on the 82599. Built by the 27.3 stick
 with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated X550-T, X540-T2 and 82599/X520 only. See `AnathemaIX/README.md`.
+
+# AnathemaBTFirmware: firmware for USB Bluetooth controllers
+
+Intel's (8087:*), Realtek's, MediaTek's (MT7921, MT7922, MT7925) and Qualcomm Atheros's (AR3012) controllers forget their firmware when they lose power; Intel's from 2018 on are nothing but
+a boot loader without it. This kext takes the USB device before any other driver, asks the chip what it is, loads the
+file from the Data volume (`/private/var/db/anathema/firmware`, as the Wi-Fi drivers do) and has the device enumerated
+anew. Then, and at once when nothing is needed, `start()` returns false and the device is free: a standard controller of the
+Bluetooth USB class. It is no Bluetooth driver.
+
+- `btfw*.c`: the chips' side after FreeBSD's iwmbtfw, rtlbtfw and ath3kfw (BSD) and Linux's btmtk.c (ISC), without IOKit.
+  MediaTek's chips get no USB reset after loading; the device carries the property `AnathemaBTReady` instead.
+  Qualcomm's leave the bus by themselves once loaded and come back with a release number above 1. `AnathemaBTFirmware.cpp`: USB.
+- `test/model.c`: controllers that refuse what a real one would. `test/run.sh` tests against them, `test/run.sh FIRMWARE`
+  with the real files too, `test/oracle` runs FreeBSD's own programs on the same model, `test/mutate.py` breaks the code in
+  100 places and wants every one found, `test/qemu/dev-btfw.c` is the model as a USB device of QEMU.
+- `ids.py` writes the USB ids into Info.plist, one entry a vendor and maker: Realtek's and MediaTek's own by class, all others by id.
+- Unloaded by hand in the middle of a load it finishes the load first; `kmutil unload` is refused for these seconds.
+- Refused with a line in the log: Realtek files with a security key, Intel controllers that want an `-iml` file first.
+- `ioreg -rc AnathemaBTFirmware` shows `AnathemaBTState`; boot argument `anx_off=btfirmware` leaves it out.
 
 # AnathemaUSBConsole: the kernel log on a USB serial adapter
 

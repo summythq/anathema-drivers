@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>AnathemaMetalMark</key>
+	<string>@MARK@</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
@@ -15,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaAGDC</key>
@@ -139,6 +141,107 @@
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 		</dict>
+		<key>AnathemaAGDCIntel</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaAGDC</string>
+			<key>IOMatchCategory</key>
+			<string>AppleGraphicsDeviceControl</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key>
+			<string>0x00008086&amp;0x0000ffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyExistsMatch</key>
+			<string>AnathemaIntelGPU</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaAccelIntel</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOAccelDisplayPipeCapabilities</key>
+			<dict>
+				<key>DisplayPipeSupported</key>
+				<true/>
+				<key>TransactionsSupported</key>
+				<true/>
+			</dict>
+			<key>IOClass</key>
+			<string>AnathemaGA</string>
+			<key>IOMatchCategory</key>
+			<string>IOAccelerator</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key>
+			<string>0x00008086&amp;0x0000ffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyExistsMatch</key>
+			<string>AnathemaIntelGPU</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaAGDCRadeon</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaAGDC</string>
+			<key>IOMatchCategory</key>
+			<string>AppleGraphicsDeviceControl</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key>
+			<string>0x00001002&amp;0x0000ffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyExistsMatch</key>
+			<string>AnathemaRadeonGPU</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaAccelRadeon</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOAccelDisplayPipeCapabilities</key>
+			<dict>
+				<key>DisplayPipeSupported</key>
+				<true/>
+				<key>TransactionsSupported</key>
+				<true/>
+			</dict>
+			<key>IOClass</key>
+			<string>AnathemaGA</string>
+			<key>IOMatchCategory</key>
+			<string>IOAccelerator</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key>
+			<string>0x00001002&amp;0x0000ffff</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyExistsMatch</key>
+			<string>AnathemaRadeonGPU</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaMetalApps</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaMetalApps</string>
+			<key>IOMatchCategory</key>
+			<string>AnathemaMetalApps</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+		</dict>
 		<key>AnathemaAccelRender</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -182,6 +285,9 @@
 		<key>com.apple.kpi.mach</key>
 		<string>9.0</string>
 	</dict>
+	<!-- an unload by hand is refused before anything is torn down: WindowServer, framebuffers and timers use this kext -->
+	<key>OSBundleAllowUserTerminate</key>
+	<false/>
 	<key>OSBundleRequired</key>
 	<string>Root</string>
 </dict>

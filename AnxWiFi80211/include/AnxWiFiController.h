@@ -13,7 +13,10 @@
 #include "anx_abi_gen.h"
 #include "wifi_backend.h"
 #include "anx_scan_plan.h"
+#include "anx_back_to_strong.h"
 #include "anx_beacon.h"
+#include "anx_restart.h"
+#include "../../shared/start_again.h"
 
 class AnxStaInterface;
 class AnxWiFiController;
@@ -31,8 +34,14 @@ public:
 	void stop(IOService *provider) override;
 	void free() override;
 	IOWorkLoop *getWorkLoop() const override { return (IOWorkLoop *)wq; }
+	/* The controller's CoreCapture pipes keep us open for as long as it needs them: see createCoreCapture() */
+	bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
+	void handleClose(IOService *forClient, IOOptionBits options) override;
+	bool handleIsOpen(const IOService *forClient) const override;
 	IOPCIDevice *pci = nullptr;
 	IO80211WorkQueue *wq = nullptr;
+private:
+	IOService *user[2] = {};
 };
 
 #define ALOG(fmt, ...) IOLog("AnxWiFi80211: " fmt "\n", ##__VA_ARGS__)
@@ -115,6 +124,8 @@ private:
 	void onScanResult(const anxwifi::WiFiScanResult &r, const uint8_t *ies, size_t iesLen);
 	void onScanDone(int status);
 	void onLink(uint32_t state, int reason);
+	void backLook();
+	void backMove();
 	void joinTimeout(IOTimerEventSource *);
 	void testJoin(IOTimerEventSource *);
 	void lqmTick(IOTimerEventSource *);
@@ -130,6 +141,7 @@ private:
 	void postJoinFailure(uint16_t status, int linkDownReason);
 	void postDriverAvailable(bool up);
 	bool createCoreCapture();
+	void stopCoreCapture();
 	void channelList(uint8_t *out, int *n) const;
 
 	AnxWiFiBus *bus = nullptr;
@@ -151,13 +163,18 @@ private:
 	IOTimerEventSource *lqmTimer = nullptr;
 	IOTimerEventSource *restartTimer = nullptr;
 	int restartFails = 0;
-	void restartLater();
+	AnxShortRuns shortRuns;
+	bool startAgain = false;                /* start() failed for the card's sake */
+	IOReturn quietGated();
+	bool going = false;                     /* teardown() began: no handler starts anything any more */
+	void restartLater(bool failed);
+	void startFailed();
 	void restartTick(IOTimerEventSource *t);
 	void stopScan();
 	void radioIsUp();
 	anxwifi::WiFiStats lqmPrev{};
 	uint32_t lqmCount = 0;
-	bool pipesStarted = false;
+	bool logStarted = false, dataStarted = false;   /* the CoreCapture pipes */
 	/* how far start() got, for teardown() */
 	bool baseStarted = false, ifaceAttached = false, ifaceInFamily = false, ifaceStarted = false;
 	void teardown(IOService *provider);
@@ -180,9 +197,14 @@ private:
 	bool scanActive = false;
 	AnxScanPlan scanPlan{};              /* the names macOS asked for, and which scan of the card comes next */
 	anxwifi::WiFiScanRequest scanReq{};
+	bool scanWaits = false;              /* with scanActive: it starts when our own look has ended */
+	/* back to the stronger access point (anx_back_to_strong.h): our own scan runs; the link is being given up for it */
+	AnxBackToStrong back;
+	bool looking = false, moving = false;
+	uint64_t lookingMs = 0, movingMs = 0;
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
-	bool joinSecured = false, sent211 = false, leaving = false;
-	uint8_t joinBssid[6] = {};
+	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
+	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0;
 	AnxBeacon beacon{};                  /* the last one of the network we are in, for request 346 */
 	uint8_t curChannel = 0, lastChannel = 6;
 	char country[3] = { 'Z', 'Z', 0 };   /* what macOS set; until then the world (02 §3, request 51): never a guess */

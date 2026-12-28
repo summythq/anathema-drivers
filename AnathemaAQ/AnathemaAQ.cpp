@@ -102,6 +102,13 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
+#include "../shared/tx_watch.h"
+#include "../shared/net_card.h"
+#include "../shared/pci_again.h"
+#include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
+#include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -114,6 +121,7 @@
 
 extern "C" {
 #include "aq_regs.h"
+#include "../shared/anx_off.h"
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaAQ: " fmt "\n", ##__VA_ARGS__)
@@ -140,19 +148,22 @@ extern "C" {
 		AQ_WRITE_REG(sc, (reg) + 4, (uint32_t)((val) >> 32)); \
 	} while (0)
 
-/* OpenBSD's WAIT_FOR, sleeping instead of spinning for the millisecond waits */
-static inline void aqWait(unsigned us) {
-	if (us >= 1000) IOSleep(us / 1000);
-	else IODelay(us);
-}
+/* OpenBSD's WAIT_FOR; it also ends when the card is gone or the call has used up its time (shared/net_card.h) */
+#define aqWait(us) anaWait(&card, (us))
 #define WAIT_FOR(expr, us, n, errp)                             \
 	do {                                                    \
-		unsigned int _n;                                \
-		for (_n = n; (!(expr)) && _n != 0; --_n)        \
+		bool _ok;                                       \
+		for (unsigned _n = (n); !(_ok = (expr)) && _n != 0 && anaInTime(&card); --_n) \
 			aqWait((us));                           \
-		if ((errp) != NULL)                             \
-			*(errp) = (_n == 0) ? ETIMEDOUT : 0;    \
+		*(errp) = _ok ? 0 : ETIMEDOUT;                  \
 	} while (0)
+/* why it cannot be set up: said once, not at every try */
+#define WHY(fmt, ...) do { if (!lost && !card.pause) LOG(fmt, ##__VA_ARGS__); } while (0)
+
+/* How long the firmware may take to start (OpenBSD: 10 s, AQ2 20 s). start() waits that long; later, with the work loop
+ * held, a try waits a moment, and the next second's try goes on waiting for the same start. */
+enum { kFwMs = 10000, kFw2Ms = 20000, kStartMs = 25000, kIdleIntrs = 200 };
+enum Boot { kBootNeeded, kBootAsked, kBooted };
 
 #define FEATURES_MIPS		0x00000001
 #define FEATURES_TPO2		0x00000002
@@ -240,6 +251,14 @@ class AnathemaAQ : public IOEthernetController {
 public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
+		if (provider == pci && provider->isOpen(this)) provider->close(this);
+		return IOEthernetController::didTerminate(provider, options, defer);
+	}
+	void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+		IOEthernetController::detach(provider);
+		anaPCIAgain(this, provider);
+	}
 	void free() override;
 
 	bool createWorkLoop() override;
@@ -249,6 +268,15 @@ public:
 
 	IOReturn enable(IONetworkInterface *netif) override;
 	IOReturn disable(IONetworkInterface *netif) override;
+	IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+	IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+	void systemWillShutdown(IOOptionBits specifier) override {
+		anaNetShutdown(this, workLoop, specifier);
+		IOEthernetController::systemWillShutdown(specifier);
+	}
+	bool asleep;
+	void configureChip();
+	AnaTxWatch txWatch;
 	UInt32 outputPacket(mbuf_t m, void *param) override;
 
 	IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -295,7 +323,15 @@ private:
 
 	IOEthernetAddress mcList[AQ_HW_MAC_NUM];
 	uint32_t mcCount;
-	bool enabled, promisc, allMulti;
+	bool enabled, promisc, allMulti;    /* enabled: the interface is up; the card may be off all the same (running) */
+	bool running, lost;
+	AnaCard card;
+	AnaPCIBack back;
+	AnaRxWatch rxWatch, rxDry;
+	Boot boot;
+	uint64_t bootSince;         /* mach time the firmware was asked to start; given up after bootMs */
+	uint32_t bootMs;
+	uint32_t idleIntrs, probes;
 	IntrMode intrMode;
 	int intrIndex;
 
@@ -304,7 +340,9 @@ private:
 
 	bool allocDma(DmaBlock &b, size_t bytes);
 	void freeDma(DmaBlock &b);
-	bool setupInterrupt(IOService *provider);
+	AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
+	void chooseInterrupt();
+	bool registerInterrupt(IOService *provider);
 
 	int fwReboot();
 	int macSoftReset(enum aq_fw_bootloader_mode *mode);
@@ -334,14 +372,25 @@ private:
 	void rxRingReset(bool start);
 	void invalidateRxDescCache();
 	void enableIntr(bool link, bool txrx);
-	void iff();
+	bool iff();
 	void updateLinkStatus();
-	void up();
+	void linkDown();
+	bool up();
 	void down();
+	void bootAsked(uint32_t ms) { boot = kBootAsked; bootMs = ms; bootSince = mach_absolute_time(); }
+	int bootLater(const char *what);
+	bool takesWrites();
+	bool hasRings() const;
+	bool tryUp();
+	void fault(const char *why, bool deep);
+	void recover();
+	void second();
+	int irqMode() const { return intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
+	    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY; }
 
 	uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
-	void txeof();
-	void rxeof();
+	uint32_t txeof();
+	uint32_t rxeof();
 	bool interruptFilter(IOFilterInterruptEventSource *src);
 	void interrupt(IOInterruptEventSource *src, int count);
 	void tick(IOTimerEventSource *src);
@@ -372,6 +421,7 @@ bool AnathemaAQ::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaAQ::freeDma(DmaBlock &b) {
+	if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
 	if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
 	b.va = NULL;
@@ -379,12 +429,25 @@ void AnathemaAQ::freeDma(DmaBlock &b) {
 
 /* ---- firmware and reset, after OpenBSD */
 
+/* it did not come within this call: EAGAIN while the firmware still has time */
+int AnathemaAQ::bootLater(const char *what) {
+	uint64_t ns = 0;
+
+	if (boot == kBootAsked && !card.gone) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - bootSince, &ns);
+		if (ns < bootMs * 1000000ull) return EAGAIN;
+	}
+	WHY("%s", what);
+	return ETIMEDOUT;
+}
+
 /* aq1_fw_reboot */
 int AnathemaAQ::fwReboot() {
 	uint32_t ver, v = 0, boot_exit_code = 0;
 	int i, error;
 	enum aq_fw_bootloader_mode mode = FW_BOOT_MODE_UNKNOWN;
 
+	if (boot == kBootAsked) goto asked;
 	ver = AQ_READ_REG(SC, AQ_FW_VERSION_REG);
 
 	for (i = 1000; i > 0; i--) {
@@ -394,7 +457,7 @@ int AnathemaAQ::fwReboot() {
 			break;
 	}
 	if (i <= 0) {
-		LOG("F/W reset failed: neither RBL nor FLB started");
+		WHY("F/W reset failed: neither RBL nor FLB started");
 		return ETIMEDOUT;
 	}
 	rblEnabled = (boot_exit_code != 0);
@@ -405,9 +468,11 @@ int AnathemaAQ::fwReboot() {
 			goto faststart;
 	}
 
+asked:
 	error = macSoftReset(&mode);
+	if (error == EAGAIN) return error;
 	if (error != 0) {
-		LOG("MAC reset failed: %d", error);
+		WHY("MAC reset failed: %d", error);
 		return error;
 	}
 	switch (mode) {
@@ -415,10 +480,10 @@ int AnathemaAQ::fwReboot() {
 	case FW_BOOT_MODE_RBL_FLASH:
 		break;
 	case FW_BOOT_MODE_UNKNOWN:
-		LOG("F/W bootload error: unknown bootloader type");
+		WHY("F/W bootload error: unknown bootloader type");
 		return ENOTSUP;
 	case FW_BOOT_MODE_RBL_HOST_BOOTLOAD:
-		LOG("RBL> F/W host bootload not implemented (a card without flash)");
+		WHY("RBL> F/W host bootload not implemented (a card without flash)");
 		return ENOTSUP;
 	}
 
@@ -434,30 +499,29 @@ faststart:
 
 /* aq1_mac_soft_reset_rbl */
 int AnathemaAQ::macSoftResetRbl(enum aq_fw_bootloader_mode *mode) {
-	int timo;
 	uint16_t rbl_status = 0;
 
-	AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x40e1);
-	AQ_WRITE_REG(SC, AQ_FW_GLB_CPU_SEM_REG(0), 1);
-	AQ_WRITE_REG(SC, AQ_MBOXIF_POWER_GATING_CONTROL_REG, 0);
+	if (boot != kBootAsked) {
+		AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x40e1);
+		AQ_WRITE_REG(SC, AQ_FW_GLB_CPU_SEM_REG(0), 1);
+		AQ_WRITE_REG(SC, AQ_MBOXIF_POWER_GATING_CONTROL_REG, 0);
 
-	/* MAC FW will reload PHY FW if 1E.1000.3 was cleaned */
-	AQ_WRITE_REG(SC, FW_BOOT_EXIT_CODE_REG, RBL_STATUS_DEAD);
+		/* MAC FW will reload PHY FW if 1E.1000.3 was cleaned */
+		AQ_WRITE_REG(SC, FW_BOOT_EXIT_CODE_REG, RBL_STATUS_DEAD);
 
-	globalSoftwareReset();
+		globalSoftwareReset();
 
-	AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x40e0);
+		AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x40e0);
+		bootAsked(kFwMs);
+	}
 
 	/* wait for RBL to finish the boot process, up to 10 s */
-	for (timo = 10000; timo > 0; timo--) {
+	for (;;) {
 		rbl_status = AQ_READ_REG(SC, FW_BOOT_EXIT_CODE_REG) & 0xffff;
 		if (rbl_status != 0 && rbl_status != RBL_STATUS_DEAD)
 			break;
-		IOSleep(1);
-	}
-	if (timo <= 0) {
-		LOG("RBL> RBL restart failed: timeout");
-		return EBUSY;
+		if (!anaInTime(&card)) return bootLater("RBL> RBL restart failed: timeout");
+		aqWait(1000);
 	}
 	switch (rbl_status) {
 	case RBL_STATUS_SUCCESS:
@@ -470,7 +534,7 @@ int AnathemaAQ::macSoftResetRbl(enum aq_fw_bootloader_mode *mode) {
 		break;
 	case RBL_STATUS_FAILURE:
 	default:
-		LOG("unknown RBL status 0x%x", rbl_status);
+		WHY("unknown RBL status 0x%x", rbl_status);
 		return EBUSY;
 	}
 	return 0;
@@ -481,15 +545,16 @@ int AnathemaAQ::macSoftResetFlb() {
 	uint32_t v, flb_status = 0;
 	int timo;
 
+	if (boot == kBootAsked) goto asked;
 	AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x40e1);
 	/* let the hardware complete an SMBUS transaction before the global software reset */
-	IOSleep(50);
+	aqWait(50000);
 
 	/* an interrupted SPI burst may survive the global reset: clean the interface up by hand first */
 	AQ_WRITE_REG(SC, AQ_GLB_NVR_PROVISIONING2_REG, 0x00a0);
 	AQ_WRITE_REG(SC, AQ_GLB_NVR_INTERFACE1_REG, 0x009f);
 	AQ_WRITE_REG(SC, AQ_GLB_NVR_INTERFACE1_REG, 0x809f);
-	IOSleep(50);
+	aqWait(50000);
 
 	v = AQ_READ_REG(SC, AQ_FW_SOFTRESET_REG);
 	v &= ~AQ_FW_SOFTRESET_DIS;
@@ -503,38 +568,35 @@ int AnathemaAQ::macSoftResetFlb() {
 		AQ_WRITE_REG(SC, AQ_GLB_GENERAL_PROVISIONING9_REG, 1);
 
 	/* an SPI burst interrupted by the MCP reset above completes by itself */
-	IOSleep(50);
+	aqWait(50000);
 
 	/* MAC kickstart */
 	if (!fastStart) {
 		AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x180e0);
-		for (timo = 0; timo < 1000; timo++) {
+		for (timo = 0; timo < 1000 && anaInTime(&card); timo++) {
 			flb_status = AQ_READ_REG(SC, FW_MPI_DAISY_CHAIN_STATUS_REG) & 0x10;
 			if (flb_status != 0)
 				break;
-			IOSleep(1);
+			aqWait(1000);
 		}
 		if (flb_status == 0) {
-			LOG("FLB> MAC kickstart failed: timed out");
+			WHY("FLB> MAC kickstart failed: timed out");
 			return ETIMEDOUT;
 		}
 		/* F/W reset */
 		AQ_WRITE_REG(SC, AQ_FW_GLB_CTL2_REG, 0x80e0);
-		IOSleep(50);
+		aqWait(50000);
 		fastStart = true;
 	}
 	AQ_WRITE_REG(SC, AQ_FW_GLB_CPU_SEM_REG(0), 1);
 
 	globalSoftwareReset();
 
-	for (timo = 0; timo < 1000; timo++) {
-		if (AQ_READ_REG(SC, AQ_FW_VERSION_REG) != 0)
-			break;
-		IOSleep(10);
-	}
-	if (timo >= 1000) {
-		LOG("FLB> global soft reset failed");
-		return ETIMEDOUT;
+	bootAsked(kFwMs);
+asked:
+	while (AQ_READ_REG(SC, AQ_FW_VERSION_REG) == 0) {
+		if (!anaInTime(&card)) return bootLater("FLB> global soft reset failed");
+		aqWait(10000);
 	}
 	return 0;
 }
@@ -564,13 +626,11 @@ void AnathemaAQ::globalSoftwareReset() {
 
 /* aq1_fw_read_version */
 int AnathemaAQ::fwReadVersion() {
-	for (int i = 0; i < 10000; i++) {
-		fwVersion = AQ_READ_REG(SC, AQ_FW_VERSION_REG);
-		if (fwVersion != 0)
-			return 0;
-		IOSleep(1);
+	while (!anaSteady((volatile uint32_t *)(regs + AQ_FW_VERSION_REG), &fwVersion) || fwVersion == 0) {
+		if (!anaInTime(&card)) return bootLater("no F/W version");
+		aqWait(1000);
 	}
-	return EBUSY;
+	return 0;
 }
 
 /* aq1_fw_version_init */
@@ -582,23 +642,24 @@ int AnathemaAQ::fwVersionInit() {
 	} else if (major == 2 || major == 3) {
 		fw2x = true;
 	} else {
-		LOG("unsupported F/W version %u.%u.%u", major, (fwVersion >> 16) & 0xff, fwVersion & 0xffff);
+		WHY("unsupported F/W version %u.%u.%u", major, (fwVersion >> 16) & 0xff, fwVersion & 0xffff);
 		return ENOTSUP;
 	}
 
-	uint32_t hwrev = AQ_READ_REG(SC, AQ_HW_REVISION_REG);
+	uint32_t hwrev;
+	if (!anaSteady((volatile uint32_t *)(regs + AQ_HW_REVISION_REG), &hwrev)) return EIO;
 	switch (hwrev & 0x0000000f) {
 	case 0x01:
-		features |= FEATURES_AQ1_REV_A0 | FEATURES_MPI_AQ | FEATURES_MIPS;
+		features = FEATURES_AQ1_REV_A0 | FEATURES_MPI_AQ | FEATURES_MIPS;
 		break;
 	case 0x02:
-		features |= FEATURES_AQ1_REV_B0 | FEATURES_MPI_AQ | FEATURES_MIPS | FEATURES_TPO2 | FEATURES_RPF2;
+		features = FEATURES_AQ1_REV_B0 | FEATURES_MPI_AQ | FEATURES_MIPS | FEATURES_TPO2 | FEATURES_RPF2;
 		break;
 	case 0x0A:
-		features |= FEATURES_AQ1_REV_B1 | FEATURES_MPI_AQ | FEATURES_MIPS | FEATURES_TPO2 | FEATURES_RPF2;
+		features = FEATURES_AQ1_REV_B1 | FEATURES_MPI_AQ | FEATURES_MIPS | FEATURES_TPO2 | FEATURES_RPF2;
 		break;
 	default:
-		LOG("unknown revision (0x%08x)", hwrev);
+		WHY("unknown revision (0x%08x)", hwrev);
 		return ENOTSUP;
 	}
 	return 0;
@@ -621,15 +682,15 @@ int AnathemaAQ::hwInitUcp() {
 		mboxAddr = AQ_READ_REG(SC, FW_MPI_MBOX_ADDR_REG);
 		if (mboxAddr != 0)
 			break;
-		IOSleep(1);
+		aqWait(1000);
 	}
 	if (fwVersion < 0x01050006) {
-		LOG("wrong F/W version: 1.5.6 or later required, this is %u.%u.%u", fwVersion >> 24,
+		WHY("wrong F/W version: 1.5.6 or later required, this is %u.%u.%u", fwVersion >> 24,
 		    (fwVersion >> 16) & 0xff, fwVersion & 0xffff);
 		return ENOTSUP;
 	}
 	if (mboxAddr == 0)
-		LOG("NULL MBOX");
+		WHY("NULL MBOX");
 	return 0;
 }
 
@@ -643,7 +704,7 @@ int AnathemaAQ::fwDownloadDwords(uint32_t addr, uint32_t *p, uint32_t cnt) {
 		AQ_WRITE_REG(SC, AQ_FW_SEM_RAM_REG, 1);
 		v = AQ_READ_REG(SC, AQ_FW_SEM_RAM_REG);
 		if (v == 0) {
-			LOG("fw download: semaphore timeout");
+			WHY("fw download: semaphore timeout");
 			return ETIMEDOUT;
 		}
 	}
@@ -653,7 +714,11 @@ int AnathemaAQ::fwDownloadDwords(uint32_t addr, uint32_t *p, uint32_t cnt) {
 	error = 0;
 	for (; cnt > 0 && error == 0; cnt--) {
 		/* execute mailbox interface */
-		AQ_WRITE_REG_BIT(SC, AQ_FW_MBOX_CMD_REG, AQ_FW_MBOX_CMD_EXECUTE, 1);
+		if (!anaSteady((volatile uint32_t *)(regs + AQ_FW_MBOX_CMD_REG), &v)) {
+			error = EIO;
+			break;
+		}
+		AQ_WRITE_REG(SC, AQ_FW_MBOX_CMD_REG, v | AQ_FW_MBOX_CMD_EXECUTE);
 		if (features & FEATURES_AQ1_REV_B1) {
 			WAIT_FOR(AQ_READ_REG(SC, AQ_FW_MBOX_ADDR_REG) != addr, 1, 1000, &error);
 		} else {
@@ -665,7 +730,7 @@ int AnathemaAQ::fwDownloadDwords(uint32_t addr, uint32_t *p, uint32_t cnt) {
 	AQ_WRITE_REG(SC, AQ_FW_SEM_RAM_REG, 1);
 
 	if (error != 0)
-		LOG("fw download: timeout");
+		WHY("fw download: %s", error == EIO ? "the command register reads differently every time" : "timeout");
 	return error;
 }
 
@@ -680,7 +745,7 @@ int AnathemaAQ::hwReset() {
 	/* wait ack 10 times by 1ms */
 	WAIT_FOR((AQ_READ_REG(SC, AQ_INTR_CTRL_REG) & AQ_INTR_CTRL_RESET_IRQ) == 0, 1000, 10, &error);
 	if (error != 0) {
-		LOG("IRQ reset failed: %d", error);
+		WHY("IRQ reset failed: %d", error);
 		return error;
 	}
 
@@ -692,7 +757,7 @@ int AnathemaAQ::hwReset() {
 	uint32_t caps[2] = { 0, 0 };
 	error = fwDownloadDwords(mboxAddr + AQ_FW2X_MBOX_CAPS, caps, 2);
 	if (error != 0) {
-		LOG("fw2x> can't get F/W capabilities mask, error %d", error);
+		WHY("fw2x> can't get F/W capabilities mask, error %d", error);
 		return error;
 	}
 	fwCaps = caps[0] | ((uint64_t)caps[1] << 32);
@@ -713,14 +778,14 @@ int AnathemaAQ::getMacAddr() {
 	else
 		efuse_shadow_addr = AQ_READ_REG(SC, FW1X_MPI_EFUSEADDR_REG);
 	if (efuse_shadow_addr == 0) {
-		LOG("cannot get efuse addr");
+		WHY("cannot get efuse addr");
 		return ENXIO;
 	}
 	err = fwDownloadDwords(efuse_shadow_addr + (40 * 4), mac_addr, 2);
 	if (err != 0)
 		return err;
 	if (mac_addr[0] == 0 && mac_addr[1] == 0) {
-		LOG("mac address not found");
+		WHY("mac address not found");
 		return ENXIO;
 	}
 	mac_addr[0] = OSSwapHostToBigInt32(mac_addr[0]);
@@ -736,24 +801,22 @@ int AnathemaAQ::aq2InterfaceBufferRead(uint32_t reg0, uint32_t *data0, uint32_t 
 	uint32_t tid0, tid1, reg, *data, size;
 	int timo;
 
-	for (timo = 10000; timo > 0; timo--) {
+	for (timo = 1000; timo > 0 && anaInTime(&card); timo--) {
 		tid0 = AQ_READ_REG(SC, AQ2_FW_INTERFACE_OUT_TRANSACTION_ID_REG);
 		if (((tid0 & AQ2_FW_INTERFACE_OUT_TRANSACTION_ID_A) >> AQ2_FW_INTERFACE_OUT_TRANSACTION_ID_A_S) !=
 		    ((tid0 & AQ2_FW_INTERFACE_OUT_TRANSACTION_ID_B) >> AQ2_FW_INTERFACE_OUT_TRANSACTION_ID_B_S)) {
-			IODelay(10);
+			aqWait(10);
 			continue;
 		}
 		for (reg = reg0, data = data0, size = size0; size >= 4; reg += 4, data++, size -= 4)
 			*data = AQ_READ_REG(SC, reg);
 		tid1 = AQ_READ_REG(SC, AQ2_FW_INTERFACE_OUT_TRANSACTION_ID_REG);
 		if (tid0 == tid1)
-			break;
+			return 0;
+		aqWait(10);
 	}
-	if (timo == 0) {
-		LOG("interface buffer read timeout");
-		return ETIMEDOUT;
-	}
-	return 0;
+	WHY("interface buffer read timeout");
+	return ETIMEDOUT;
 }
 
 /* aq2_fw_reboot; the waits (2 s for the boot to start, 20 s for the firmware) sleep in 1 ms steps */
@@ -765,42 +828,42 @@ int AnathemaAQ::aq2FwReboot() {
 	aq2 = true;
 	features = FEATURES_AQ2;
 
-	AQ_WRITE_REG(SC, AQ2_MCP_HOST_REQ_INT_CLR_REG, 1);
-	AQ_WRITE_REG(SC, AQ2_MIF_BOOT_REG, 1);      /* reboot request */
-	for (timo = 2000; timo > 0; timo--) {
-		v = AQ_READ_REG(SC, AQ2_MIF_BOOT_REG);
-		if ((v & AQ2_MIF_BOOT_BOOT_STARTED) && v != 0xffffffff)
-			break;
-		IOSleep(1);
-	}
-	if (timo <= 0) {
-		LOG("FW reboot timeout");
-		return ETIMEDOUT;
+	if (boot != kBootAsked) {
+		AQ_WRITE_REG(SC, AQ2_MCP_HOST_REQ_INT_CLR_REG, 1);
+		AQ_WRITE_REG(SC, AQ2_MIF_BOOT_REG, 1);      /* reboot request */
+		for (timo = 2000; timo > 0; timo--) {
+			v = AQ_READ_REG(SC, AQ2_MIF_BOOT_REG);
+			if (((v & AQ2_MIF_BOOT_BOOT_STARTED) && v != 0xffffffff) || !anaInTime(&card))
+				break;
+			aqWait(1000);
+		}
+		if (timo <= 0 || card.gone) {
+			WHY("FW reboot timeout");
+			return ETIMEDOUT;
+		}
+		bootAsked(kFw2Ms);
 	}
 
-	for (timo = 20000; timo > 0; timo--) {
+	for (;;) {
 		v = AQ_READ_REG(SC, AQ2_MIF_BOOT_REG);
-		if ((v & AQ2_MIF_BOOT_FW_INIT_FAILED) || (v & AQ2_MIF_BOOT_FW_INIT_COMP_SUCCESS))
+		if (v != 0xffffffff && ((v & AQ2_MIF_BOOT_FW_INIT_FAILED) || (v & AQ2_MIF_BOOT_FW_INIT_COMP_SUCCESS)))
 			break;
 		v = AQ_READ_REG(SC, AQ2_MCP_HOST_REQ_INT_REG);
-		if (v & AQ2_MCP_HOST_REQ_INT_READY)
+		if (v != 0xffffffff && (v & AQ2_MCP_HOST_REQ_INT_READY))
 			break;
-		IOSleep(1);
-	}
-	if (timo <= 0) {
-		LOG("FW restart timeout");
-		return ETIMEDOUT;
+		if (!anaInTime(&card)) return bootLater("FW restart timeout");
+		aqWait(1000);
 	}
 
 	v = AQ_READ_REG(SC, AQ2_MIF_BOOT_REG);
 	if (v & AQ2_MIF_BOOT_FW_INIT_FAILED) {
-		LOG("FW restart failed");
+		WHY("FW restart failed");
 		return ETIMEDOUT;
 	}
 
 	v = AQ_READ_REG(SC, AQ2_MCP_HOST_REQ_INT_REG);
 	if (v & AQ2_MCP_HOST_REQ_INT_READY) {
-		LOG("firmware required (a card without flash: host-loaded firmware is not implemented, as in OpenBSD)");
+		WHY("firmware required (a card without flash: host-loaded firmware is not implemented, as in OpenBSD)");
 		return ENXIO;
 	}
 
@@ -823,11 +886,13 @@ int AnathemaAQ::aq2FwReboot() {
 		features |= FEATURES_AQ2_IFACE_B0;
 		break;
 	default:
-		LOG("unknown firmware interface version 0x%08x", v);
+		WHY("unknown firmware interface version 0x%08x", v);
 		break;
 	}
 
-	aq2InterfaceBufferRead(AQ2_FW_INTERFACE_OUT_FILTER_CAPS_REG, filter_caps, sizeof(filter_caps));
+	err = aq2InterfaceBufferRead(AQ2_FW_INTERFACE_OUT_FILTER_CAPS_REG, filter_caps, sizeof(filter_caps));
+	if (err != 0)
+		return err;
 	artFilterBaseIndex = ((filter_caps[2] & AQ2_FW_INTERFACE_OUT_FILTER_CAPS3_RESOLVER_BASE_INDEX) >>
 	    AQ2_FW_INTERFACE_OUT_FILTER_CAPS3_RESOLVER_BASE_INDEX_SHIFT) * 8;
 	return 0;
@@ -839,7 +904,7 @@ int AnathemaAQ::aq2FwWaitSharedAck() {
 
 	AQ_WRITE_REG(SC, AQ2_MIF_HOST_FINISHED_STATUS_WRITE_REG, AQ2_MIF_HOST_FINISHED_STATUS_ACK);
 	WAIT_FOR((AQ_READ_REG(SC, AQ2_MIF_HOST_FINISHED_STATUS_READ_REG) & AQ2_MIF_HOST_FINISHED_STATUS_ACK) == 0,
-	    100, 100000, &error);
+	    1000, 1000, &error);
 	return error;
 }
 
@@ -869,7 +934,7 @@ int AnathemaAQ::aq2FwReset() {
 
 	error = aq2FwWaitSharedAck();
 	if (error != 0)
-		LOG("reset timed out");
+		WHY("reset timed out");
 	return error;
 }
 
@@ -880,7 +945,7 @@ int AnathemaAQ::aq2GetMacAddr() {
 	mac_addr[0] = AQ_READ_REG(SC, AQ2_FW_INTERFACE_IN_MAC_ADDRESS_REG);
 	mac_addr[1] = AQ_READ_REG(SC, AQ2_FW_INTERFACE_IN_MAC_ADDRESS_REG + 4);
 	if (mac_addr[0] == 0 && mac_addr[1] == 0) {
-		LOG("mac address not found");
+		WHY("mac address not found");
 		return ENXIO;
 	}
 	mac_addr[0] = OSSwapHostToLittleInt32(mac_addr[0]);
@@ -895,7 +960,7 @@ int AnathemaAQ::aq2FilterArtSet(uint32_t idx, uint32_t tag, uint32_t mask, uint3
 
 	WAIT_FOR(AQ_READ_REG(SC, AQ2_ART_SEM_REG) == 1, 10, 1000, &error);
 	if (error != 0) {
-		LOG("AQ2_ART_SEM_REG timeout");
+		WHY("AQ2_ART_SEM_REG timeout");
 		return error;
 	}
 	idx += artFilterBaseIndex;
@@ -1177,12 +1242,19 @@ void AnathemaAQ::setLinkMode(uint32_t speed, uint32_t fc) {
 		}
 		AQ_WRITE_REG(SC, AQ2_FW_INTERFACE_IN_LINK_OPTIONS_REG, v);
 		if (aq2FwWaitSharedAck() != 0)
-			LOG("link mode: firmware did not take the request");
+			WHY("link mode: firmware did not take the request");
 		return;
 	}
 	if (!fw2x)
 		return;
-	uint64_t mpi_ctrl = AQ_READ64_REG(SC, FW2X_MPI_CONTROL_REG);
+	/* every bit of this word is an order to the firmware, one of them opens the eFuses: never write an odd read back */
+	uint32_t lo, hi;
+	if (!anaSteady((volatile uint32_t *)(regs + FW2X_MPI_CONTROL_REG), &lo) ||
+	    !anaSteady((volatile uint32_t *)(regs + FW2X_MPI_CONTROL_REG + 4), &hi)) {
+		WHY("link mode: the firmware's control register reads differently every time, left alone");
+		return;
+	}
+	uint64_t mpi_ctrl = (uint64_t)hi << 32 | lo;
 
 	mpi_ctrl &= ~FW2X_CTRL_RATE_MASK;
 	if (speed & AQ_LINK_10G)
@@ -1210,8 +1282,10 @@ void AnathemaAQ::setLinkMode(uint32_t speed, uint32_t fc) {
 
 /* aq_fw2x_get_mode or aq2_fw_get_mode: the link speed in Mbit/s, 0 when down */
 uint32_t AnathemaAQ::getLinkSpeed(uint32_t *fc) {
+	const uint32_t kNoAnswer = 0xffffffff;      /* it reads differently every time, or all ones */
 	if (aq2) {
-		uint32_t v = AQ_READ_REG(SC, AQ2_FW_INTERFACE_OUT_LINK_STATUS_REG);
+		uint32_t v;
+		if (!anaSteady((volatile uint32_t *)(regs + AQ2_FW_INTERFACE_OUT_LINK_STATUS_REG), &v)) return kNoAnswer;
 		uint32_t speed;
 
 		switch ((v & AQ2_FW_INTERFACE_OUT_LINK_STATUS_RATE) >> AQ2_FW_INTERFACE_OUT_LINK_STATUS_RATE_S) {
@@ -1248,7 +1322,10 @@ uint32_t AnathemaAQ::getLinkSpeed(uint32_t *fc) {
 		*fc = AQ_FC_NONE;
 		return 0;
 	}
-	uint64_t mpi_state = AQ_READ64_REG(SC, FW2X_MPI_STATE_REG);
+	uint32_t lo, hi;
+	if (!anaSteady((volatile uint32_t *)(regs + FW2X_MPI_STATE_REG), &lo) ||
+	    !anaSteady((volatile uint32_t *)(regs + FW2X_MPI_STATE_REG + 4), &hi)) return kNoAnswer;
+	uint64_t mpi_state = (uint64_t)hi << 32 | lo;
 	uint32_t speed;
 
 	if (mpi_state & FW2X_CTRL_RATE_10G)
@@ -1286,6 +1363,7 @@ void AnathemaAQ::txRingReset(bool start) {
 
 	txProd = AQ_READ_REG(SC, TX_DMA_DESC_TAIL_PTR_REG(0)) % kNumTx;
 	txCons = txProd;
+	txWatch.start = txCons;         /* the chip keeps its place across a reset: not always 0, and no progress */
 	AQ_WRITE_REG(SC, TX_DMA_DESC_WRWB_THRESH_REG(0), 0);
 
 	AQ_WRITE_REG_BIT(SC, AQ_INTR_IRQ_MAP_TX_REG(0), AQ_INTR_IRQ_MAP_TX_IRQMAP(0), kIrqVector);
@@ -1330,7 +1408,6 @@ void AnathemaAQ::rxRingReset(bool start) {
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DCAD_REG(0), RX_DMA_DCAD_HEADER_EN, 0);
 	AQ_WRITE_REG_BIT(SC, RX_DMA_DCAD_REG(0), RX_DMA_DCAD_PAYLOAD_EN, 0);
 
-	AQ_WRITE_REG_BIT(SC, RX_DMA_DESC_REG(0), RX_DMA_DESC_EN, 1);
 }
 
 /* aq_invalidate_rx_desc_cache */
@@ -1350,12 +1427,13 @@ void AnathemaAQ::enableIntr(bool link, bool txrx) {
 }
 
 /* aq_iff */
-void AnathemaAQ::iff() {
+bool AnathemaAQ::iff() {
+	bool ok = true;
 	if (aq2) {
 		uint32_t action = promisc ? AQ2_ART_ACTION_DISABLE : AQ2_ART_ACTION_DROP;
 
-		aq2FilterArtSet(AQ2_RPF_INDEX_L2_PROMISC_OFF, 0, AQ2_RPF_TAG_UC_MASK | AQ2_RPF_TAG_ALLMC_MASK, action);
-		aq2FilterArtSet(AQ2_RPF_INDEX_VLAN_PROMISC_OFF, 0, AQ2_RPF_TAG_VLAN_MASK | AQ2_RPF_TAG_UNTAG_MASK, action);
+		ok = aq2FilterArtSet(AQ2_RPF_INDEX_L2_PROMISC_OFF, 0, AQ2_RPF_TAG_UC_MASK | AQ2_RPF_TAG_ALLMC_MASK, action) == 0 &&
+		    aq2FilterArtSet(AQ2_RPF_INDEX_VLAN_PROMISC_OFF, 0, AQ2_RPF_TAG_VLAN_MASK | AQ2_RPF_TAG_UNTAG_MASK, action) == 0;
 	}
 	if (promisc) {
 		AQ_WRITE_REG_BIT(SC, RPF_L2BC_REG, RPF_L2BC_PROMISC, 1);
@@ -1374,12 +1452,14 @@ void AnathemaAQ::iff() {
 		AQ_WRITE_REG_BIT(SC, RPF_MCAST_FILTER_MASK_REG, RPF_MCAST_FILTER_MASK_ALLMULTI, 0);
 		AQ_WRITE_REG_BIT(SC, RPF_MCAST_FILTER_REG(0), RPF_MCAST_FILTER_EN, 0);
 	}
+	return ok;
 }
 
 /* aq_update_link_status */
 void AnathemaAQ::updateLinkStatus() {
 	uint32_t fc;
 	uint32_t speed = getLinkSpeed(&fc);
+	if (speed == 0xffffffff) return;
 	bool up = speed != 0;
 
 	if (up == linkActive && speed == linkSpeed)
@@ -1399,35 +1479,136 @@ void AnathemaAQ::updateLinkStatus() {
 	}
 }
 
-/* aq_up, for the one queue pair */
-void AnathemaAQ::up() {
+void AnathemaAQ::linkDown() {
+	if (linkActive) LOG("link down");
+	linkActive = false;
+	linkSpeed = 0;
+	setLinkStatus(kIONetworkLinkValid);
+}
+
+/* Does a write reach the chip? One that stands still answers reads with what it held before, often our own address already,
+ * so something else first. */
+bool AnathemaAQ::takesWrites() {
+	uint32_t want = AQ_READ_REG(SC, RPF_L2UC_LSW_REG(AQ_HW_MAC_OWN)) ^ 0xffffffff;
+	AQ_WRITE_REG(SC, RPF_L2UC_LSW_REG(AQ_HW_MAC_OWN), want);
+	bool takes = AQ_READ_REG(SC, RPF_L2UC_LSW_REG(AQ_HW_MAC_OWN)) == want;
+	AQ_WRITE_REG(SC, RPF_L2UC_LSW_REG(AQ_HW_MAC_OWN), ~want);
+	return takes && AQ_READ_REG(SC, RPF_L2UC_LSW_REG(AQ_HW_MAC_OWN)) == ~want;
+}
+
+/* the chip holds our ring addresses: false after it lost its power */
+bool AnathemaAQ::hasRings() const {
+	return AQ_READ_REG(SC, TX_DMA_DESC_BASE_ADDRLSW_REG(0)) == (uint32_t)txRing.pa &&
+	    AQ_READ_REG(SC, TX_DMA_DESC_BASE_ADDRMSW_REG(0)) == (uint32_t)(txRing.pa >> 32) &&
+	    AQ_READ_REG(SC, RX_DMA_DESC_BASE_ADDRLSW_REG(0)) == (uint32_t)rxRing.pa &&
+	    AQ_READ_REG(SC, RX_DMA_DESC_BASE_ADDRMSW_REG(0)) == (uint32_t)(rxRing.pa >> 32);
+}
+
+/* aq_up, for the one queue pair; false: the chip does not take it */
+bool AnathemaAQ::up() {
 	invalidateRxDescCache();
 	txRingReset(true);
 	rxRingReset(true);
-
 	setMacAddr(AQ_HW_MAC_OWN, enaddr);
-
+	if (!takesWrites() || !hasRings()) return false;
+	anaPCIMaster(pci, true);   /* the chip was reset, or stopped by down(), and holds the addresses of both our rings */
+	AQ_WRITE_REG_BIT(SC, RX_DMA_DESC_REG(0), RX_DMA_DESC_EN, 1);
 	AQ_WRITE_REG_BIT(SC, TPO_HWCSUM_REG, TPO_HWCSUM_IP4CSUM_EN, 1);
 	AQ_WRITE_REG_BIT(SC, TPO_HWCSUM_REG, TPO_HWCSUM_L4CSUM_EN, 1);
 	AQ_WRITE_REG_BIT(SC, RPO_HWCSUM_REG, RPO_HWCSUM_IP4CSUM_EN, 1);
 	AQ_WRITE_REG_BIT(SC, RPO_HWCSUM_REG, RPO_HWCSUM_L4CSUM_EN, 1);
-
-	iff();
-	enabled = true;
+	if (!iff() || !anaInTime(&card)) return false;
+	running = true;
+	idleIntrs = 0;
+	rxWatch = rxDry = AnaRxWatch();
 	enableIntr(true, true);
 	AQ_WRITE_REG_BIT(SC, TPB_TX_BUF_REG, TPB_TX_BUF_EN, 1);
 	AQ_WRITE_REG_BIT(SC, RPB_RPF_RX_REG, RPB_RPF_RX_BUF_EN, 1);
 	updateLinkStatus();
+	return true;
 }
 
 /* aq_down */
 void AnathemaAQ::down() {
-	enabled = false;
-	enableIntr(true, false);
+	running = false;
+	enableIntr(false, false);
 	AQ_WRITE_REG_BIT(SC, RPB_RPF_RX_REG, RPB_RPF_RX_BUF_EN, 0);
 	txRingReset(false);
 	rxRingReset(false);
 	invalidateRxDescCache();
+	IODelay(100);
+	/* no reset here: it restarts the chip's firmware, which takes seconds and the link */
+	anaPCIQuiet(pci);
+}
+
+/* the interface's half of start(): the chip from nothing where needed, firmware included, then the rings */
+bool AnathemaAQ::tryUp() {
+	if (running) return true;
+	if (!anaBegin(&card, boot == kBootAsked ? 100 : 1500)) { boot = kBootNeeded; anaPCIQuiet(pci); return false; }
+	if (boot == kBooted && !hasRings()) boot = kBootNeeded;
+	if (boot != kBooted) {
+		int error = product->aq2 ? aq2FwReboot() : fwReboot();
+		if (error != 0) {
+			if (error != EAGAIN) boot = kBootNeeded;
+			return false;
+		}
+		boot = kBootNeeded;
+		if (!anaBegin(&card, 2000) || hwReset() != 0 || hwInit(irqMode()) != 0) return false;
+		configureChip();
+		boot = kBooted;
+	}
+	if (up()) return true;
+	down();
+	boot = kBootNeeded;
+	return false;
+}
+
+/* The running chip stands still or wrote nonsense: set it up again, at once the first time, with its firmware (deep) if that
+ * did not help for a minute; then recover() tries again after pauses of a few seconds. */
+void AnathemaAQ::fault(const char *why, bool deep) {
+	if (!card.pause) LOG("%s: chip reset", why);
+	if (deep || card.pause) boot = kBootNeeded;
+	bool now = anaTrouble(&card);
+	anaBegin(&card, 200);
+	down();
+	if (now) tryUp();
+	if (!running) linkDown();
+	else if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+}
+
+/* once a second while the interface is up: is the card still there, and if it is off, does it come back? */
+void AnathemaAQ::recover() {
+	bool takes = true;
+
+	if (running) {
+		if (anaBegin(&card, 200)) {
+			anaFine(&card);
+			if (!card.pause) {
+				if (lost) LOG("the card works again");
+				lost = false;
+			}
+			if (!hasRings()) fault("the chip lost its settings", true);
+			return;
+		}
+		boot = kBootNeeded;             /* it may have been without power */
+		down();
+		linkDown();
+	} else {
+		if (boot != kBootAsked) {
+			if (!anaAgain(&card)) return;
+			/* a few accesses instead of a whole start; now and then a start all the same */
+			takes = takesWrites() || ++probes % 16 == 0;
+		}
+		if (takes && tryUp()) {
+			if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+			return;
+		}
+		if (boot == kBootAsked) return;         /* the firmware is still starting */
+	}
+	if (takes) anaFailed(&card);
+	else anaTrouble(&card);
+	if (!lost) LOG("the card %s, trying again now and then", anaAnswers(&card) ? "cannot be set up" : "no longer answers");
+	lost = true;
 }
 
 /* ---- data path */
@@ -1437,7 +1618,7 @@ void AnathemaAQ::down() {
 UInt32 AnathemaAQ::outputPacket(mbuf_t m, void *) {
 	size_t len = mbuf_pkthdr_len(m);
 
-	if (!enabled || !linkActive || len > kMaxFrame || len < 14) {
+	if (!running || !linkActive || len > kMaxFrame || len < 14) {
 		freePacket(m);
 		if (stats) stats->outputErrors++;
 		return kIOReturnOutputDropped;
@@ -1486,14 +1667,17 @@ UInt32 AnathemaAQ::outputPacket(mbuf_t m, void *) {
 }
 
 /* aq_txeof: the frames were copied out, so only the ring space is given back */
-void AnathemaAQ::txeof() {
+uint32_t AnathemaAQ::txeof() {
 	uint32_t head = AQ_READ_REG(SC, TX_DMA_DESC_HEAD_PTR_REG(0)) & 0x1fff;
-	if (head < kNumTx)
-		txCons = head;
+	uint32_t done = (head + kNumTx - txCons) % kNumTx;
+	if (head >= kNumTx || done > (txProd + kNumTx - txCons) % kNumTx)
+		return 0;       /* no place between what it sent and what we gave it: not an answer */
+	txCons = head;
+	return done;
 }
 
 /* aq_rxeof, with the frame copied out of its slot's buffer into a new mbuf */
-void AnathemaAQ::rxeof() {
+uint32_t AnathemaAQ::rxeof() {
 	uint32_t done = 0, queued = 0, bytes = 0, errs = 0;
 
 	while (done < kNumRx - 1) {
@@ -1559,44 +1743,83 @@ void AnathemaAQ::rxeof() {
 	/* IONetworkingFamily on 27 leaves the BSD input counters at 0: count received frames there ourselves */
 	if (queued || errs)
 		ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
+	return done;
 }
 
+/* A message that announces nothing is turned away here, else a storm of them keeps the work loop busy. What the queues hold
+ * is asked of our own memory: OpenBSD reads the status register only where all causes share one vector, as here. */
 bool AnathemaAQ::interruptFilter(IOFilterInterruptEventSource *) {
-	if (intrMode != kIntrLegacy)
-		return true;   /* our own message */
 	uint32_t status = AQ_READ_REG(SC, AQ_INTR_STATUS_REG);
-	if (status == 0 || status == 0xffffffff)
+	if (status == 0xffffffff) return false;
+	if (intrMode != kIntrLegacy) {
+		if (!running) return false;
+		if (status || txProd != txCons || (((volatile union aq_rx_desc *)rx)[rxNext].wb.status & AQ_RXDESC_STATUS_DD)) return true;
+		AQ_WRITE_REG(SC, AQ_INTR_MASK_REG, 1u << kIrqVector);   /* auto-mask took it out */
+		return false;
+	}
+	if (status == 0)
 		return false;  /* a shared line, not ours */
 	AQ_WRITE_REG(SC, AQ_INTR_MASK_CLR_REG, 0xffffffff);
 	return true;
 }
 
 /* aq_intr: queue and link on the one vector */
-void AnathemaAQ::interrupt(IOInterruptEventSource *, int) {
+void AnathemaAQ::interrupt(IOInterruptEventSource *src, int) {
+	if (!running || !anaBegin(&card, 200)) return;  /* gone: the next tick sees it too */
 	uint32_t status = AQ_READ_REG(SC, AQ_INTR_STATUS_REG);
-
 	AQ_WRITE_REG(SC, AQ_INTR_STATUS_CLR_REG, status | (1u << kIrqVector));
-	updateLinkStatus();
-	if (enabled) {
-		txeof();
-		rxeof();
-		if (queue && txFree() > 0)
-			queue->service(IOBasicOutputQueue::kServiceAsync);
+	uint32_t served = txeof();
+	served += rxeof();
+	if (served) {
+		idleIntrs = 0;
+	} else {
+		updateLinkStatus();
+		/* a cause that never goes away calls us again at once, for ever */
+		if (src && ++idleIntrs >= kIdleIntrs) {
+			idleIntrs = 0;
+			fault("interrupts without end", false);
+			return;
+		}
 	}
+	if (queue && txFree() > 0)
+		queue->service(IOBasicOutputQueue::kServiceAsync);
 	/* auto-mask took the vector out: give it back (OpenBSD relies on the status clear above alone) */
 	AQ_WRITE_REG(SC, AQ_INTR_MASK_REG, 1u << kIrqVector);
 }
 
-/* once a second: link changes and anything a lost interrupt left behind */
 void AnathemaAQ::tick(IOTimerEventSource *src) {
-	updateLinkStatus();
-	if (enabled) {
-		txeof();
-		rxeof();
-		if (queue && txFree() > 0)
-			queue->service(IOBasicOutputQueue::kServiceAsync);
-	}
+	if (!enabled) return;
+	second();
 	src->setTimeoutMS(1000);
+}
+
+/* once a second: is the card there, link changes, and anything a lost interrupt left behind */
+void AnathemaAQ::second() {
+	if (anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, running)) {
+		LOG("the card lost its power, its settings are back");
+		boot = kBootNeeded;
+	}
+	recover();
+	if (!running) return;
+	idleIntrs = 0;
+	updateLinkStatus();
+	interrupt(NULL, 0);
+	if (!running) return;
+	/* pause frames are not negotiated (AQ_FC_NONE), so only a missing link may hold frames back */
+	if (txWatch.stalled(txProd != txCons, txCons, !linkActive)) {
+		if (stats) stats->outputErrors++;
+		fault("nothing sent for seconds", true);
+		return;
+	}
+	if (int look = anaRxLook(&rxWatch, rxNext, kNumRx,
+	    [this](uint32_t i) { return !(((volatile union aq_rx_desc *)rx)[i].wb.status & AQ_RXDESC_STATUS_DD); })) {
+		if (look == kRxRestart) { fault("receiving stands still", false); return; }
+	}
+	/* All reports lost: our ring looks idle for ever, but the chip has taken every buffer it was given and waits for more. */
+	bool taken = (AQ_READ_REG(SC, RX_DMA_DESC_HEAD_PTR_REG(0)) & 0x1fff) == (rxNext + kNumRx - 1) % kNumRx;
+	if (anaRxLook(&rxDry, rxNext, 1, [&](uint32_t) {
+	    return !taken || (((volatile union aq_rx_desc *)rx)[rxNext].wb.status & AQ_RXDESC_STATUS_DD) != 0; }))
+		fault("receive reports got lost", false);
 }
 
 /* ---- IOKit glue */
@@ -1611,7 +1834,7 @@ IOWorkLoop *AnathemaAQ::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaAQ::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 /* MSI-X with one vector, else MSI, else the legacy line (OpenBSD tries them in the same order) */
-bool AnathemaAQ::setupInterrupt(IOService *provider) {
+void AnathemaAQ::chooseInterrupt() {
 	intrMode = kIntrLegacy;
 	intrIndex = 0;
 	UInt32 want = 0;
@@ -1627,6 +1850,10 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 			break;
 		}
 	}
+}
+
+/* After the chip's first reset: macOS lets the card transfer from here on, whatever we set before (shared/pci_quiet.h) */
+bool AnathemaAQ::registerInterrupt(IOService *provider) {
 	irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
 	    OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaAQ::interrupt),
 	    OSMemberFunctionCast(IOFilterInterruptAction, this, &AnathemaAQ::interruptFilter),
@@ -1634,13 +1861,13 @@ bool AnathemaAQ::setupInterrupt(IOService *provider) {
 	if (!irq || workLoop->addEventSource(irq) != kIOReturnSuccess)
 		return false;
 	irq->enable();
+	anaPCIQuiet(pci);
 	return true;
 }
 
 /* aq_attach */
 bool AnathemaAQ::start(IOService *provider) {
-	int irqmode;
-
+	if (anxOff("aq")) return false;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return false;
 	pci->retain();   /* released in free() */
@@ -1653,11 +1880,14 @@ bool AnathemaAQ::start(IOService *provider) {
 	if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
 	if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
-	pci->setBusMasterEnable(true);
+	anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+	anaKeepBack(pci);
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map) { LOG("cannot map BAR0"); goto fail; }
 	regs = (volatile uint8_t *)map->getVirtualAddress();
+	card.alive = (volatile uint32_t *)(regs + AQ_HW_REVISION_REG);
+	if (!anaBegin(&card, kStartMs)) { LOG("the card does not answer"); goto fail; }
 
 	if (!allocDma(txRing, kNumTx * sizeof(struct aq_tx_desc)) ||
 	    !allocDma(rxRing, kNumRx * sizeof(union aq_rx_desc)) ||
@@ -1668,14 +1898,17 @@ bool AnathemaAQ::start(IOService *provider) {
 	tx = (struct aq_tx_desc *)txRing.va;
 	rx = (union aq_rx_desc *)rxRing.va;
 
-	if (!setupInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
-	irqmode = intrMode == kIntrMSIX ? AQ_INTR_CTRL_IRQMODE_MSIX :
-	    intrMode == kIntrMSI ? AQ_INTR_CTRL_IRQMODE_MSI : AQ_INTR_CTRL_IRQMODE_LEGACY;
-
+	chooseInterrupt();
 	if ((product->aq2 ? aq2FwReboot() : fwReboot()) != 0) goto fail;
 	if (hwReset() != 0) goto fail;
 	if (getMacAddr() != 0) goto fail;
-	if (hwInit(irqmode) != 0) goto fail;
+	if ((enaddr[0] & 1) || !(enaddr[0] | enaddr[1] | enaddr[2] | enaddr[3] | enaddr[4] | enaddr[5])) {
+		LOG("no valid station address (%02x:%02x:%02x:%02x:%02x:%02x)", enaddr[0], enaddr[1], enaddr[2], enaddr[3], enaddr[4], enaddr[5]);
+		goto fail;
+	}
+	if (hwInit(irqMode()) != 0) goto fail;
+	if (!takesWrites()) { LOG("the card cannot be set up"); goto fail; }
+	if (!registerInterrupt(provider)) { LOG("cannot register the interrupt"); goto fail; }
 
 	timer = IOTimerEventSource::timerEventSource(this,
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaAQ::tick));
@@ -1706,36 +1939,18 @@ bool AnathemaAQ::start(IOService *provider) {
 		setCurrentMedium(mediumAuto);
 	}
 
-	/* interrupt moderation, as OpenBSD's attach: up to 20k interrupts a second, in 2 us units */
-	if (aq2) {
-		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MIN, 20);
-		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MAX, 200);
-		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_EN, 1);
-	} else {
-		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MIN, 20);
-		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MAX, 200);
-		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_EN, 1);
-	}
-	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MIN, 6);
-	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MAX, 60);
-	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_EN, 1);
-	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_WRWB_EN, 0);
-	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_MODERATE_EN, 1);
-	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_WRWB_EN, 0);
-	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_MODERATE_EN, 1);
-
-	/* the link is negotiated from attach on, as OpenBSD does (aq_set_linkmode(AQ_LINK_AUTO): 100M to 10G, so 10M
-	 * only when asked for) */
-	linkRequest = product->rates & AQ_LINK_ALL;
-	setLinkMode(linkRequest, AQ_FC_NONE);
-	enableIntr(true, false);
+	configureChip();
+	boot = kBooted;
+	txRingReset(true);          /* hasRings() asks for these addresses; both rings stay off */
+	rxRingReset(true);
+	AQ_WRITE_REG_BIT(SC, TX_DMA_DESC_REG(0), TX_DMA_DESC_EN, 0);
 
 	queue = getOutputQueue();
+	if (!queue) { LOG("cannot create the output queue"); goto fail; }
 	if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
 	setLinkStatus(kIONetworkLinkValid);
 	netif->registerService();
 	registerService();
-	timer->setTimeoutMS(1000);
 	LOG("%s (1d6a:%04x rev %u), %s, F/W %u.%u.%u, MAC %02x:%02x:%02x:%02x:%02x:%02x, %s", product->name, dev,
 	    pci->configRead8(kIOPCIConfigRevisionID),
 	    aq2 ? ((features & FEATURES_AQ2_IFACE_B0) ? "Atlantic2 B0" : (features & FEATURES_AQ2_IFACE_A0) ?
@@ -1758,12 +1973,16 @@ void AnathemaAQ::stop(IOService *provider) {
 		netif->release();
 		netif = NULL;
 	}
+	enabled = false;
+	if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
 	if (regs) {
-		if (enabled) down();
+		anaBegin(&card, 200);
+		if (running) down();
 		enableIntr(false, false);
 	}
-	if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
 	if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+	anaPCIQuiet(pci);
+	anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaAQ");
 	if (pci) pci->close(this);
 	regs = NULL;
 	super::stop(provider);
@@ -1788,21 +2007,87 @@ bool AnathemaAQ::configureInterface(IONetworkInterface *interface) {
 	return true;
 }
 
+/* the rest of aq_attach that is chip state: interrupt moderation, link negotiation */
+void AnathemaAQ::configureChip() {
+	/* interrupt moderation, as OpenBSD's attach: up to 20k interrupts a second, in 2 us units */
+	if (aq2) {
+		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MIN, 20);
+		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_MAX, 200);
+		AQ_WRITE_REG_BIT(SC, AQ2_TX_INTR_MODERATION_CTL_REG(0), AQ2_TX_INTR_MODERATION_CTL_EN, 1);
+	} else {
+		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MIN, 20);
+		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_MAX, 200);
+		AQ_WRITE_REG_BIT(SC, TX_INTR_MODERATION_CTL_REG(0), TX_INTR_MODERATION_CTL_EN, 1);
+	}
+	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MIN, 6);
+	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_MAX, 60);
+	AQ_WRITE_REG_BIT(SC, RX_INTR_MODERATION_CTL_REG(0), RX_INTR_MODERATION_CTL_EN, 1);
+	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_WRWB_EN, 0);
+	AQ_WRITE_REG_BIT(SC, TX_DMA_INT_DESC_WRWB_EN_REG, TX_DMA_INT_DESC_MODERATE_EN, 1);
+	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_WRWB_EN, 0);
+	AQ_WRITE_REG_BIT(SC, RX_DMA_INT_DESC_WRWB_EN_REG, RX_DMA_INT_DESC_MODERATE_EN, 1);
+
+	/* the link is negotiated from attach on, as OpenBSD does (aq_set_linkmode(AQ_LINK_AUTO): 100M to 10G, so 10M
+	 * only when asked for) */
+	if (!linkRequest) linkRequest = product->rates & AQ_LINK_ALL;
+	setLinkMode(linkRequest, AQ_FC_NONE);
+	enableIntr(true, false);
+}
+
 IOReturn AnathemaAQ::enable(IONetworkInterface *) {
 	if (enabled) return kIOReturnSuccess;
-	up();
+	enabled = true;
+	lost = false;
+	card.pause = card.next = 0;
+	if (!tryUp() && boot != kBootAsked) {   /* the interface is up all the same, and recover() keeps trying */
+		anaFailed(&card);
+		LOG("the card %s, trying again now and then", anaAnswers(&card) ? "cannot be set up" : "no longer answers");
+		lost = true;
+	}
 	queue->setCapacity(1024);
 	queue->start();
+	timer->setTimeoutMS(1000);
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaAQ::disable(IONetworkInterface *) {
 	if (!enabled) return kIOReturnSuccess;
+	enabled = false;
 	queue->stop();
 	queue->flush();
 	queue->setCapacity(0);
-	down();
+	timer->cancelTimeout();
+	anaBegin(&card, 200);
+	if (running) down();
+	linkDown();
 	return kIOReturnSuccess;
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the rings and the chip up again.
+ * The chip's firmware and everything attach set up is gone as well: that part of attach runs again in enable(). No register
+ * is touched here: stop() may run beside it when the card is pulled out.
+ */
+IOReturn AnathemaAQ::registerWithPolicyMaker(IOService *policyMaker) {
+	static IOPMPowerState states[2] = {
+		{kIOPMPowerStateVersion1, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+	};
+	return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaAQ::setPowerState(unsigned long state, IOService *) {
+	if (state && asleep) {
+		pci->setMemoryEnable(true);
+		boot = kBootNeeded;
+		LOG("awake");
+	} else if (!state && !asleep) {
+		LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
+	}
+	asleep = state == 0;
+	anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
+	return IOPMAckImplied;
 }
 
 IOReturn AnathemaAQ::getHardwareAddress(IOEthernetAddress *addr) {
@@ -1812,18 +2097,18 @@ IOReturn AnathemaAQ::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaAQ::setHardwareAddress(const IOEthernetAddress *addr) {
 	memcpy(enaddr, addr->bytes, ETHER_ADDR_LEN);
-	setMacAddr(AQ_HW_MAC_OWN, enaddr);
+	if (running) setMacAddr(AQ_HW_MAC_OWN, enaddr);
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaAQ::setPromiscuousMode(bool active) {
 	promisc = active;
-	if (enabled) iff();
+	if (running && anaBegin(&card, 300)) iff();
 	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaAQ::setMulticastMode(bool active) {
-	if (!active) { mcCount = 0; allMulti = false; if (enabled) iff(); }
+	if (!active) { mcCount = 0; allMulti = false; if (running && anaBegin(&card, 300)) iff(); }
 	return kIOReturnSuccess;
 }
 
@@ -1832,7 +2117,7 @@ IOReturn AnathemaAQ::setMulticastList(IOEthernetAddress *addrs, UInt32 count) {
 	allMulti = count >= AQ_HW_MAC_NUM;
 	mcCount = allMulti ? 0 : count;
 	for (UInt32 i = 0; i < mcCount; i++) mcList[i] = addrs[i];
-	if (enabled) iff();
+	if (running && anaBegin(&card, 300)) iff();
 	return kIOReturnSuccess;
 }
 
@@ -1848,7 +2133,7 @@ IOReturn AnathemaAQ::selectMedium(const IONetworkMedium *medium) {
 	linkRequest = medium == medium10000 ? AQ_LINK_10G : medium == medium5000 ? AQ_LINK_5G :
 	    medium == medium2500 ? AQ_LINK_2G5 : medium == medium1000 ? AQ_LINK_1G :
 	    medium == medium100 ? AQ_LINK_100M : medium == medium10 ? AQ_LINK_10M : product->rates & AQ_LINK_ALL;
-	setLinkMode(linkRequest, AQ_FC_NONE);
+	if (running && anaBegin(&card, 1000)) setLinkMode(linkRequest, AQ_FC_NONE);
 	setSelectedMedium(medium);
 	return kIOReturnSuccess;
 }

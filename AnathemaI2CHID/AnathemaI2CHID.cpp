@@ -5,9 +5,14 @@
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
-// else it is polled every 8 ms, as is one whose interrupt never comes or never stops. A device that repeats its last
-// report when it has none does not move the pointer with it (input_watch.h, for both). A precision
-// touchpad stays in its mouse mode. A controller without a PNP0C50 device below it in ACPI is left alone: desktops have
+// else it is polled every 8 ms, as is one whose interrupt does not come or does not stop, until a later try finds that it
+// works again (InputRetry). A device that repeats its last
+// report when it has none does not move the pointer with it (input_watch.h, for both). One that does not answer is
+// tried again after pauses that grow (pause_read in i2chid.h), its interrupt switched off meanwhile.
+//   AnathemaTrackpad   beside a precision touchpad, what Apple's multitouch drivers take for a trackpad (apple_trackpad.h).
+// The pad starts as a mouse. When Apple's driver switches multitouch on it is asked for fingers, and they go there; without
+// that driver in the kext collection (M27_TRACKPAD), or with boot-arg anpadgesture=0, it stays a mouse. A controller without
+// a PNP0C50 device below it in ACPI is left alone: desktops have
 // these controllers too. "AnathemaI2CHID state" in the registry, on the controller's nub, says how far it came.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
@@ -21,10 +26,14 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include "i2chid.h"
+#include "apple_trackpad.h"
+#include "touch_track.h"
+#include "touch_again.h"
 #include "../shared/input_watch.h"
 
-enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
+enum { kMaxDevices = 4, kMaxInput = 1024, kOthers = 8 };
 
 static OSObject *evaluate(IORegistryEntry *e, const char *name, OSObject **args = nullptr, IOItemCount count = 0) {
     if (!e || !e->metaCast("IOACPIPlatformDevice")) return nullptr;
@@ -58,11 +67,14 @@ struct Controller {
 };
 static uint32_t mmioRead(void *c, uint32_t r) { return *(volatile uint32_t *)(((Controller *)c)->base + r); }
 static void mmioWrite(void *c, uint32_t r, uint32_t v) { *(volatile uint32_t *)(((Controller *)c)->base + r) = v; }
-static void mmioDelay(void *, uint32_t us) { IODelay(us); }
+static void mmioDelay(void *, uint32_t us) { if (us < DW_NAP_US) IODelay(us); else IOSleep(us / 1000); }
 
-static bool transfer(Controller *c, uint8_t address, const uint8_t *w, size_t wn, uint8_t *r, size_t rn) {
+static bool transfer(Controller *c, uint8_t address, const uint8_t *w, size_t wn, uint8_t *r, size_t rn,
+                     bool patient = false, bool *stuck = nullptr) {
     IOLockLock(c->lock);
+    c->bus.patient = patient;
     bool ok = dw_init(&c->bus, address) && dw_transfer(&c->bus, w, wn, r, rn);
+    if (stuck) *stuck = c->bus.stuck;
     IOLockUnlock(c->lock);
     return ok;
 }
@@ -70,6 +82,94 @@ static bool readRegister(Controller *c, uint8_t address, uint16_t reg, uint8_t *
     uint8_t w[2] = {(uint8_t)reg, (uint8_t)(reg >> 8)};
     return transfer(c, address, w, 2, out, n);
 }
+
+// ---------------------------------------------------------------- a precision touchpad as an Apple trackpad
+
+static uint32_t nowTicks() {            // 100 us
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return (uint32_t)(ns / 100000);
+}
+
+class AnathemaTrackpad : public IOHIDDevice {
+    OSDeclareDefaultStructors(AnathemaTrackpad)
+public:
+    AppleTrackpad mt;
+    TouchTrack track = {};
+    TouchAssembler assembler;
+    uint32_t location;
+    uint8_t asked;                          // what feature report 1 was last asked about
+    volatile bool on;                       // Apple's driver has switched multitouch on
+    volatile bool switched;                 // and that is news to the thread that reads: what was down before is over
+    void (*fingers)(IOHIDDevice *pad);      // asks the pad for fingers or for a mouse, as "on" says
+    IOHIDDevice *device;                    // the pad, retained: Apple's driver may still ask when it is gone
+
+    void free() override { OSSafeReleaseNULL(device); IOHIDDevice::free(); }
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        *descriptor = IOBufferMemoryDescriptor::withBytes(AppleTrackpad::kDescriptor, sizeof(AppleTrackpad::kDescriptor), kIODirectionOut);
+        return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("I2C"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
+    OSString *newProductString() const override { return OSString::withCString("Trackpad"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("Anathema"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(AppleTrackpad::kVendor, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(AppleTrackpad::kProduct, 32); }
+    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(0x804, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(location, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kHIDPage_GenericDesktop, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_GD_Mouse, 32); }
+
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options = 0) override {
+        uint8_t b[2] = {};
+        if (!report || report->prepare() != kIOReturnSuccess) return kIOReturnBadArgument;
+        const bool whole = report->readBytes(0, b, 2) == 2;
+        report->complete();
+        if (whole && (options & 0xff) == 1) asked = b[1];
+        if (whole && (options & 0xff) == 2 && type == kIOHIDReportTypeFeature && on != (b[1] != 0)) {
+            on = b[1] != 0;
+            switched = true;
+            IOLog("AnathemaI2CHID: trackpad: multitouch %s\n", b[1] ? "on" : "off");
+            fingers(device);
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits options = 0) override {
+        const uint8_t id = options & 0xff;
+        uint8_t out[AppleTrackpad::kFeatureMax];
+        const size_t n = id == 1 ? mt.answer(asked, out) : mt.feature(id, out);
+        if (!n || !report) return kIOReturnUnsupported;
+        report->writeBytes(0, out, n);
+        return kIOReturnSuccess;
+    }
+    void emit(const AppleTrackpad::Reports &r) {
+        for (unsigned i = 0; on && i < r.count; ++i) {
+            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], r.length[i], kIODirectionOut);
+            if (d) { handleReport(d, kIOHIDReportTypeInput, 0); d->release(); }
+        }
+    }
+    // with multitouch off nobody hears of a lift: without this the finger is there again when it comes back on
+    void news() { if (on && switched) { switched = false; reset(); } }
+    void feed(const uint8_t *p, size_t n) {
+        news();
+        if (assembler.take(mt.pad, p, n, nowTicks())) track.take(assembler.frame, tell());
+    }
+    // it was read, and had nothing new (repeats: only what it said last). Only then may a rest or a lost lift be guessed at:
+    // a report that waits behind a late interrupt is no lost one
+    void nothing(bool repeats, bool gone) { news(); track.nothing(nowTicks(), repeats, gone, tell()); }
+    void reset() { assembler.missing = 0; track.reset(tell()); }
+    struct Tell {
+        AnathemaTrackpad *to;
+        void operator()(const TouchFrame &f) const {
+            AppleTrackpad::Reports r;
+            to->mt.convert(f, r);
+            to->emit(r);
+        }
+    };
+    Tell tell() { return {this}; }
+};
+OSDefineMetaClassAndStructors(AnathemaTrackpad, IOHIDDevice)
 
 // ---------------------------------------------------------------- one HID device
 
@@ -83,13 +183,31 @@ public:
     uint8_t buffer[kMaxInput];
     IOInterruptEventSource *interrupt;      // none: polled
     bool polled;
+    bool brought;                           // the last read did
+    bool paused;                    // its interrupt is off until it answers again
+    BusPause pause;
     InputWatch watch;
     InputRepeat repeat;
     uint64_t lastRead;              // when the last read ended, in absolute time
     uint32_t due;                   // the next read by the clock
     uint32_t reports, empty, bad;   // handed on, "nothing to report", failed or senseless
     char wired[112];                // its interrupt in words
+    AnathemaTrackpad *trackpad;     // a precision touchpad's second face
+    uint32_t others, askAt;         // reports in a row that were not the pad's fingers, and after how many it is asked again
+    uint32_t askedAgain;
+    IOLock *mode;                   // for what the pad is asked to be: Apple's driver, waking and the work loop all ask
+    bool over;                      // the driver goes: nothing more to the pad
+    InputRetry retry;               // an interrupt that was given up, while `polled`
+    uint32_t retryMs, since;        // its next try after so long, 0: none before a wake; its reports when it was last found to work
+    uint64_t lost, lastNews;        // when it was given up, and when anything last came
+    const char *why;
+    mutable uint8_t mice[4];        // the report ids of its mice
+    mutable unsigned miceCount;
+    uint16_t held[4];               // the size of the last report of each, if anything was set in it
+    uint64_t answered;              // when it last did
+    mutable touch_panel::TouchAgain again;       // a touch screen's fingers, as macOS heard them last
 
+    void free() override { if (mode) IOLockFree(mode); IOHIDDevice::free(); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
         if (!d) return kIOReturnNoMemory;
@@ -100,6 +218,11 @@ public:
         }
         size_t n = hid_mouse_only((uint8_t *)d->getBytesNoCopy(), hid.report_desc_length);
         if (n != hid.report_desc_length) d->setLength(n);
+        miceCount = hid_mice((const uint8_t *)d->getBytesNoCopy(), n, mice, 4);
+        if (IOBufferMemoryDescriptor *copy = IOBufferMemoryDescriptor::withBytes(d->getBytesNoCopy(), n, kIODirectionOut)) {
+            touch_panel::touch_again_learn(&again, (uint8_t *)copy->getBytesNoCopy(), n);
+            copy->release();
+        }
         *descriptor = d;
         return kIOReturnSuccess;
     }
@@ -114,32 +237,162 @@ public:
         uint8_t w[4] = {(uint8_t)hid.command_register, (uint8_t)(hid.command_register >> 8), value, opcode};
         transfer(controller, address, w, 4, nullptr, 0);
     }
+    void hand(const uint8_t *p, size_t n) {
+        if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(p, n, kIODirectionOut)) {
+            handleReport(d, kIOHIDReportTypeInput, 0);
+            d->release();
+        }
+    }
+    void hear(const uint8_t *p, size_t n) {
+        for (unsigned k = 0; k < miceCount; k++) {
+            if (mice[k] && p[0] != mice[k]) continue;
+            uint8_t any = 0;
+            for (size_t i = mice[k] ? 1 : 0; i < n; i++) any |= p[i];
+            held[k] = any ? (uint16_t)n : 0;
+            break;
+        }
+        hand(p, n);
+    }
+    // It was reset, does not answer or goes: that a button it held is up nobody else will ever say
+    void letGo() {
+        for (unsigned k = 0; k < miceCount; k++) {
+            if (!held[k]) continue;
+            uint8_t none[64] = {mice[k]};
+            hand(none, held[k] < sizeof(none) ? held[k] : sizeof(none));
+            held[k] = 0;
+            repeat.size = 0;                // the same report again presses it again
+        }
+    }
     void startUp() {
         command(0, 0x08);           // set power: on
         command(0, 0x01);           // reset
+        letGo();
         repeat_reset(&repeat);
         IOSleep(100);
         uint8_t ack[2];
         transfer(controller, address, nullptr, 0, ack, 2);
+        if (trackpad) {             // it is a mouse again, with nothing on it
+            trackpad->reset();
+            if (trackpad->on) fingers(this);
+        }
     }
-    /* true: its interrupt does not work */
-    bool poll(InputHow how) {
+    // "on" is read with the lock held, so whoever asks last asks for what holds
+    static void fingers(IOHIDDevice *device) {
+        AnathemaI2CDevice *d = (AnathemaI2CDevice *)device;
+        IOLockLock(d->mode);
+        const bool on = !d->over && d->trackpad->on;
+        for (unsigned i = 0; i < Touchpad::kSettings && !d->over; i++) {
+            uint8_t w[32];
+            const size_t n = touchpad_command(&d->trackpad->mt.pad, i, on, d->hid.command_register, d->hid.data_register, w, sizeof(w));
+            bool took = !n;
+            for (int k = 0; k < 3 && !took; k++) {              // a sleeping pad may refuse the first access and wakes up on it
+                if (k) IOSleep(20);
+                took = transfer(d->controller, d->address, w, n, nullptr, 0);
+            }
+            if (!took)
+                IOLog("AnathemaI2CHID: %04x:%04x: did not take feature report %u\n", d->hid.vendor, d->hid.product, w[2] & 15);
+        }
+        IOLockUnlock(d->mode);
+    }
+    /* beside the pad's own device, a trackpad for Apple's drivers, if it is a precision touchpad */
+    void addTrackpad() {
+        uint32_t want = 1;
+        PE_parse_boot_argn("anpadgesture", &want, sizeof(want));
+        const size_t n = hid.report_desc_length;
+        uint8_t *d = want ? (uint8_t *)IOMallocData(n) : nullptr;
+        if (!d) return;
+        Touchpad pad;
+        const bool is = readRegister(controller, address, hid.report_desc_register, d, n) && touchpad_parse(d, n, &pad);
+        IOFreeData(d, n);
+        if (is && !mode) mode = IOLockAlloc();
+        AnathemaTrackpad *t = is && mode ? OSTypeAlloc(AnathemaTrackpad) : nullptr;
+        if (!t) return;
+        t->mt.pad = t->track.pad = pad;
+        t->location = 0x49330000u | address;
+        t->fingers = fingers;
+        t->device = this;
+        retain();
+        askAt = kOthers;
+        trackpad = t;                   // before it is there for Apple's driver
+        if (t->init() && t->attach(this)) {
+            if (t->start(this)) {
+                IOLog("AnathemaI2CHID: %04x:%04x: a touchpad of %u x %u mm, %u fingers a report\n", hid.vendor, hid.product,
+                      pad.width / 100, pad.height / 100, pad.slots);
+                t->registerService();
+                return;
+            }
+            t->detach(this);
+        }
+        trackpad = nullptr;
+        t->release();
+    }
+    /* A pad that resets by itself (static, a dip of its power) is a mouse from then on and says so in no other way. The mouse may
+     * as well be a stick beside the pad, so it is asked for fingers again more and more rarely until one comes. Not with a
+     * button down (the first byte of any mouse report): once it gives fingers nobody would hear of the lift */
+    void mouseAgain(int n) {
+        others++;
+        if (others < askAt || n < 2 || buffer[3]) return;
+        others = 0;
+        if (askAt < 1u << 20) askAt *= 2;
+        askedAgain++;
+        trackpad->reset();
+        fingers(this);
+    }
+    /* kInputGiveUp: its interrupt does not work. told: what pause_read says of the answer */
+    int poll(InputHow how, int *told) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
         uint64_t quiet, now;
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now - lastRead, &quiet);
-        int n = transfer(controller, address, nullptr, 0, buffer, max) ? hid_input(buffer, max) : (int)kInputBad;
+        bool stuck = false, ok = transfer(controller, address, nullptr, 0, buffer, max, polled || paused, &stuck);
+        int n = ok ? hid_input(buffer, max) : (int)kInputBad;
+        *told = pause_read(&pause, n >= 0 ? kBusAnswers : stuck ? kBusStuck : ok ? kBusNonsense : kBusRefuses);
         clock_get_uptime(&lastRead);
         if (!n) empty++; else if (n < 0) bad++;
-        int what = input_read(&repeat, polled ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
-        if (what & kInputPass) {
+        if (n >= 0) answered = lastRead;
+        absolutetime_to_nanoseconds(lastRead - answered, &now);
+        // not at the first refusals: a pad that dozes refuses too, and a drag must not end there
+        if (n < 0 && pause.run >= kPauseTries && now > 1000000000ull) letGo();
+        int what = input_read(&repeat, polled || paused ? nullptr : &watch, buffer + 2, n, how, quiet / 1000);
+        brought = what & kInputPass;
+        if (news()) lastNews = lastRead;
+        if (brought) {
             reports++;
-            if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, (size_t)n, kIODirectionOut)) {
-                handleReport(d, kIOHIDReportTypeInput, 0);
-                d->release();
+            const bool touch = trackpad && buffer[2] == trackpad->mt.pad.report;
+            if (touch) {
+                others = 0;
+                askAt = kOthers;
+                trackpad->feed(buffer + 2, (size_t)n);
+            } else {
+                touch_panel::touch_again(&again, buffer + 2, (size_t)n);
+                hear(buffer + 2, (size_t)n);
             }
+            if (!touch && trackpad && trackpad->on) mouseAgain(n);
+        } else if (trackpad && n > 0) {
+            if (buffer[2] == trackpad->mt.pad.report) trackpad->nothing(true, false);
+        } else if (trackpad) {
+            trackpad->nothing(false, n < 0 && pause.run >= kPauseTries);
         }
         return what & kInputGiveUp;
+    }
+    // it brought something that is not just the last report once more, from a device that gives that at rest too
+    bool news() const { return brought && (!repeat.same || repeat.honest); }
+    // the time for another try has come, and nobody touches it
+    bool retryNow() const {
+        if (!polled || !interrupt || retry.on || !retryMs || paused || pause.run || brought) return false;
+        uint64_t gone, rest;
+        absolutetime_to_nanoseconds(lastRead - lost, &gone);
+        absolutetime_to_nanoseconds(lastRead - lastNews, &rest);
+        return gone / 1000000 >= retryMs && rest / 1000000 >= kRetryRestMs;
+    }
+    /* until the next read by the clock */
+    uint32_t next() const {
+        if (polled || paused) return pause.ms > kPollMs ? pause.ms : (uint32_t)kPollMs;
+        if (pause.run && !pause.ms) return kPollMs;
+        uint32_t ms = watch_ms(&watch);
+        // with a finger down a lost interrupt or a lost lift is felt at once: look more often
+        if (trackpad && trackpad->track.down() && ms > kWatchNewMs) ms = kWatchNewMs;
+        return pause.ms > ms ? pause.ms : ms;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CDevice, IOHIDDevice)
@@ -155,6 +408,9 @@ class AnathemaI2CHID : public IOService {
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
     bool asleep;
+    bool waking;                    // the controller and its devices are to be set up again, by the next poll
+    bool gone;                      // no registers there
+    bool over;                      // it goes: see quiet
     uint32_t now, slept;            // the timer's own clock, in ms
     IOPCIDevice *pci;
     char stage[200];                // how far start came, for a report
@@ -301,6 +557,7 @@ class AnathemaI2CHID : public IOService {
             return;
         }
         h->registerService();
+        h->addTrackpad();
         devices[count++] = h;
         child->retain();
         h->node = child;
@@ -469,41 +726,98 @@ class AnathemaI2CHID : public IOService {
 
     /* polled devices every 8 ms, the others now and then to watch their interrupts */
     void poll() {
-        if (asleep) return;         // setPowerState starts the timer again
+        if (asleep || over) return; // setPowerState starts the timer again
+        if (waking) wake();
         uint32_t next = kWatchMs;
         now += slept;
         for (int i = 0; i < count; i++) {
             AnathemaI2CDevice *d = devices[i];
-            if (d->polled) {
-                d->poll(kInputClock);
-            } else if ((int32_t)(now - d->due) >= 0) {
-                if (d->poll(kInputClock)) giveUp(d, "its interrupt does not come");
-                d->due = now + watch_ms(&d->watch);
+            if ((int32_t)(now - d->due) >= 0) {
+                int told, broken = d->poll(kInputClock, &told);
+                if (broken) giveUp(d, "its interrupt does not come");
+                if (d->retry.on) tried(d, retry_look(&d->retry, kInputClock, d->news()));
+                else if (d->retryNow()) tryAgain(d);
+                for (int reads = 1; d->polled && !told && poll_on(d->brought, reads); reads++) d->poll(kInputClock, &told);
+                if (gone || d->pause.run >= kPauseTries) lookAtController(d->pause.run);
+                if (d->paused && !d->pause.run) { d->paused = false; if (!d->polled || d->retry.on) d->interrupt->enable(); }
+                tell(d, told);
+                d->due = now + d->next();
             }
-            uint32_t wait = d->polled ? kPollMs : d->due - now;
-            if (wait < next) next = wait;
+            if (d->due - now < next) next = d->due - now;
         }
         timer->setTimeoutMS(slept = next);
     }
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
         AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
-        if (self->asleep) return;
+        if (self->asleep || self->over || self->waking) return;
         for (int i = 0; i < self->count; i++) {
             AnathemaI2CDevice *d = self->devices[i];
-            if (d->interrupt == source && !d->polled && d->poll(kInputInterrupt))
-                self->giveUp(d, "its interrupt does not stop");
+            if (d->interrupt != source || (d->polled && !d->retry.on) || d->paused) continue;
+            int told, broken = d->poll(kInputInterrupt, &told);
+            if (broken) self->giveUp(d, "its interrupt does not stop");
+            else if (d->pause.ms) self->hold(d);
+            else if (d->retry.on) self->tried(d, retry_look(&d->retry, kInputInterrupt, d->news()));
+            else if (d->trackpad && d->trackpad->track.down() && (int32_t)(d->due - self->now) > kWatchNewMs)
+                self->wakeIn(d, kWatchNewMs);           // a finger came down: next() has it so from the next look on
+            self->tell(d, told);
         }
+    }
+    /* the interrupt asks for reads that fail: a line that stays up would ask again at once, so the clock does from here */
+    void hold(AnathemaI2CDevice *d) {
+        d->interrupt->disable();
+        d->paused = true;
+        wakeIn(d, d->pause.ms);
+    }
+    void wakeIn(AnathemaI2CDevice *d, uint32_t ms) {
+        d->due = now + ms;
+        if (ms < slept) slept = ms;
+        timer->setTimeoutMS(slept);
+    }
+    void tell(AnathemaI2CDevice *d, int told) {
+        if (told & kPauseSay) {
+            const char *last = !d->pause.run && d->pause.silences == kPauseSays ? " (the last time this is said, \"AnathemaI2CHID state\" counts on)" : "";
+            if (d->pause.run)
+                IOLog("AnathemaI2CHID: %04x:%04x does not answer (%s), tried again more and more slowly%s\n", d->hid.vendor,
+                      d->hid.product, d->pause.lost ? "bus stuck or senseless answers" : "refuses", last);
+            else
+                IOLog("AnathemaI2CHID: %04x:%04x answers again%s\n", d->hid.vendor, d->hid.product, last);
+        }
+        if (told & kPauseSetUp) d->startUp();
     }
     void giveUp(AnathemaI2CDevice *d, const char *reason) {
         d->interrupt->disable();            // not released: this can run in its handler. Switched off here it stays off
         d->polled = true;
-        timer->setTimeoutMS(kPollMs);
-        strlcat(d->wired, " (", sizeof(d->wired));
-        strlcat(d->wired, reason, sizeof(d->wired));
-        strlcat(d->wired, ")", sizeof(d->wired));
+        d->why = reason;
+        d->retryMs = retry_lost(&d->retry, d->watch.interrupts - d->since);
+        d->lost = d->lastRead;
+        wakeIn(d, kPollMs);
         report();
-        IOLog("AnathemaI2CHID: %04x:%04x: %s, polled from now on\n", d->hid.vendor, d->hid.product, reason);
+        // three tries in a row say it: a line that comes and goes must not fill the log
+        if (d->retry.tries <= 3)
+            IOLog("AnathemaI2CHID: %04x:%04x: %s, polled from now on, tried again after %u s\n", d->hid.vendor, d->hid.product,
+                  reason, (unsigned)(d->retryMs / 1000));
+    }
+    void tryAgain(AnathemaI2CDevice *d) {
+        retry_start(&d->retry);
+        d->interrupt->enable();
+    }
+    void tried(AnathemaI2CDevice *d, RetrySays says) {
+        if (says == kRetryGoesOn) return;
+        if (says == kRetryFails) {
+            d->interrupt->disable();
+            d->retryMs = retry_lost(&d->retry, 0);
+            d->lost = d->lastRead;
+            if (!d->retryMs && d->retry.tries == kRetryMost + 1)
+                IOLog("AnathemaI2CHID: %04x:%04x: %s, tried %u times: polled until the next wake or start\n", d->hid.vendor,
+                      d->hid.product, d->why, (unsigned)kRetryMost);
+            return;
+        }
+        d->retry.on = d->polled = false;
+        d->since = d->watch.interrupts;
+        d->watch.late = d->watch.empty = 0;
+        report();
+        if (d->retry.tries <= 3) IOLog("AnathemaI2CHID: %04x:%04x: its interrupt works again\n", d->hid.vendor, d->hid.product);
     }
 
     void say(const char *format, ...) __attribute__((format(printf, 2, 3))) {
@@ -513,17 +827,21 @@ class AnathemaI2CHID : public IOService {
         va_end(a);
     }
     void report() {
-        char s[1000];
+        char s[1400];
         size_t n = strlcpy(s, count ? "working" : stage, sizeof(s));
-        for (int i = 0; i < count && n < sizeof(s) - 330; i++) {
+        for (int i = 0; i < count && n < sizeof(s) - 480; i++) {
             AnathemaI2CDevice *d = devices[i];
             // what it does at rest: two looks some seconds apart, hands off, and the counts tell who moves the pointer
-            n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s, %s, %u reports, %u interrupts, %u repeats "
-                          "dropped, %u empty, %u bad, %s",
+            n += snprintf(s + n, sizeof(s) - n, "; %s %04x:%04x at 0x%x, %s%s%s%s, %s, %u reports, %u interrupts, %u repeats "
+                          "dropped, %u empty, %u bad, %s, %u not answered (%u timed out) in %u silences, pause %u ms, "
+                          "asked for fingers again %u times",
                           d->node->getName(), d->hid.vendor, d->hid.product, d->address, d->wired,
-                          d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts,
+                          d->polled && d->why ? " (" : "", d->polled && d->why ? d->why : "", d->polled && d->why ? ")" : "",
+                          d->retry.on ? "polled, its interrupt is tried again" : d->polled ? "polled" : "interrupt", (unsigned)d->reports, (unsigned)d->watch.interrupts,
                           (unsigned)d->repeat.dropped, (unsigned)d->empty, (unsigned)d->bad,
-                          d->repeat.honest ? "silent at rest" : d->repeat.dropped ? "repeats at rest" : "at rest not known");
+                          d->repeat.honest ? "silent at rest" : d->repeat.dropped ? "repeats at rest" : "at rest not known",
+                          (unsigned)d->pause.failed, (unsigned)d->pause.stuck, (unsigned)d->pause.silences,
+                          (unsigned)d->pause.ms, (unsigned)d->askedAgain);
         }
         setProperty("AnathemaI2CHID state", s);
         if (IOService *p = getProvider()) p->setProperty("AnathemaI2CHID state", s);
@@ -540,6 +858,63 @@ class AnathemaI2CHID : public IOService {
         return e->metaCast("IOACPIPlatformDevice") && named(e, ids, 2);
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
+
+    /* Nothing reads from here on. On the work loop: a read under way ends first, else it would switch the interrupt or the
+     * timer on again behind this */
+    void quiet() {
+        loop->runAction([](OSObject *me, void *, void *, void *, void *) -> IOReturn {
+            AnathemaI2CHID *self = (AnathemaI2CHID *)me;
+            self->asleep = true;
+            for (int i = 0; i < self->count; i++)
+                if (self->devices[i]->interrupt && (!self->devices[i]->polled || self->devices[i]->retry.on)) self->devices[i]->interrupt->disable();
+            self->timer->cancelTimeout();
+            for (int i = 0; self->over && i < self->count; i++) {       // after a sleep startUp does it
+                self->devices[i]->letGo();
+                if (self->devices[i]->trackpad) self->devices[i]->trackpad->reset();
+            }
+            return kIOReturnSuccess;
+        }, this);
+    }
+    /* No device answers without its controller: that lost its power, or came back late. It is switched on again after 4 s, 8 s,
+     * 16 s ..., and once it is there everything is set up as after a reset */
+    void lookAtController(uint32_t run) {
+        bool there = mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
+        if (!there) {
+            gone = true;
+            if (run < 64 || (run & (run - 1))) return;
+            there = powerUp();
+        } else if (gone) {
+            powerUp();
+        }
+        if (!gone || !there) return;
+        gone = false;
+        for (int i = 0; i < count; i++) devices[i]->startUp();
+    }
+    bool powerUp() {
+        run(node, "_PS0");
+        if (pci) enablePCI();
+        leaveReset();
+        return mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
+    }
+    void wake() {
+        const bool back = powerUp();
+        gone = !back;
+        for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
+        IOSleep(60);
+        for (int i = 0; i < count; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            d->startUp();
+            d->paused = false;              // a new start for one that did not answer
+            d->pause.run = d->pause.ms = 0;
+            d->due = now;
+            if (d->polled && d->interrupt) tryAgain(d);     // the line was set up anew as well
+            else if (d->interrupt) d->interrupt->enable();
+        }
+        waking = false;
+        slept = 0;
+        IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n", back ? "back" : "NOT back", count,
+              count == 1 ? "" : "s");
+    }
 
 public:
     bool serializeProperties(OSSerialize *s) const override {      // the counts as they are now
@@ -589,26 +964,56 @@ public:
         return true;
     }
 
+    /* Before the devices above are stopped, so that no report reaches one that is */
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        over = true;
+        if (timer) quiet();
+        for (int i = 0; i < count; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            if (d->mode) IOLockLock(d->mode);
+            d->over = true;                 // Apple's driver switches the pad off as it goes, maybe after us
+            if (d->mode) IOLockUnlock(d->mode);
+        }
+        return IOService::willTerminate(provider, options);
+    }
+    void stop(IOService *provider) override {
+        PMstop();
+        IOService::stop(provider);
+    }
+    // here and not in stop: a start that failed comes only here, and until now somebody may read the counts
+    void free() override {
+        for (int i = 0; i < count; i++) {
+            AnathemaI2CDevice *d = devices[i];
+            if (d->interrupt) loop->removeEventSource(d->interrupt);
+            OSSafeReleaseNULL(d->interrupt);
+            OSSafeReleaseNULL(d->trackpad);
+            OSSafeReleaseNULL(d->node);
+            d->release();
+        }
+        if (timer) {
+            timer->cancelTimeout();
+            loop->removeEventSource(timer);
+        }
+        OSSafeReleaseNULL(timer);
+        OSSafeReleaseNULL(loop);
+        OSSafeReleaseNULL(node);
+        OSSafeReleaseNULL(map);
+        if (c.lock) IOLockFree(c.lock);
+        IOService::free();
+    }
+
     /* a system sleep takes the power of the controller and of what is on its bus */
     IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (asleep == (state == 0)) return IOPMAckImplied;
-        if (!state) {
-            asleep = true;
-            for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->disable();
-            timer->cancelTimeout();
-            return IOPMAckImplied;
-        }
-        run(node, "_PS0");
-        if (pci) enablePCI();
-        leaveReset();
-        for (int i = 0; i < count; i++) run(devices[i]->node, "_PS0");
-        IOSleep(60);
-        for (int i = 0; i < count; i++) devices[i]->startUp();
-        asleep = false;
-        for (int i = 0; i < count; i++) if (!devices[i]->polled) devices[i]->interrupt->enable();
-        timer->setTimeoutMS(kPollMs);
-        IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
-              mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
+        if (over) return IOPMAckImplied;
+        if (!state) { quiet(); return IOPMAckImplied; }
+        loop->runAction([](OSObject *me, void *, void *, void *, void *) -> IOReturn {
+            AnathemaI2CHID *self = (AnathemaI2CHID *)me;
+            if (self->over || !self->asleep) return kIOReturnSuccess;
+            self->asleep = false;
+            self->waking = true;            // not here: a bus that hangs would hold up the whole wake
+            self->timer->setTimeoutMS(1);
+            return kIOReturnSuccess;
+        }, this);
         return IOPMAckImplied;
     }
 };

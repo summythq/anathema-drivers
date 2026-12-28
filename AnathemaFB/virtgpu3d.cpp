@@ -12,8 +12,8 @@
 // No GPL code.
 //
 // Robustness against a buggy or hostile client: every handle is checked against the connection's own tables, sizes
-// and counts are bounded before anything is allocated, user memory is only read through IOMemoryDescriptor, the
-// connection's resources, syncs and context are torn down when it closes or its task dies, and a context is only
+// and counts are bounded before anything is allocated, user memory is only read by user_copy.h and
+// user_memory.h, the connection's resources, syncs and context are torn down when it closes or its task dies, and a context is only
 // destroyed on the host after its fences came back (or 5 s passed: then it is destroyed anyway and its fences are
 // left to complete, or never, without touching the connection's memory).
 // The client gets the host-visible pages of its host blobs mapped (device memory). xnu cannot take device pages back
@@ -23,10 +23,14 @@
 #include "AnathemaVirtGPU.h"
 #include "../shared/screen_rights.h"
 #include "guest_account.h"
+#include "user_copy.h"
+#include "v3d_checks.h"
 #include "../shared/user_memory.h"
+#include "cached_map.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
+#include <sys/systm.h>
 #include <sys/kauth.h>
 #include <kern/clock.h>
 #include <mach/vm_param.h>
@@ -35,7 +39,19 @@
 #include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 
+static uint64_t progLogAt;
+static bool progLog()
+{
+	uint64_t t;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &t);
+	return progMayLog(&progLogAt, t);
+}
+#define PROG_LOG(...) do { if (progLog()) FB_LOG(__VA_ARGS__); } while (0)    // what a program can cause
+
 extern "C" vm_map_t get_task_map(task_t);     // com.apple.kpi.unsupported, like vm_protect and mach_vm_region
+extern "C" unsigned long long ml_phys_read_double_64(addr64_t);
+extern "C" void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);   // com.apple.kpi.unsupported, in no public header
+extern "C" uint64_t physmap_base;             // where the kernel sees all of physical memory (osfmk/x86_64/pmap.c)
 
 using namespace vgpu;
 
@@ -63,9 +79,13 @@ const uint64_t MAX_HOST_TOTAL = 16ull << 30;
 
 // ---- device-level 3D state (under g->lock unless said) -------------------------------------------------------
 
+static void accountPut(VGPU *g, VGuestAccount *a);
+
 static void ctxUnref(VCtx *c)
 {
-	if (c && !--c->refs) IODelete(c, VCtx, 1);
+	if (!c || --c->refs) return;
+	accountPut(c->g, c->account);
+	IODelete(c, VCtx, 1);
 }
 
 // ---- shared syncs (ANVGPU_SYNC_EXPORT / IMPORT): the device's table of exported syncs, sorted by token ----------
@@ -198,6 +218,14 @@ static IOReturn vgBusy(VGPU *g, uint32_t sid, uint64_t seq, bool start)
 	return rc;
 }
 
+static bool vgIsServer(VGPU *g, task_t task)
+{
+	IOLockLock(g->lock);
+	const bool is = task && task == g->server;
+	IOLockUnlock(g->lock);
+	return is;
+}
+
 static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint64_t *state)
 {
 	*state = 0;
@@ -269,9 +297,10 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s)
 		uint64_t off = f.pa - g->shmPhys;
 		for (uint32_t i = 0; i < g->blobAtN && !found; i++) {
 			const VGPU::VBlobAt &a = g->blobAt[i];
-			if (off < a.off || off + f.need > a.off + a.len) continue;
+			uint32_t at = 0;
+			if (!blobOffset(off, f.need, a.off, a.len, &at)) continue;
 			s->res = a.res;
-			s->offset = off - a.off;
+			s->offset = at;
 			found = true;
 		}
 	}
@@ -297,7 +326,7 @@ static VGuestAccount *accountGet(VGPU *g, const void *program, uint32_t uid)
 	while (a && (a->program != program || a->uid != uid)) a = a->next;
 	if (!a) {
 		if (!(a = IONew(VGuestAccount, 1))) return nullptr;
-		*a = {program, uid, 0, 0, g->accounts, 0};
+		*a = {program, uid, 0, 0, g->accounts, 0, 0};
 		g->accounts = a;
 	}
 	a->refs++;
@@ -349,7 +378,7 @@ static IOReturn importWire(VGPU *g, task_t task, uint64_t at, uint64_t span, IOM
 		}
 	}
 	IOLockUnlock(g->importLock);
-	IODeleteData(r, VRun, pages);
+	IOFreeData(r, (vm_size_t)pages * sizeof(VRun)); // IODeleteData's type check only compiles with Apple's clang, not on Linux (portable/)
 	return rc;
 }
 
@@ -391,10 +420,10 @@ static void heldFree(VGPU *g, VGPU::VHeld *h)
 // nothing for 2 s (each such question costs the caller as much)
 static void askForHeld(VGPU *g)
 {
-	uint64_t pause;
-	nanoseconds_to_absolutetime(2000000000ull, &pause);
 	for (;;) {
 		IOLockLock(g->lock);
+		uint64_t pause;
+		nanoseconds_to_absolutetime(g->heldPause * 1000000000ull, &pause);
 		if (g->held) vgReap(g);              // any answer ends "stuck"
 		const bool ask = !g->stuck && (!g->heldAsked || mach_absolute_time() - g->heldAsked > pause);
 		VGPU::VHeld *h = ask ? g->held : nullptr;
@@ -404,6 +433,7 @@ static void askForHeld(VGPU *g)
 		const uint32_t res = h->res;
 		const bool gone = hostLetGo(g, res);
 		IOLockLock(g->lock);
+		g->heldPause = askAgainIn(g->heldPause, gone);
 		if (gone) heldFree(g, h);
 		else { askLast(&g->held, h); g->heldAsked = mach_absolute_time(); }
 		IOLockUnlock(g->lock);
@@ -532,8 +562,10 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 	b.surface = f.surface;
 	b.used = now;
 	IOLockLock(g->lock);
-	g->surfBlobs[slot] = b;
+	slot = placeFor(g->surfBlobs, SURF_BLOBS, slot);         // (another output can have taken it meanwhile)
+	if (slot < SURF_BLOBS) g->surfBlobs[slot] = b;
 	IOLockUnlock(g->lock);
+	if (slot == SURF_BLOBS) { surfBlobFree(g, b); return false; }
 	static int logged;
 	if (logged++ < 8)
 		FB_LOG("virtgpu: display pipe: surface pages as guest blob %u (%llu KiB in %u runs)", b.res, len >> 10, runs);
@@ -664,20 +696,21 @@ static void holeFree(VGPU *g, uint64_t off, uint64_t len)
 // after every bring-up: capsets, an empty host-visible map, the interrupt vector again
 void vg3dDeviceUp(VGPU *g)
 {
-	uint32_t n = *(volatile uint32_t *)(g->devcfg + 12);
 	g->numCapsets = 0;
-	for (uint32_t i = 0; i < n && g->numCapsets < VGPU_MAX_CAPSETS; i++) {
+	g->numCapsets = askCapsets(*(volatile uint32_t *)(g->devcfg + 12), VGPU_MAX_CAPSETS, [&](uint32_t i, uint32_t at) {
 		ReqCapsetInfo rq = {};
 		rq.h = vgHdr(GET_CAPSET_INFO);
 		rq.index = i;
 		RespCapsetInfo rs = {};
-		if (!vgCommand(g, &rq, sizeof rq, sizeof rs, OK_CAPSET_INFO, "capset info", &rs)) continue;
-		g->capsets[g->numCapsets].id = rs.id;
-		g->capsets[g->numCapsets].maxVer = rs.maxVer;
-		g->capsets[g->numCapsets].maxSize = rs.maxSize;
-		g->numCapsets++;
+		uint32_t type = 0;
+		if (!vgCommand(g, &rq, sizeof rq, sizeof rs, OK_CAPSET_INFO, "capset info", &rs, nullptr, 0, &type))
+			return type && type != ~0u ? 0 : -1;
+		g->capsets[at].id = rs.id;
+		g->capsets[at].maxVer = rs.maxVer;
+		g->capsets[at].maxSize = rs.maxSize;
 		FB_LOG("virtgpu: capset %u: id %u, max version %u, max size %u", i, rs.id, rs.maxVer, rs.maxSize);
-	}
+		return 1;
+	});
 	// The map of the region is made once and kept over later bring-ups (S3): the host forgets its mappings, but
 	// clients may still have older blobs' pages mapped, and those ranges stay taken until the blobs are destroyed.
 	IOLockLock(g->lock);
@@ -690,7 +723,6 @@ void vg3dDeviceUp(VGPU *g)
 // (called with g->lock held, by the wake path)
 void vg3dDeviceLost(VGPU *g)
 {
-	FB_LOG("virtgpu: the device was set up again: every 3D context is gone");
 	g->blobAtN = 0;
 	// the display pipe's surface blobs went with the device: their pages are free to unwire (no RESOURCE_UNREF)
 	for (uint32_t i = 0; i < SURF_BLOBS; i++) {
@@ -710,18 +742,15 @@ void vg3dDeviceLost(VGPU *g)
 
 // a fenced submission came back (or was abandoned): its ring has reached the fence, its syncs go up to their values,
 // the resources it kept busy are idle unless a later fence has them
-void vg3dComplete(VGPU *g, VReq *r)
+static void fenceDone(VGPU *g, VFence *f, uint32_t respType, bool onQueue)
 {
-	VFence *f = r->fence;
-	if (!f) return;
 	VCtx *c = f->ctx;
-	if (r->respType != OK_NODATA) {
+	if (respType != OK_NODATA) {
 		c->errors++;
-		if (r->respType) FB_LOG("virtgpu: context %u ring %u fence %llu: response 0x%x", c->id, f->ring, f->id, r->respType);
+		if (respType) PROG_LOG("virtgpu: context %u ring %u fence %llu: response 0x%x", c->id, f->ring, f->id, respType);
 	}
 	if (f->ring < 64 && c->ringDone[f->ring] < f->id) c->ringDone[f->ring] = f->id;
-	if (g->fenceChains) g->fenceChains--;
-	if (c->destroyed && g->strandedChains) g->strandedChains--;
+	fenceBack(c->account, &g->fenceChains, &g->strandedChains, c->destroyed, onQueue);
 	c->fencesDone++;
 	if (c->pending) c->pending--;
 	for (uint32_t i = 0; i < f->nsig; i++) {
@@ -737,23 +766,14 @@ void vg3dComplete(VGPU *g, VReq *r)
 	if (f->busy) IODelete(f->busy, VRes *, f->nbusy);
 	ctxUnref(c);
 	IODelete(f, VFence, 1);
-	r->fence = nullptr;
 	IOLockWakeup(g->lock, &g->event, false);
 }
 
-// copy user memory of the calling client's task
-static IOReturn fromUser(task_t task, uint64_t addr, void *dst, uint64_t len)
+void vg3dComplete(VGPU *g, VReq *r)
 {
-	if (!len) return kIOReturnSuccess;
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(addr, len, kIODirectionOut, task);
-	if (!md) return kIOReturnVMError;
-	IOReturn rc = md->prepare();
-	if (rc == kIOReturnSuccess) {
-		if (md->readBytes(0, dst, len) != len) rc = kIOReturnVMError;
-		md->complete();
-	}
-	md->release();
-	return rc;
+	VFence *f = r->fence;
+	r->fence = nullptr;
+	if (f) fenceDone(g, f, r->respType, true);
 }
 
 // a wired kernel copy of a user command stream, for the device to read
@@ -771,7 +791,7 @@ static IOBufferMemoryDescriptor *cmdFromUser(task_t task, uint64_t addr, uint32_
 	IOBufferMemoryDescriptor *b = devBuffer(len);
 	if (!b) { *rc = kIOReturnNoMemory; return nullptr; }
 	if ((*rc = b->prepare()) != kIOReturnSuccess) { b->release(); return nullptr; }
-	if ((*rc = fromUser(task, addr, b->getBytesNoCopy(), len)) != kIOReturnSuccess) {
+	if ((*rc = vgFromUser(task, addr, b->getBytesNoCopy(), len)) != kIOReturnSuccess) {
 		b->complete();
 		b->release();
 		return nullptr;
@@ -871,6 +891,37 @@ static int refsNow(IOMemoryDescriptor *md)
 	return refs - 1;                   // without the probe
 }
 
+// Host memory the device calls cached, mapped cached for the calling task: why and how is in cached_map.h.
+struct Machine {
+	uint64_t cr3() { uint64_t v; __asm__ volatile("mov %%cr3, %0" : "=r"(v)); return v; }
+	uint64_t cr4() { uint64_t v; __asm__ volatile("mov %%cr4, %0" : "=r"(v)); return v; }
+	uint64_t pat() { uint32_t a, d; __asm__ volatile("rdmsr" : "=a"(a), "=d"(d) : "c"(0x277)); return (uint64_t)d << 32 | a; }
+	uint64_t read(uint64_t at) { return ml_phys_read_double_64(at); }
+	bool cas(uint64_t at, uint64_t was, uint64_t now)
+	{
+		return __atomic_compare_exchange_n((volatile uint64_t *)(physmap_base + at), &was, now, false, __ATOMIC_SEQ_CST,
+		                                   __ATOMIC_SEQ_CST);
+	}
+	void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
+	// Every processor comes to the action with interrupts off and leaves when all have been through it; the calling
+	// thread's does the work. Interrupts must be on and no spin lock held (mapRes holds an IOLock).
+	template <class F> void alone(const F &f)
+	{
+		struct Call { const F &f; thread_t who; } c = {f, current_thread()};
+		mp_rendezvous_no_intrs([](void *p) { Call *c = (Call *)p; if (current_thread() == c->who) c->f(); }, &c);
+	}
+	bool touch(uint64_t va) { uint8_t c; return !copyin(va, &c, 1); }
+	void pause() { IODelay(2); }
+};
+
+static cachedmap::Result mapCached(task_t task, uint64_t va, uint64_t pa, uint32_t pages)
+{
+	// (the walk starts at the running task's table)
+	if (current_task() != task) return {0, "asked for by another task", 0};
+	Machine m;
+	return cachedmap::make(m, va, pa, pages);
+}
+
 // The client's mapping m of md is about to be released: true when nothing of it can outlive the release (see above).
 // It is left without access either way.
 static bool mappingPrivate(task_t task, IOMemoryMap *m, IOMemoryDescriptor *md, int refsAtMap, const char **why)
@@ -939,6 +990,47 @@ struct VKept {
 	uint32_t clean;                  // checks in a row that found exactly `want`
 	uint64_t checkedAt;              // mach_absolute_time of the last check
 };
+
+// Programs' mappings of host blobs over a sleep (virtio_park.h). A held one loses its pages, and who touches it sleeps in
+// the page fault until it is let go; that is how IOKit does it for device memory (IOMemoryDescriptor::redirect, which
+// IOFramebuffer uses for a card's memory over its power changes). Under g->lock.
+void vgHoldMaps(VGPU *g, bool hold)
+{
+	if (g->mapsHeld == hold) return;
+	g->mapsHeld = hold;
+	uint32_t n = 0;
+	for (VGPU::VHostMap *m = g->hostMaps; m; m = m->next, n++) m->md->redirect(nullptr, hold);
+	FB_LOG("virtgpu: %u mapped host blobs %s", n, hold ? "held" : "let go");
+}
+
+static bool hostMapAdd(VGPU *g, IOMemoryDescriptor *md)
+{
+	VGPU::VHostMap *m = IONew(VGPU::VHostMap, 1);
+	if (!m) return false;
+	IOLockLock(g->lock);
+	m->md = md;
+	m->next = g->hostMaps;
+	g->hostMaps = m;
+	if (g->mapsHeld) md->redirect(nullptr, true);
+	IOLockUnlock(g->lock);
+	return true;
+}
+
+// before the descriptor is released or put on the kept list
+static void hostMapRemove(VGPU *g, IOMemoryDescriptor *md)
+{
+	VGPU::VHostMap *gone = nullptr;
+	IOLockLock(g->lock);
+	for (VGPU::VHostMap **p = &g->hostMaps; *p; p = &(*p)->next) {
+		if ((*p)->md != md) continue;
+		gone = *p;
+		*p = gone->next;
+		if (g->mapsHeld) md->redirect(nullptr, false);
+		break;
+	}
+	IOLockUnlock(g->lock);
+	if (gone) IODelete(gone, VGPU::VHostMap, 1);
+}
 
 static void keptFree(VKept *k)
 {
@@ -1221,6 +1313,138 @@ void vg3dUnpublish(VGPU *g)
 	g->service = nullptr;
 	s->stopIrq();
 	s->terminate(kIOServiceSynchronous);
+	s->g = nullptr;                    // (a connection's last reference can outlive g)
+	s->release();
+}
+
+// ---- busy marks without a 3D side -------------------------------------------------------------------------------
+// The display of a VM whose GPU is another device (a passed-through card): its pipe holds back frames the display
+// server's GPU still draws (AnaBusyMarks.h) as with a 3D side, but there is no AnathemaVirtGPU service to give the marks
+// to. This one takes them, and nothing else: ANVGPU_GETPARAM(ANVGPU_PARAM_SURFACE_BUSY) and ANVGPU_SURFACE_TWIN with
+// ANVGPU_TWIN_BUSY / IDLE, from the task that has the framebuffer open (the display server) only.
+class AnathemaDisplayMarks : public IOService {
+	OSDeclareDefaultStructors(AnathemaDisplayMarks)
+public:
+	VGPU *g;
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+	                       IOUserClient **handler) override;
+};
+OSDefineMetaClassAndStructors(AnathemaDisplayMarks, IOService)
+
+class AnathemaDisplayMarksUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(AnathemaDisplayMarksUserClient)
+	AnathemaDisplayMarks *svc;
+	task_t task;
+	IOLock *lock;                       // a call and the provider's end do not overlap
+public:
+	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+	bool start(IOService *provider) override;
+	bool willTerminate(IOService *provider, IOOptionBits options) override;
+	IOReturn clientClose() override;
+	void free() override;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	                        OSObject *target, void *reference) override;
+};
+OSDefineMetaClassAndStructors(AnathemaDisplayMarksUserClient, IOUserClient)
+
+IOReturn AnathemaDisplayMarks::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                                             IOUserClient **handler)
+{
+	if (type != 0) return kIOReturnBadArgument;
+	if (isInactive() || !vgIsServer(g, owningTask)) return kIOReturnNotPrivileged;
+	AnathemaDisplayMarksUserClient *c = OSTypeAlloc(AnathemaDisplayMarksUserClient);
+	if (!c) return kIOReturnNoMemory;
+	if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) {
+		c->release();
+		return kIOReturnError;
+	}
+	if (!c->start(this)) {
+		c->detach(this);
+		c->release();
+		return kIOReturnError;
+	}
+	*handler = c;
+	return kIOReturnSuccess;
+}
+
+bool AnathemaDisplayMarksUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+	task = owningTask;
+	if (task) task_reference(task);    // (so no later task has its address)
+	lock = IOLockAlloc();
+	return lock != nullptr;
+}
+
+bool AnathemaDisplayMarksUserClient::start(IOService *provider)
+{
+	svc = OSDynamicCast(AnathemaDisplayMarks, provider);
+	return svc && IOUserClient::start(provider);
+}
+
+bool AnathemaDisplayMarksUserClient::willTerminate(IOService *provider, IOOptionBits options)
+{
+	IOLockLock(lock);
+	svc = nullptr;                     // the framebuffer is going, and its VGPU with it
+	IOLockUnlock(lock);
+	return IOUserClient::willTerminate(provider, options);
+}
+
+IOReturn AnathemaDisplayMarksUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                                                        IOExternalMethodDispatch *, OSObject *, void *)
+{
+	if (selector == ANVGPU_GETPARAM) {
+		if (a->scalarInputCount != 1 || a->scalarOutputCount < 1 || a->scalarInput[0] != ANVGPU_PARAM_SURFACE_BUSY)
+			return kIOReturnBadArgument;
+		a->scalarOutput[0] = 2;
+		a->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+	}
+	if (selector != ANVGPU_SURFACE_TWIN) return kIOReturnUnsupported;
+	anvgpu_surface_twin t;
+	if (!a->structureInput || a->structureInputSize != sizeof t) return kIOReturnBadArgument;
+	memcpy(&t, a->structureInput, sizeof t);
+	if (!t.surface_id || t.pad || (t.op != ANVGPU_TWIN_BUSY && t.op != ANVGPU_TWIN_IDLE)) return kIOReturnBadArgument;
+	IOLockLock(lock);
+	const IOReturn rc = !svc ? kIOReturnNotAttached
+	                  : !vgIsServer(svc->g, task) ? kIOReturnNotPrivileged
+	                  : vgBusy(svc->g, t.surface_id, t.address, t.op == ANVGPU_TWIN_BUSY);
+	IOLockUnlock(lock);
+	if (a->scalarOutputCount) a->scalarOutput[0] = 0;
+	return rc;
+}
+
+IOReturn AnathemaDisplayMarksUserClient::clientClose()
+{
+	if (!isInactive()) terminate();
+	return kIOReturnSuccess;
+}
+
+void AnathemaDisplayMarksUserClient::free()
+{
+	if (lock) IOLockFree(lock);
+	if (task) task_deallocate(task);
+	IOUserClient::free();
+}
+
+void vgMarksPublish(IOService *fb, VGPU *g)
+{
+	if (!g || g->virgl || g->marks) return;       // (with a 3D side AnathemaVirtGPU takes them)
+	AnathemaDisplayMarks *s = OSTypeAlloc(AnathemaDisplayMarks);
+	if (!s) return;
+	s->g = g;
+	if (!s->init() || !s->attach(fb)) { s->release(); return; }
+	if (!s->start(fb)) { s->detach(fb); s->release(); return; }
+	g->marks = s;
+	s->registerService();
+}
+
+void vgMarksUnpublish(VGPU *g)
+{
+	IOService *s = g ? g->marks : nullptr;
+	if (!s) return;
+	g->marks = nullptr;
+	s->terminate(kIOServiceSynchronous);
 	s->release();
 }
 
@@ -1286,7 +1510,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint32_t hostCount;
 	uint64_t connId;                 // this connection's id (VGPU::nextConn)
 	uint32_t active;                 // calls in progress
-	volatile bool closing;
+	VCloseGate gate;
 	bool mayShow;                    // WindowServer or root: may take a display output (direct scanout)
 	int32_t scanOutput;              // the output showing one of this connection's blobs (-1: none)
 	uint32_t scanHandle;             // which blob
@@ -1299,6 +1523,8 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	void scanoutRelease();
 	IOReturn scanout(const anvgpu_scanout *s);
 	void teardown();
+	void closeAll();                 // (teardown's work, once)
+	bool willTerminate(IOService *provider, IOOptionBits options) override;
 	bool ctxAlive() { return ctx && ctx->gen == g->generation && !ctx->lost; }
 
 	IOReturn getParam(uint64_t p, uint64_t *v);
@@ -1477,7 +1703,7 @@ IOReturn AnathemaVirtGPUUserClient::getCaps(uint32_t id, uint32_t ver, void *out
 	uint32_t maxSize = g->capsets[i].maxSize;
 	if (ver > g->capsets[i].maxVer) return kIOReturnBadArgument;
 	if (maxSize + sizeof(Hdr) > RESP_MAX) {
-		FB_LOG("virtgpu: capset %u is %u bytes, more than a response page holds", id, maxSize);
+		PROG_LOG("virtgpu: capset %u is %u bytes, more than a response page holds", id, maxSize);
 		return kIOReturnNoSpace;
 	}
 	ReqCapset rq = {};
@@ -1526,16 +1752,23 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 	c->refs = 1;
 	c->id = (uint32_t)OSIncrementAtomic(&g->nextCtx) + 1;
 	c->gen = g->generation;
+	c->g = g;
 	ReqCtxCreate rq = {};
 	rq.h = vgHdr(CTX_CREATE, c->id);
 	rq.contextInit = capset & 0xff;
 	snprintf(rq.name, sizeof rq.name, "anvgpu-%u", c->id);
 	rq.nlen = (uint32_t)strlen(rq.name);
+	vgAwake3D(g, 1);
 	if (!vgCommand(g, &rq, sizeof rq, sizeof(Hdr), OK_NODATA, "context create")) {
+		vgAwake3D(g, -1);
 		IODelete(c, VCtx, 1);
 		IOLockUnlock(lock);
 		return kIOReturnIOError;
 	}
+	IOLockLock(g->lock);
+	c->account = account;
+	account->refs++;
+	IOLockUnlock(g->lock);
 	ctx = c;
 	numRings = rings;
 	IOLockUnlock(lock);
@@ -1733,7 +1966,7 @@ void AnathemaVirtGPUUserClient::releaseMap(ResEntry *e)
 		const char *why = "";
 		if (!mappingPrivate(task, e->map, e->hostMd, e->refsAtMap, &why)) {
 			e->kept = true;
-			FB_LOG("virtgpu: resource %u: its mapping may be kept by the task (%s): %llu KiB of the host-visible region "
+			PROG_LOG("virtgpu: resource %u: its mapping may be kept by the task (%s): %llu KiB of the host-visible region "
 			       "at 0x%llx are held back", e->res->id, why, e->rangeLen >> 10, e->shmOff);
 		}
 	}
@@ -1748,6 +1981,7 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 	if (live) pipeForget(g, e->res->id);                   // off the display first: nothing may show it after this
 	releaseMap(e);
 	if (e->hostMd) {
+		hostMapRemove(g, e->hostMd);
 		// the host's mapping goes first (an older generation's is gone with the device's reset); the range is free
 		// again unless a task may still have it mapped
 		bool unmapped = !live;
@@ -1757,16 +1991,21 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 			u.id = e->res->id;
 			unmapped = vgCommand(g, &u, sizeof u, sizeof(Hdr), OK_NODATA, "unmap blob");
 		}
-		if (e->kept || e->inherited) {
+		const VRangeNext next = rangeNext(!unmapped, e->kept || e->inherited);
+		if (next == RANGE_LOST) {
+			keepRange(g, e->hostMd, e->shmOff, e->rangeLen, 0, 0, e->inherited);
+			e->hostMd = nullptr;
+			e->inherited = nullptr;
+		} else if (next == RANGE_WAITS) {
 			// its object (or an older one on the range) may still be mapped somewhere: the range waits (keepRange
 			// takes the descriptor and the older ones)
 			keepRange(g, e->hostMd, e->shmOff, e->rangeLen, e->refsAtMap > 0 ? e->refsAtMap : 0,
-			          closing ? 0 : connId, e->inherited);
+			          gate.closing ? 0 : connId, e->inherited);
 			e->hostMd = nullptr;
 			e->inherited = nullptr;
 		} else {
 			IOLockLock(g->lock);
-			if (unmapped) holeFree(g, e->shmOff, e->rangeLen);
+			holeFree(g, e->shmOff, e->rangeLen);
 			IOLockUnlock(g->lock);
 			OSSafeReleaseNULL(e->hostMd);
 		}
@@ -1854,7 +2093,9 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			} else {
 				reclaimKept(g);
 				IOLockLock(g->lock);
-				off = holeAlloc(g, e->span);
+				uint64_t left = 0;
+				for (uint32_t i = 0; i < g->holeCount; i++) left += g->holes[i].len;
+				if (regionRoom(account, left, g->shmLen, e->span)) off = holeAlloc(g, e->span);
 				IOLockUnlock(g->lock);
 			}
 			if (off == ~0ull) { IOLockUnlock(lock); return kIOReturnNoResources; }
@@ -1863,8 +2104,12 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			m.id = e->res->id;
 			m.offset = off;
 			RespMapInfo mi = {};
-			if (!vgCommand(g, &m, sizeof m, sizeof mi, OK_MAP_INFO, "map blob", &mi)) {
-				if (reuse) {
+			uint32_t type = 0;
+			if (!vgCommand(g, &m, sizeof m, sizeof mi, OK_MAP_INFO, "map blob", &mi, nullptr, 0, &type)) {
+				const VRangeNext next = rangeNext(!type, reuse != nullptr);
+				if (next == RANGE_LOST) {
+					keepRange(g, nullptr, off, rangeLen, 0, 0, reuse);
+				} else if (next == RANGE_WAITS) {
 					// back on the list as it was
 					IOLockLock(g->lock);
 					reuse->next = g->kept;
@@ -1883,6 +2128,7 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			e->hostMd = IOMemoryDescriptor::withPhysicalAddress(g->shmPhys + off, e->span, kIODirectionInOut);
 			e->shmOff = off;
 			e->rangeLen = rangeLen;
+			if (e->hostMd && !hostMapAdd(g, e->hostMd)) OSSafeReleaseNULL(e->hostMd);
 			if (e->hostMd) blobAtAdd(g, off, e->span, e->res->id);
 			if (!e->hostMd) { IOLockUnlock(lock); return kIOReturnNoMemory; }      // unmapped on destroy
 			uint32_t cache = mi.mapInfo & MAP_CACHE_MASK;
@@ -1893,6 +2139,16 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 		IOOptionBits opt = kIOMapAnywhere | (cache == MAP_CACHE_WC ? kIOMapWriteCombineCache :
 		                                     cache == MAP_CACHE_UNCACHED ? kIOMapInhibitCache : kIOMapCopybackCache);
 		e->map = e->hostMd->createMappingInTask(task, 0, opt);
+		if (e->map && cache == MAP_CACHE_CACHED) {
+			uint32_t all = (uint32_t)(e->span >> PAGE_SHIFT);
+			cachedmap::Result c = mapCached(task, e->map->getAddress(), g->shmPhys + e->shmOff, all);
+			static uint32_t told;
+			if (told < 8 && (c.why || !told)) {
+				told++;
+				FB_LOG("virtgpu: resource %u: %u of %u pages of cached host memory mapped cached%s%s (entry 0x%llx)", e->res->id,
+				       c.pages, all, c.why ? ", the rest stays slow: " : "", c.why ?: "", (unsigned long long)c.entry);
+			}
+		}
 		// What the mapping should add is one reference. Counted from the base, not just measured now: a blob mapped
 		// again after a mapping of it was kept (unmap, map) would otherwise count the kept reference as its own, and
 		// its range could come back while that is still mapped; and another thread's short-lived reference (msync
@@ -1902,7 +2158,7 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			int now = refsNow(e->hostMd);
 			e->refsAtMap = e->refsBase > 0 && now > 0 ? (now < e->refsBase + 1 ? now : e->refsBase + 1) : 0;
 			if (e->refsAtMap && now != e->refsBase + 1)
-				FB_LOG("virtgpu: resource %u: %d references after mapping, %d expected", e->res->id, now,
+				PROG_LOG("virtgpu: resource %u: %d references after mapping, %d expected", e->res->id, now,
 				       e->refsBase + 1);
 		}
 	}
@@ -1936,29 +2192,31 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 	bool small = x->cmd_size <= REQ_INLINE - sizeof(ReqSubmit);
 
 	// room on the queue first (and without the table lock: what frees room may be another thread's submission)
+	auto room = [&] {
+		return ctx->pending < FENCE_MAX_PER_CTX &&
+		       fenceRoom(g->accounts, account, g->fenceChains, fenceLimit(g->qsize, g->indirect));
+	};
 	IOLockLock(g->lock);
-	rc = ctx ? waitUntil(g, 5000000000ull, &closing, [&] {
-		return ctx->pending < FENCE_MAX_PER_CTX && g->fenceChains < FENCE_MAX_CHAINS;
-	}) : kIOReturnNotReady;
+	rc = ctx ? waitUntil(g, 5000000000ull, &gate.closing, room) : kIOReturnNotReady;
 	IOLockUnlock(g->lock);
 	if (rc == kIOReturnTimeout) {
-		FB_LOG("virtgpu: context %u: no room for a fence (%u of its own, %u in all, %u stranded)", ctx->id, ctx->pending,
+		PROG_LOG("virtgpu: context %u: no room for a fence (%u of its own, %u in all, %u stranded)", ctx->id, ctx->pending,
 		       g->fenceChains, g->strandedChains);
 		return kIOReturnNoResources;
 	}
 	if (rc) return rc;
-	if (small) rc = fromUser(task, x->cmd, inlineCmd, x->cmd_size);
+	if (small) rc = vgFromUser(task, x->cmd, inlineCmd, x->cmd_size);
 	else cmd = cmdFromUser(task, x->cmd, x->cmd_size, &rc);
 	if (rc) return rc;
 	if (x->num_bos) {
 		bos = IONew(uint32_t, x->num_bos);
 		if (!bos) { rc = kIOReturnNoMemory; goto out; }
-		if ((rc = fromUser(task, x->bos, bos, (uint64_t)x->num_bos * 4))) goto out;
+		if ((rc = vgFromUser(task, x->bos, bos, (uint64_t)x->num_bos * 4))) goto out;
 	}
 	if (x->num_out_syncs) {
 		pts = IONew(anvgpu_sync_point, x->num_out_syncs);
 		if (!pts) { rc = kIOReturnNoMemory; goto out; }
-		if ((rc = fromUser(task, x->out_syncs, pts, (uint64_t)x->num_out_syncs * sizeof *pts))) goto out;
+		if ((rc = vgFromUser(task, x->out_syncs, pts, (uint64_t)x->num_out_syncs * sizeof *pts))) goto out;
 	}
 	f = IONew(VFence, 1);
 	if (!f) { rc = kIOReturnNoMemory; goto out; }
@@ -2000,32 +2258,47 @@ IOReturn AnathemaVirtGPUUserClient::execbuffer(const anvgpu_execbuffer *x, uint6
 		ctx->refs++;
 		f->ring = ring;
 		IOLockUnlock(lock);
-		VReq *r = vgReqGet(g);
+		// still room? Other threads were let through with this one. And the device awake, before the number is given: a
+		// fence is queued in the order of the numbers.
+		VReq *r = nullptr;
+		do {
+			vgAwake(g);
+			rc = waitUntil(g, 5000000000ull, &gate.closing, room);
+			if (!rc && !r && !(r = vgReqGet(g))) break;
+		} while (!rc && (g->parked || !room()));
 		f->id = ++g->nextFence;
-		ReqSubmit *s = (ReqSubmit *)r->va;
-		bzero(s, sizeof *s);
-		s->h = vgHdr(SUBMIT_3D, ctx->id);
-		s->h.flags = FLAG_FENCE | (numRings ? FLAG_RING_IDX : 0);
-		s->h.fence = f->id;
-		s->h.ring = (uint8_t)ring;
-		s->size = x->cmd_size;
-		if (small) memcpy(r->va + sizeof *s, inlineCmd, x->cmd_size);
-		r->reqLen = (uint32_t)sizeof *s + (small ? x->cmd_size : 0);
-		r->respLen = sizeof(Hdr);
-		if (cmd) { r->extra = cmd; r->extraLen = x->cmd_size; cmd = nullptr; }
-		r->kind = K_FENCE;
-		r->fence = f;
-		for (uint32_t i = 0; i < f->nbusy; i++) f->busy[i]->busyFence = f->id;
-		ctx->pending++;
 		*fenceOut = f->id;
-		f = nullptr;                 // the request owns it now
-		if (!vgPost(g, r)) {
-			// not queued (the device went away): finished as failed, so its syncs still go up
-			r->respType = 0;
-			vg3dComplete(g, r);
-			vgReqPut(g, r);
-			rc = kIOReturnNotResponding;
+		ctx->pending++;
+		if (r && !rc) {
+			ReqSubmit *s = (ReqSubmit *)r->va;
+			bzero(s, sizeof *s);
+			s->h = vgHdr(SUBMIT_3D, ctx->id);
+			s->h.flags = FLAG_FENCE | (numRings ? FLAG_RING_IDX : 0);
+			s->h.fence = f->id;
+			s->h.ring = (uint8_t)ring;
+			s->size = x->cmd_size;
+			if (small) memcpy(r->va + sizeof *s, inlineCmd, x->cmd_size);
+			r->reqLen = (uint32_t)sizeof *s + (small ? x->cmd_size : 0);
+			r->respLen = sizeof(Hdr);
+			if (cmd) { r->extra = cmd; r->extraLen = x->cmd_size; cmd = nullptr; }
+			r->kind = K_FENCE;
+			r->fence = f;
+			for (uint32_t i = 0; i < f->nbusy; i++) f->busy[i]->busyFence = f->id;
 		}
+		if (r && !rc && ctx->gen == g->generation && vgPost(g, r)) {
+			account->fences++;
+		} else {
+			// not queued. No room: as if it had never been tried, the program may try again. No request page or the
+			// device went away: finished as failed, so its syncs still go up.
+			if (rc) {
+				f->ring = 64;
+				for (uint32_t i = 0; i < f->nsig; i++) f->val[i] = 0;
+			}
+			fenceDone(g, f, 0, false);
+			if (r) vgReqPut(g, r);       // (forgets r->fence)
+			if (!rc) rc = kIOReturnNotResponding;
+		}
+		f = nullptr;                 // the request has it now, or it is gone
 		IOLockUnlock(g->lock);
 	} else {
 		IOLockUnlock(lock);
@@ -2061,7 +2334,7 @@ IOReturn AnathemaVirtGPUUserClient::waitRes(uint32_t h, uint32_t flags)
 		vgReap(g);
 		rc = r->busyFence ? kIOReturnBusy : kIOReturnSuccess;
 	} else {
-		rc = waitUntil(g, 15000000000ull, &closing, [&] { return r->busyFence == 0; });
+		rc = waitUntil(g, 15000000000ull, &gate.closing, [&] { return r->busyFence == 0; });
 		if (rc == kIOReturnTimeout) rc = kIOReturnBusy;
 	}
 	resUnref(r);
@@ -2279,7 +2552,7 @@ IOReturn AnathemaVirtGPUUserClient::syncWait(const anvgpu_sync_wait *w, const an
 	if (rc) { IODelete(s, VSync *, n); return rc; }
 	bool all = w->flags & ANVGPU_SYNC_WAIT_ALL;
 	IOLockLock(g->lock);
-	rc = waitUntil(g, w->timeout_ns, &closing, [&] {
+	rc = waitUntil(g, w->timeout_ns, &gate.closing, [&] {
 		for (uint32_t i = 0; i < n; i++) {
 			bool ok = s[i]->value >= p[i].value;
 			if (ok && !all) { *first = i; return true; }
@@ -2350,7 +2623,7 @@ IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
 	return rc;
 }
 
-// ANVGPU_METAL_CPU: the Metal layer's gate (tools/m27/metal/runtime/gate.m) found that Venus forwards the host's CPU
+// ANVGPU_METAL_CPU: for Metal layers from before AnathemaGA had a switch of its own (AnathemaAccel/metal_switch.h). The Metal layer's gate (tools/m27/metal/runtime/gate.m) found that Venus forwards the host's CPU
 // (lavapipe), which nothing here can see. AnathemaGA offers Metal and display pipes by default on this 3D side
 // (AnathemaAccel/metal_policy.h); a WindowServer that is then turned away by the gate, with pipes present, never draws
 // (seen: 14 restarts, black screen). So they go off for the rest of the boot: the PCI device is marked (AnathemaGA and
@@ -2492,12 +2765,12 @@ IOReturn AnathemaVirtGPUUserClient::externalMethod(uint32_t selector, IOExternal
 {
 	if (selector >= ANVGPU_SELECTOR_COUNT || !g) return kIOReturnBadArgument;
 	IOLockLock(lock);
-	if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }
+	if (gate.closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }
 	active++;
 	IOLockUnlock(lock);
 	IOReturn rc = dispatch(selector, args);
 	IOLockLock(lock);
-	if (!--active && closing) IOLockWakeup(lock, &active, false);
+	if (!--active && gate.closing) IOLockWakeup(lock, &active, false);
 	IOLockUnlock(lock);
 	return rc;
 }
@@ -2507,8 +2780,14 @@ IOReturn AnathemaVirtGPUUserClient::externalMethod(uint32_t selector, IOExternal
 void AnathemaVirtGPUUserClient::teardown()
 {
 	IOLockLock(lock);
-	if (closing) { IOLockUnlock(lock); return; }
-	closing = true;
+	closeOnce(&gate, [&] { IOLockSleep(lock, &gate.closed, THREAD_UNINT); }, [&] { closeAll(); },
+	          [&] { IOLockWakeup(lock, &gate.closed, false); });
+	IOLockUnlock(lock);
+}
+
+// (with the table lock, let go of while the device is asked)
+void AnathemaVirtGPUUserClient::closeAll()
+{
 	IOLockLock(g->lock);
 	IOLockWakeup(g->lock, &g->event, false);           // waiters see closing and leave
 	IOLockUnlock(g->lock);
@@ -2536,7 +2815,7 @@ void AnathemaVirtGPUUserClient::teardown()
 			// the device may never return them (a context the host dropped, a hung GPU): counted, never reused
 			ctx->destroyed = true;
 			g->strandedChains += ctx->pending;
-			FB_LOG("virtgpu: context %u: %u fences still out at close, %u chains stranded in all", ctx->id,
+			PROG_LOG("virtgpu: context %u: %u fences still out at close, %u chains stranded in all", ctx->id,
 			       ctx->pending, g->strandedChains);
 		}
 	}
@@ -2549,10 +2828,25 @@ void AnathemaVirtGPUUserClient::teardown()
 			d.h = vgHdr(CTX_DESTROY, c->id);
 			vgCommand(g, &d, sizeof(Hdr), sizeof(Hdr), OK_NODATA, "context destroy");
 		}
+		vgAwake3D(g, -1);
 		IOLockLock(g->lock);
 		ctxUnref(c);
 		IOLockUnlock(g->lock);
 	}
+	IOLockLock(g->lock);
+	accountPut(g, account);
+	IOLockUnlock(g->lock);
+	account = nullptr;
+	IOLockLock(lock);
+}
+
+// The framebuffer is going (its device was unplugged), and its VGPU with it: the program can keep its connection for as long as it
+// likes, but nothing of it reaches the device from here on.
+bool AnathemaVirtGPUUserClient::willTerminate(IOService *provider, IOOptionBits options)
+{
+	if (g) teardown();
+	g = nullptr;
+	return IOUserClient::willTerminate(provider, options);
 }
 
 IOReturn AnathemaVirtGPUUserClient::clientClose()
@@ -2564,14 +2858,9 @@ IOReturn AnathemaVirtGPUUserClient::clientClose()
 
 void AnathemaVirtGPUUserClient::free()
 {
-	if (g && !closing) teardown();
+	if (g && !gate.closing) teardown();
 	if (res) IODelete(res, ResEntry *, resCap);
 	if (syncs) IODelete(syncs, VSync *, syncCap);
-	if (account) {
-		IOLockLock(g->lock);
-		accountPut(g, account);
-		IOLockUnlock(g->lock);
-	}
 	if (lock) IOLockFree(lock);
 	if (task) task_deallocate(task);
 	IOUserClient::free();

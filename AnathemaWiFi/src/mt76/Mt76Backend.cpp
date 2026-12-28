@@ -49,13 +49,18 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_fw.h"
 #include "mt76_fw_images.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm_wifi.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 #include "../wpa/rx_rules.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
@@ -80,9 +85,10 @@ enum {
 	kApWcid = 1,                /* the access point's */
 	kBssIdx = 0, kOmacIdx = 0, kWmmIdx = 0, kBandIdx = 0,
 	kBeaconLossMs = 8000,
+	kStandMs = 500,                 /* a wait that took this much longer than asked: the machine stood still */
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,
-	kJoinRocMs = 1000,          /* stay on the AP's channel for one exchange (3 tries of 300 ms) */
+	kJoinRocMs = 1000,          /* stay on the AP's channel; renewed while the AP is asked again (join_tries.h) */
 	kIesMax = 1500,             /* the longest beacon the MAC lets in (macInit: 1536), without its fixed part */
 	kTxLostMs = 2000,           /* a frame later ones of its queue have overtaken by this much is done */
 	kGroupKeyRestMs = 10,       /* from the old group key's end to the last frame it decrypted on the ring */
@@ -101,6 +107,17 @@ struct DmaBlock {
 	size_t len;
 };
 
+/* A ring's packet buffers. Each one has its own address in its descriptor, so only each by itself has to be in one piece:
+ * they come in pieces of two pages. The firmware may be read from the disk long after the start, and by then macOS has
+ * no 512 KB in a row below 4 GiB left (seen on 4 GB). Two pages, not one: see allocDma */
+struct BufPool {
+	enum { kPiece = 8192, kPieces = 128 };
+	DmaBlock piece[kPieces];
+	uint32_t size;              /* of a buffer; kPiece is a multiple of it */
+	uint8_t *va(uint32_t i) const { return piece[i / (kPiece / size)].va + i % (kPiece / size) * size; }
+	uint32_t pa(uint32_t i) const { return (uint32_t)piece[i / (kPiece / size)].pa + i % (kPiece / size) * size; }
+};
+
 struct MtDesc {                     /* struct mt76_desc */
 	volatile uint32_t buf0, ctrl, buf1, info;
 };
@@ -108,11 +125,14 @@ struct MtDesc {                     /* struct mt76_desc */
 #include "mt76_diag.h"
 
 struct RxRing {
-	DmaBlock desc, bufs;
+	DmaBlock desc;
+	BufPool bufs;
 	uint32_t n, tail;
 	uint32_t reg;
 	bool skip;                  /* in a packet longer than a buffer: up to its last one */
 	bool busy;                  /* being read */
+	uint32_t holeAt;            /* the place the card went past without a word (r.n: none), and since when */
+	uint64_t holeSince;
 };
 
 struct Bss {
@@ -137,6 +157,8 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 9,      /* setCountry(): program the new limits */
 	EV_SLOT = 1u << 10,        /* the access point changed the slot time */
 	EV_WOKE = 1u << 11,        /* the machine slept, and the card was in use before */
+	EV_NUMBERS = 1u << 12,     /* the packet numbers are lost (replay_row.h) */
+	EV_BEACON_LOSS = 1u << 13, /* the firmware hears no beacons any more */
 	EV_QUIT = 1u << 31,
 };
 
@@ -204,9 +226,11 @@ public:
 	IOWorkLoop *wl = nullptr;
 	IOInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *poller = nullptr;
+	AnaStorm storm = {};
 	AnxMt76Target *target = nullptr;
 	int irqIndex = -1;
 	volatile bool up = false;
+	bool fwDied = false;                    /* it said so before the card was up; under evLock */
 	uint32_t chipId = 0, chipRev = 0;
 	const struct anx_mt76_fw_image *patchFile = nullptr, *ramFile = nullptr;
 	char fwVersion[64] = {};
@@ -220,9 +244,10 @@ public:
 	char regCountry[2] = { '0', '0' };      /* what the firmware was given */
 
 	/* DMA: the rings live as long as the object once allocated */
-	DmaBlock descPool{};                /* every descriptor ring, in one block */
-	DmaBlock txDesc{}, tokenBufs{}, fwdlDesc{}, fwdlBufs{}, mcuDesc{}, mcuBufs{};
-	RxRing rx[3];                       /* events before the firmware runs, frames, events after */
+	DmaBlock descPool{};                /* the short descriptor rings, in one block */
+	DmaBlock txDesc{}, fwdlDesc{}, mcuDesc{};
+	BufPool tokenBufs{}, fwdlBufs{}, mcuBufs{};
+	RxRing rx[3]{};                      /* events before the firmware runs, frames, events after */
 	uint32_t txCpu = 0, fwdlCpu = 0, mcuCpu = 0;
 	uint16_t tokenFree[kTokens];
 	uint32_t tokenFreeN = 0;
@@ -239,7 +264,8 @@ public:
 	uint32_t irqMask = 0;
 	bool dmaOn = false;
 	/* a dead interrupt would only make everything slower, for the poll beside it finds the work: count both */
-	uint32_t irqCount = 0, irqSeen = 0, pollFound = 0, pollOnly = 0;
+	uint32_t irqCount = 0, irqSeen = 0, pollFound = 0, pollOnly = 0, pollSoon = 0;
+	uint32_t rxHoles = 0;
 	bool irqDead = false;
 
 	/* commands */
@@ -257,10 +283,13 @@ public:
 
 	/* control thread */
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
+	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
+	void dropSecret() { anxWipe(joinReq.passphrase, sizeof joinReq.passphrase); anxWipe(joinReq.pmk, sizeof joinReq.pmk); joinReq.hasPMK = 0; }
 	uint8_t joinIEs[256];
 	uint16_t discReason = 0;
 	volatile bool ctlBusy = false;
@@ -272,6 +301,7 @@ public:
 	volatile bool asleep = false;           /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                     /* ... and the front end wants it back afterwards */
 	StartGate gate;                         /* powerOn() or powerOff() runs */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	volatile bool parked = false;           /* off for the front end, but the firmware runs, to read that switch */
@@ -290,6 +320,7 @@ public:
 	volatile bool leaving = false;          /* the access point announced a move: this link is over */
 	uint16_t lastSeq[kNoTid + 1];
 	bool staAdded = false, bssSet = false, rocHeld = false;
+	uint64_t rocSince = 0;                /* when the firmware last granted the channel */
 	bool keysSet = false, externalSupplicant = false, openNet = false;
 	struct anx_wpa wpa;
 	uint8_t mgmtFrame[512];
@@ -306,8 +337,14 @@ public:
 	uint32_t lastRxKbps = 0;
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
-	struct anx_ccmp_replay rxGtk = {};      /* of the one group key the chip has: gtkIdx, -1 for none */
-	int gtkIdx = -1;
+	struct anx_replay_row row = {};         /* pnLock */
+	struct anx_ccmp_replay rxGtk[4] = {};   /* by the group key's number */
+	int gtkIdx = -1;                        /* the newest group key, -1 for none */
+	/* does the chip say which key it used? Nothing yet, this key by its number, or something else once since the join */
+	enum { kGtkSilent, kGtkNamed, kGtkStrict } gtkSays = kGtkSilent;
+	enum { kGtkAlone, kGtkSame, kGtkGoOn, kGtkBeside };     /* startGroupNumbers */
+	bool gtkBeside = false;                 /* older group keys may be in the chip too: a frame counts by its number only */
+	uint8_t gtkGiven = 0, gtkOpen = 0;      /* bit per number: a key was given since the join; its frames are taken */
 	uint8_t gtk[16] = {};
 	bool gtkIn = false;                     /* the chip took it */
 	bool gtkSeen = false, gtkOdd = false;   /* what the chip calls this key was logged */
@@ -329,6 +366,11 @@ public:
 
 	bool allocDma(DmaBlock &b, size_t len);
 	void freeDma(DmaBlock &b);
+	bool ran = false;               /* the card was told where our memory is */
+	bool loose = false;             /* and may go on writing there after we left */
+	uint32_t kept = 0;              /* KB left to it */
+	bool allocBufs(BufPool &p, uint32_t n, uint32_t size);
+	void freeBufs(BufPool &p);
 	bool allocRings();
 
 	bool ownChip(bool host);
@@ -336,10 +378,12 @@ public:
 	bool dmaDisable();
 	void dmaEnable();
 	void resetRings();
-	void interrupt();
+	void interrupt(int count = 1);
+	uint32_t look();
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
+	void rxHole(RxRing &r);
 	void logNoAnswer();
 	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
@@ -380,7 +424,7 @@ public:
 	 * driver's own check (kBeaconLossMs) saw them arrive. Believe it only when we hear none either. */
 	bool firmwareBeaconLossIsReal()
 	{
-		const uint64_t heard = nowMs() - lastBeaconMs;
+		const uint64_t heard = silence();
 		const bool real = !lastBeaconMs || heard > kBeaconLossMs / 2;
 		if (real || beaconLossIgnored++ < 8)
 			LOG("the firmware lost the access point's beacons (ours heard %llu ms ago, %u counted): %s", heard,
@@ -388,6 +432,31 @@ public:
 		return real;
 	}
 	unsigned beaconLossIgnored = 0;
+	/* Time in which the machine itself stood still (a paused VM, firmware that keeps every CPU) is no silence of the
+	 * access point: nobody listened, and what the card has to say still lies in the rings. waitEvents() notices it, as a
+	 * wait that took far longer than it was asked to */
+	uint64_t stood = 0, stoodFor = 0, stoodUntil = 0;       /* ms since the beacon of stoodFor; the last stand's end */
+	void noteStand(uint64_t due)
+	{
+		const uint64_t now = nowMs(), beacon = lastBeaconMs;
+		if (stoodFor != beacon) {
+			stoodFor = beacon;
+			stood = 0;
+		}
+		uint64_t from = due > beacon ? due : beacon;
+		if (from < stoodUntil)
+			from = stoodUntil;              /* two threads waited: it counts once */
+		if (now > from)
+			stood += now - from;
+		stoodUntil = now;
+	}
+	uint64_t silence()      /* ms of listening without a beacon */
+	{
+		IOLockLock(evLock);
+		const uint64_t beacon = lastBeaconMs, gone = nowMs() - beacon, still = stoodFor == beacon ? stood : 0;
+		IOLockUnlock(evLock);
+		return gone > still ? gone - still : 0;
+	}
 	void handleData(const uint8_t *f, uint32_t len, bool decrypted, int keyId, uint64_t pn, bool havePn);
 	void deliver(const uint8_t *eth, uint32_t len, bool multicast, uint8_t tid, bool qos, bool decrypted, int keyId,
 	    uint64_t pn, bool havePn);
@@ -398,6 +467,7 @@ public:
 	int sendMgmt(uint8_t fc0, const uint8_t *body, uint32_t len);
 
 	int doScan(const WiFiScanRequest &q);
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	void leave();
@@ -408,9 +478,11 @@ public:
 	int roc(bool on);
 	void newPtkCounters();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
-	bool startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc);
+	bool startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool *beside);
+	void openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken);
 	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
 	bool groupFresh(int keyId, int ctr, uint64_t pn);
+	bool numbersLost(const struct anx_ccmp_replay *r, bool group, int ctr, uint64_t pn, bool fresh);
 	int removeGroupKey();
 	bool txDrained(uint32_t ms, bool mgmtToo);
 	int sendNull();
@@ -501,7 +573,7 @@ bool Mt76Backend::allocDma(DmaBlock &b, size_t len)
 {
 	/* the descriptors take 32-bit addresses (Linux: dma_set_mask 32): below 4 GiB by the mask, and contiguous. Only for
 	 * buffers of several pages: 27.3 ignores the mask for one page or less (seen: 4096 bytes at 0x13992f000), which is
-	 * why the rings share one block (allocRings) */
+	 * why the short rings share one block (allocRings) */
 	UInt64 off = 0;
 	IODMACommand::Segment64 seg = {};
 	UInt32 n = 1;
@@ -527,12 +599,36 @@ bool Mt76Backend::allocDma(DmaBlock &b, size_t len)
 
 void Mt76Backend::freeDma(DmaBlock &b)
 {
+	if (loose) {
+		kept += b.va ? (uint32_t)(b.len >> 10) : 0;
+		b = {};
+		return;
+	}
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md) { b.md->complete(); b.md->release(); b.md = nullptr; }
 	b.va = nullptr;
 }
 
-/* a ring's descriptors, from the shared block (its size is known: a constant of this file) */
+bool Mt76Backend::allocBufs(BufPool &p, uint32_t n, uint32_t size)
+{
+	uint32_t per = BufPool::kPiece / size;
+
+	if (BufPool::kPiece % size || n > per * BufPool::kPieces)
+		return false;
+	p.size = size;
+	for (uint32_t i = 0; i * per < n; i++)
+		if (!allocDma(p.piece[i], BufPool::kPiece))
+			return false;
+	return true;
+}
+
+void Mt76Backend::freeBufs(BufPool &p)
+{
+	for (auto &b : p.piece)
+		freeDma(b);
+}
+
+/* a short ring's descriptors, from the shared block (its size is known: a constant of this file) */
 static bool carve(DmaBlock &pool, size_t &at, DmaBlock &out, size_t len)
 {
 	if (!pool.va || at + len > pool.len)
@@ -546,6 +642,8 @@ static bool carve(DmaBlock &pool, size_t &at, DmaBlock &out, size_t len)
 	return true;
 }
 
+/* A descriptor ring has one base address and must be in one piece: the two long ones take two pages each, the four short
+ * ones share two. So nothing here asks for more than two pages in a row */
 bool Mt76Backend::allocRings()
 {
 	if (txDesc.va)
@@ -554,17 +652,19 @@ bool Mt76Backend::allocRings()
 		{ kRxEventRing, MT7921_RXQ_MCU_WM }, { kRxDataRing, MT7921_RXQ_DATA }, { kRxEventRing, MT7921_RXQ_MCU_WM2 },
 	};
 	size_t at = 0;
-	if (!allocDma(descPool, 64 * 1024) || !carve(descPool, at, txDesc, kTxRingSize * sizeof(MtDesc)) ||
+	static_assert(kTxRingSize * sizeof(MtDesc) == 8192 && kRxDataRing * sizeof(MtDesc) == 8192, "two pages, not one");
+	if (!allocDma(descPool, 8192) || !allocDma(txDesc, kTxRingSize * sizeof(MtDesc)) ||
 	    !carve(descPool, at, fwdlDesc, kFwdlRingSize * sizeof(MtDesc)) ||
 	    !carve(descPool, at, mcuDesc, kMcuRingSize * sizeof(MtDesc)) ||
-	    !allocDma(tokenBufs, (size_t)kTokens * kTokenBuf) || !allocDma(fwdlBufs, (size_t)kFwdlRingSize * kFwdlChunk) ||
-	    !allocDma(mcuBufs, (size_t)kMcuRingSize * kMcuBuf))
+	    !allocBufs(tokenBufs, kTokens, kTokenBuf) || !allocBufs(fwdlBufs, kFwdlRingSize, kFwdlChunk) ||
+	    !allocBufs(mcuBufs, kMcuRingSize, kMcuBuf))
 		return false;
 	for (int i = 0; i < 3; i++) {
+		size_t len = rxs[i].n * sizeof(MtDesc);
 		rx[i].n = rxs[i].n;
 		rx[i].reg = MT_RX_RING(rxs[i].ring);
-		if (!carve(descPool, at, rx[i].desc, rx[i].n * sizeof(MtDesc)) ||
-		    !allocDma(rx[i].bufs, (size_t)rx[i].n * kRxBuf))
+		if (!(rxs[i].n == kRxDataRing ? allocDma(rx[i].desc, len) : carve(descPool, at, rx[i].desc, len)) ||
+		    !allocBufs(rx[i].bufs, rx[i].n, kRxBuf))
 			return false;
 	}
 	return true;
@@ -613,7 +713,7 @@ bool Mt76Backend::attach()
 	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxMt76Target *)o)->be->interrupt(); }, pci, irqIndex);
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxMt76Target *)o)->be->interrupt(n); }, pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
 			OSSafeReleaseNULL(irq);
@@ -624,8 +724,12 @@ bool Mt76Backend::attach()
 	    [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
-	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and shutdown: the card stays on then");
@@ -673,21 +777,23 @@ Mt76Backend::~Mt76Backend()
 		sleepWake->remove();
 	asleep = true;
 	__sync_synchronize();
+	quitting = true;
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: MediaTek");
 	}
 	stopCard();
+	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	loose = !anaPCIOff(pci) && ran;
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
-	for (auto &r : rx) freeDma(r.bufs);
-	freeDma(tokenBufs); freeDma(fwdlBufs); freeDma(mcuBufs); freeDma(descPool);
+	for (auto &r : rx) { freeBufs(r.bufs); freeDma(r.desc); }
+	freeBufs(tokenBufs); freeBufs(fwdlBufs); freeBufs(mcuBufs); freeDma(txDesc); freeDma(descPool);
+	if (kept)
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	OSSafeReleaseNULL(map);
 	if (mcuLock) IOLockFree(mcuLock);
 	if (evLock) IOLockFree(evLock);
@@ -779,13 +885,14 @@ void Mt76Backend::resetRings()
 	for (auto &r : rx) {
 		MtDesc *d = (MtDesc *)r.desc.va;
 		for (uint32_t i = 0; i < r.n; i++) {
-			d[i].buf0 = (uint32_t)(r.bufs.pa + (uint64_t)i * kRxBuf);
+			d[i].buf0 = r.bufs.pa(i);
 			d[i].buf1 = 0;
 			d[i].info = 0;
 			d[i].ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, kRxBuf);
 		}
 		r.tail = 0;
 		r.skip = false;
+		r.holeAt = r.n;
 		ringRegs(this, r.reg, r.desc, r.n, r.n - 1);
 	}
 }
@@ -817,7 +924,7 @@ void Mt76Backend::dmaEnable()
 	    MT_INT_TX_DONE_BAND0 | MT_INT_TX_DONE_FWDL | MT_INT_TX_DONE_MCU_WM | MT_INT_MCU_CMD;
 	if (!irq)
 		irqMask = 0;                    /* polling only: or the card holds its interrupt line, and nobody answers */
-	irqCount = irqSeen = pollFound = pollOnly = 0;
+	irqCount = irqSeen = pollFound = pollOnly = pollSoon = 0;
 	irqDead = false;
 	wr(MT_WFDMA0_HOST_INT_ENA, irqMask);
 	rmw(MT_MCU2HOST_SW_INT_ENA, 0, MT_MCU_CMD_WAKE_RX_PCIE);
@@ -825,11 +932,21 @@ void Mt76Backend::dmaEnable()
 
 /* ---- interrupt and receive ---------------------------------------------------------------------------------- */
 
-void Mt76Backend::interrupt()
+void Mt76Backend::interrupt(int count)
 {
 	if (!dmaOn)
 		return;
 	irqCount++;
+	if (anaStormCount(&storm, nowMs() * 1000000, count, look(), pci, irq)) {
+		poller->setTimeoutMS(1);
+		if (storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+	}
+}
+
+/* what the card reports is cleared and its rings are read: how much there was */
+uint32_t Mt76Backend::look()
+{
 	/* quiet while we work: the enable afterwards interrupts again for anything that came meanwhile */
 	wr(MT_WFDMA0_HOST_INT_ENA, 0);
 	uint32_t sta = rd(MT_WFDMA0_HOST_INT_STA) & irqMask;
@@ -838,20 +955,34 @@ void Mt76Backend::interrupt()
 		uint32_t c = rd(MT_MCU_CMD);
 		wr(MT_MCU_CMD, c);
 	}
-	rxPass();
+	uint32_t n = rxPass() + !!(sta & MT_INT_MCU_CMD);
 	if (dmaOn)
 		wr(MT_WFDMA0_HOST_INT_ENA, irqMask);
+	return n;
 }
 
 void Mt76Backend::pollTick(IOTimerEventSource *t)
 {
 	if (!dmaOn)
 		return;
-	if (rxPass()) {
+	/* a card that was kept from interrupting may do so again before the look, or what comes in between is lost */
+	bool quiet = storm.end, storming = anaStormTick(&storm, nowMs() * 1000000, pci, irq);
+	for (auto &r : rx)
+		rxHole(r);
+	/* the card sends no further message while a cause it reported is still set. If one gets lost, nobody but us clears it:
+	 * reading the rings alone would leave the card without interrupts until its next reset */
+	uint32_t found = look();
+	if (quiet) {
+		pollOnly = 0;
+	} else if (found) {
 		pollFound++;
-		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
+		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 200 in a row do: a second,
+		 * for 0.1 s without one was seen in a busy VM though the interrupt worked */
 		pollOnly = irqCount == irqSeen ? pollOnly + 1 : 0;
-		if (irq && !irqDead && pollOnly >= 20) {
+		/* one lost seldom comes alone, and each costs the time to the next look: come back soon for a second */
+		if (pollOnly)
+			pollSoon = 200;
+		if (irq && !irqDead && pollOnly >= 200) {
 			irqDead = true;
 			LOG("the card's interrupt does not arrive (%u so far): polling every 5 ms", irqCount);
 		}
@@ -861,7 +992,42 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		LOG("the card's interrupt arrives again");
 	}
 	irqSeen = irqCount;
-	t->setTimeoutMS(irq && !irqDead ? 100 : 5);
+	t->setTimeoutMS(storming ? 1 : irq && !irqDead && !pollSoon ? 100 : 5);
+	if (pollSoon)
+		pollSoon--;
+}
+
+/* The card says "filled" in the descriptor itself. If that one word is lost or damaged on its way, the card goes on and
+ * we wait there for ever: once the ring is full nothing comes in any more, no beacon and no scan result, while commands
+ * still work. The card's own index tells: past our place for 200 ms (two looks, the read between them brings in whatever
+ * was under way) = that word never comes. The place is given back, and what follows up to the end of a packet is dropped:
+ * it may be the rest of the lost one */
+void Mt76Backend::rxHole(RxRing &r)
+{
+	MtDesc *d = (MtDesc *)r.desc.va;
+	uint32_t at = rd(r.reg + 12);
+
+	if (at >= r.n || at == r.tail || (d[r.tail].ctrl & MT_DMA_CTL_DMA_DONE)) {
+		r.holeAt = r.n;
+		return;
+	}
+	if (r.holeAt != r.tail) {
+		r.holeAt = r.tail;
+		r.holeSince = nowMs();
+		return;
+	}
+	if (nowMs() - r.holeSince < 200)
+		return;
+	rxHoles++;
+	if (!(rxHoles & (rxHoles - 1)))
+		LOG("receive ring %u: the card went past place %u without saying so: skipped (%u so far)", (unsigned)(&r - rx), r.tail, rxHoles);
+	stats.rxErrors++;
+	d[r.tail].ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, kRxBuf);
+	r.skip = true;
+	r.tail = (r.tail + 1) % r.n;
+	r.holeAt = r.n;
+	__sync_synchronize();
+	wr(r.reg + 8, (r.tail + r.n - 1) % r.n);
 }
 
 uint32_t Mt76Backend::rxPass()
@@ -891,10 +1057,10 @@ uint32_t Mt76Backend::rxRing(RxRing &r)
 		/* one buffer per packet: the MAC was told to keep frames below 1536 bytes. A longer one is dropped whole: what
 		 * its later buffers hold is frame, not a packet's head */
 		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
-		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va + (size_t)i * kRxBuf,
+		mt76_diag_note(&seen, (unsigned)(&r - rx), (uint32_t)nowMs(), r.bufs.va(i),
 		    len <= kRxBuf ? len : kRxBuf, 24);
 		if (last && !r.skip && len >= 4 && len <= kRxBuf)
-			handlePacket(r.bufs.va + (size_t)i * kRxBuf, len);
+			handlePacket(r.bufs.va(i), len);
 		else if (last)
 			stats.rxErrors++;
 		r.skip = !last;
@@ -920,13 +1086,23 @@ void Mt76Backend::post(uint32_t ev)
 
 uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 {
-	uint64_t deadline;
+	uint64_t deadline, start = nowMs();
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask))
-		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+	for (bool again = false; !(events & mask) && !givesUp();) {
+		const bool over = IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+		const bool still = nowMs() - start > ms + kStandMs;
+		if (still)
+			noteStand(start + ms);
+		if (!over)
+			continue;
+		if (!still || again || (events & mask))
 			break;
-	uint32_t got = events & mask;
+		again = true;           /* the answer may have come meanwhile, with nobody to take it: once more */
+		start = nowMs();
+		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	}
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -970,6 +1146,8 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		return kWiFiErrNotUp;
 	if (hdr + len > kMcuBuf)
 		return kWiFiErrInval;
+	if (givesUp())
+		return kWiFiErrTimeout;
 	IOLockLock(mcuLock);
 	/* the next descriptor must be the device's no more; a command the caller does not wait for is not left queued
 	 * behind the next either, so a burst (the power tables) reaches the firmware one at a time */
@@ -984,7 +1162,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		IOSleep(1);
 	}
 	uint32_t i = mcuCpu;
-	uint8_t *b = mcuBufs.va + (size_t)i * kMcuBuf;
+	uint8_t *b = mcuBufs.va(i);
 	MtDesc *d = (MtDesc *)mcuDesc.va + i;
 
 	mcuSeq = (uint8_t)((mcuSeq + 1) & 0xf);
@@ -1031,7 +1209,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 	mcuRespLen = 0;
 	IOLockUnlock(evLock);
 
-	d->buf0 = (uint32_t)(mcuBufs.pa + (uint64_t)i * kMcuBuf);
+	d->buf0 = mcuBufs.pa(i);
 	d->buf1 = 0;
 	d->info = 0;
 	d->ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, hdr + len) | MT_DMA_CTL_LAST_SEC0;
@@ -1041,6 +1219,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 
 	if (wait) {
 		if (!(waitEvents(EV_MCU_DONE, ms) & EV_MCU_DONE)) {
+			quiet |= givesUp();
 			if (!quiet)
 				LOG("firmware command 0x%05x (seq %u) timed out", cmd, mcuSeq);
 			if (!quiet)
@@ -1089,9 +1268,9 @@ bool Mt76Backend::sendChunk(const uint8_t *data, uint32_t len)
 			return false;
 		IOSleep(1);
 	}
-	memcpy(fwdlBufs.va + (size_t)fwdlCpu * kFwdlChunk, data, len);
+	memcpy(fwdlBufs.va(fwdlCpu), data, len);
 	MtDesc *d = (MtDesc *)fwdlDesc.va + fwdlCpu;
-	d->buf0 = (uint32_t)(fwdlBufs.pa + (uint64_t)fwdlCpu * kFwdlChunk);
+	d->buf0 = fwdlBufs.pa(fwdlCpu);
 	d->buf1 = 0;
 	d->info = 0;
 	d->ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, len) | MT_DMA_CTL_LAST_SEC0;
@@ -1518,7 +1697,7 @@ void Mt76Backend::stopDevice()
 
 int Mt76Backend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); });
 }
 
 int Mt76Backend::start()
@@ -1552,9 +1731,14 @@ int Mt76Backend::start()
 	wr(MT_PCIE_MAC_INT_ENABLE, 0xff);
 	if (!dmaDisable())
 		goto out;
+	ran = true;
 	resetRings();
+	IOLockLock(evLock);
+	fwDied = false;
+	IOLockUnlock(evLock);
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
+	anaStormOver(&storm, pci, irq);
 	if (irq)
 		irq->enable();
 	dmaEnable();
@@ -1572,7 +1756,14 @@ int Mt76Backend::start()
 			return kWiFiErrRadioOff;
 		}
 	}
-	up = true;
+	IOLockLock(evLock);
+	up = !fwDied;                           /* in one step: an assert is either seen here or posted by handleEvent() */
+	IOLockUnlock(evLock);
+	if (!up) {
+		LOG("the firmware failed while it was being started");
+		r = kWiFiErrIO;
+		goto out;
+	}
 	LOG("%s ready (chip 0x%04x rev 0x%02x)", chipId == 0x7922 ? "MT7922" : "MT7921", chipId, chipRev);
 	return kWiFiOK;
 out:
@@ -1798,6 +1989,7 @@ void Mt76Backend::park()
 	IOLockLock(evLock);
 	Req r = req;
 	req = REQ_NONE;
+	dropSecret();
 	up = false;
 	parked = true;
 	IOLockUnlock(evLock);
@@ -1829,17 +2021,23 @@ void Mt76Backend::handleEvent(const uint8_t *p, uint32_t len)
 			post(EV_SCAN_DONE);
 		return;
 	case MCU_EVENT_BSS_BEACON_LOSS:
-		if (linkState == kLinkUp && firmwareBeaconLossIsReal()) {
-			deauthReason = 4;                       /* inactivity */
-			post(EV_DEAUTH);
-		}
+		if (linkState == kLinkUp)
+			post(EV_BEACON_LOSS);           /* the control thread knows whether the machine stood still */
 		return;
 	case MCU_EVENT_COREDUMP:
-		if (up) {
+	{
+		IOLockLock(evLock);
+		bool tell = up || !fwDied;              /* a dump comes in many pieces */
+		if (up)
+			events |= EV_FW_ERROR;
+		else
+			fwDied = true;                  /* start() looks at it before the card counts as up */
+		IOLockWakeup(evLock, &events, false);
+		IOLockUnlock(evLock);
+		if (tell)
 			LOG("firmware assert: %.*s", (int)(n > 80 ? 80 : n), (const char *)d);
-			post(EV_FW_ERROR);
-		}
 		return;
+	}
 	case MCU_EVENT_SCHED_SCAN_DONE: case MCU_EVENT_DBG_MSG: case MCU_EVENT_TX_DONE: case MCU_EVENT_RSSI_NOTIFY:
 	case MCU_EVENT_LP_INFO:
 		return;
@@ -2152,20 +2350,38 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 	deliver(rxEth, 14 + payload, f[4] & 1, qos ? f[24] & 0x0f : 0, qos, decrypted, keyId, pn, havePn);
 }
 
-/* Is this group frame new? The chip holds one group key at a time (installGroupKey), so its counter is the right one also
- * when the chip does not say which key it used: 0 is never a group key's number. A chip that names another key than the one
- * it was given is not believed, and the frame is dropped. */
+/* a frame whose number was looked at (pnLock held). True: nothing gets in any more, the link has to be made anew */
+bool Mt76Backend::numbersLost(const struct anx_ccmp_replay *r, bool group, int ctr, uint64_t pn, bool fresh)
+{
+	if (!fresh)
+		return anx_replay_row_refused(&row, r, group, ctr, pn, nowMs());
+	anx_replay_row_note(&row, r, group, ctr, pn, 1);
+	return false;
+}
+
+/* Is this group frame new? With one group key in the chip (startGroupKey) its counter is the right one also when the chip
+ * does not say which key it used: 0 is never a group key's number. With an older one beside it, only the number tells them
+ * apart, and a frame without one is dropped. A chip that names a key it was not given is not believed either. */
 bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
 {
+	keyId &= 3;
 	IOSimpleLockLock(pnLock);
 	int idx = gtkIdx;
-	bool known = idx >= 0 && (keyId == idx || !keyId);
-	bool fresh = known && anx_ccmp_replay_check(&rxGtk, ctr, pn);
+	bool known = gtkBeside ? keyId && (gtkOpen >> keyId & 1) : idx >= 0 && (keyId == idx || !keyId);
+	bool fresh = known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
+	bool lost = known && numbersLost(&rxGtk[gtkBeside ? keyId : idx], true, ctr, pn, fresh);
+	bool odd = !keyId || (gtkBeside ? !(gtkGiven >> keyId & 1) : keyId != idx);
+	if (idx >= 0 && odd)
+		gtkSays = kGtkStrict;                   /* until the next join */
+	else if (fresh && keyId == idx && gtkSays == kGtkSilent)
+		gtkSays = kGtkNamed;
 	bool &said = known ? gtkSeen : gtkOdd;
-	bool tell = idx >= 0 && !said;
+	bool tell = idx >= 0 && !said && (odd || keyId == idx);
 	if (tell)
 		said = true;
 	IOSimpleLockUnlock(pnLock);
+	if (lost)
+		post(EV_NUMBERS);
 	if (tell)
 		LOG("group key %d: the chip marks its frames with key number %d%s", idx, keyId, known ? "" : ", dropped");
 	return fresh;
@@ -2185,6 +2401,11 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 			stats.rxDropped++;                      /* without its number a replay could not be told */
 			return;
 		}
+		/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+		if (!multicast && keyId) {
+			stats.rxDropped++;
+			return;
+		}
 		int ctr = qos ? tid : ANX_CCMP_CTR_NONQOS;
 		bool fresh;
 		if (multicast) {
@@ -2192,7 +2413,10 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 		} else {
 			IOSimpleLockLock(pnLock);
 			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
+			bool lost = numbersLost(&rxPtk, false, ctr, pn, fresh);
 			IOSimpleLockUnlock(pnLock);
+			if (lost)
+				post(EV_NUMBERS);
 		}
 		if (!fresh) {
 			stats.rxDropped++;
@@ -2261,9 +2485,9 @@ int Mt76Backend::sendFrame(const uint8_t *frame, uint32_t len, uint32_t hdrLen, 
 	uint16_t seq = (uint16_t)((txSeq++ & 0xfff) << 4);
 	IOSimpleLockUnlock(txLock);
 
-	uint8_t *b = tokenBufs.va + (size_t)t * kTokenBuf;
+	uint8_t *b = tokenBufs.va(t);
 	uint8_t *fr = b + MT_TXD_SIZE + sizeof(struct mt76_connac_hw_txp);
-	uint32_t pa = (uint32_t)(tokenBufs.pa + (uint64_t)t * kTokenBuf);
+	uint32_t pa = tokenBufs.pa(t);
 	memcpy(fr, frame, len);
 	wle16(fr + 22, seq);
 
@@ -2601,6 +2825,7 @@ int Mt76Backend::roc(bool on)
 			LOG("join: the firmware did not grant the channel");
 			return kWiFiErrTimeout;
 		}
+		rocSince = nowMs();
 		return kWiFiOK;
 	}
 	if (!rocHeld)
@@ -2642,43 +2867,65 @@ int Mt76Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint
 	s->key[0].key_id = idx;
 	s->key[0].key_len = 16;
 	memcpy(s->key[0].key, key, len > 16 ? 16 : len);
+	bool beside = false;
 	if (pairwise)
 		ptkCmd = c.d;
-	else if (!startGroupKey(idx, s->key[0].key, rsc))
+	else if (!startGroupKey(idx, s->key[0].key, rsc, &beside))
 		return kWiFiOK;
 	int r = mcu(MCU_UNI_CMD(MCU_UNI_CMD_STA_REC_UPDATE), c.d, c.n, true);
 	if (pairwise)
 		ptkCmd = nullptr;
+	else if (beside)
+		openGroupKey(idx, s->key[0].key, rsc, !r);
 	else
 		gtkIn = !r;
 	bzero(c.d, sizeof c.d);
-	LOG("%s key %u installed in the chip (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
+	LOG("%s key %u installed in the chip%s (%s)", pairwise ? "pairwise" : "group", idx, beside ? " beside the old one" : "",
+	    r ? "failed" : "ok");
 	return r;
 }
 
-IOReturn Mt76Backend::startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn)
+/* HOW: the only key in the chip, with its own numbers (kGtkAlone), with those it had under another key number (kGtkSame), or
+ * above all there were (kGtkGoOn); or kGtkBeside the old one */
+IOReturn Mt76Backend::startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *how)
 {
 	Mt76Backend *b = (Mt76Backend *)(void *)self;
 	uint64_t from = *(uint64_t *)start;
+	int i = (int)(uintptr_t)idx & 3;
+	uintptr_t way = (uintptr_t)how;
+	bool beside = way == kGtkBeside;
 
 	b->rxRing(b->rx[1]);            /* still by the old numbers */
 	IOSimpleLockLock(b->pnLock);
-	if (goOn)
-		for (uint64_t last : b->rxGtk.last)
-			from = last > from ? last : from;
-	anx_ccmp_replay_reset(&b->rxGtk, from);
-	b->gtkIdx = (int)(uintptr_t)idx;
+	if (!beside)
+		for (auto &g : b->rxGtk) {
+			if (way == kGtkGoOn || (way == kGtkSame && &g == &b->rxGtk[b->gtkIdx]))
+				for (uint64_t last : g.last)
+					from = last > from ? last : from;
+			anx_ccmp_replay_reset(&g, 0);
+		}
+	anx_ccmp_replay_reset(&b->rxGtk[i], from);
+	b->gtkIdx = i;
+	b->gtkBeside = beside;
+	b->gtkGiven |= 1 << i;
+	b->gtkOpen = (beside ? b->gtkOpen : 0) | 1 << i;
 	memcpy(b->gtk, key, sizeof b->gtk);
-	b->gtkIn = b->gtkSeen = b->gtkOdd = false;
+	b->gtkIn = beside;              /* else the chip gets it now */
+	if (b->gtkSays == kGtkNamed)
+		b->gtkSays = kGtkSilent;        /* a chip that says one number for all keys is found out at the second */
+	b->gtkSeen = b->gtkOdd = false;
 	IOSimpleLockUnlock(b->pnLock);
 	return kIOReturnSuccess;
 }
 
-/* Before the chip gets a group key. Not every chip says under which group key a frame came, so the old one leaves the chip
- * and what it decrypted leaves the ring, by the old numbers; only then may the numbers start at those of the new key. They
- * never go back for a key that was in use, nor when the chip did not confirm that the old one is gone: a frame recorded
- * earlier would be taken a second time. False: the chip has this very key already. */
-bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc)
+/* Before the chip gets a group key. False: it has this very key already.
+ * A chip that has said the old key's number, and no other since the join, keeps that key beside the new one, as with Linux:
+ * the number tells their frames apart. An older key of the new one's number may still be in the chip, so frames of
+ * that number wait until the chip has the new key (openGroupKey).
+ * From any other chip the old key is taken out, and what it decrypted leaves the ring by the old numbers; only then may the
+ * numbers start at those of the new key. They never go back for a key that was in use, nor when the chip did not confirm
+ * that the old one is gone: a frame recorded earlier would be taken a second time. */
+bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool *beside)
 {
 	uint64_t start = rsc ? anx_ccmp_pn_le(rsc) : 0;
 	bool had = gtkIdx >= 0, same = had && !memcmp(gtk, key, sizeof gtk);
@@ -2686,16 +2933,42 @@ bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *
 
 	if (same && idx == gtkIdx && gtkIn)
 		return false;
+	IOSimpleLockLock(pnLock);
+	*beside = had && !same && gtkIn && idx && idx < 4 && idx != gtkIdx && gtkSays == kGtkNamed;
+	if (*beside) {
+		gtkBeside = true;
+		gtkOpen &= ~(1 << idx);
+		gtkGiven |= 1 << idx;
+	}
+	IOSimpleLockUnlock(pnLock);
+	if (*beside)
+		return true;
 	if (had) {
 		gone = removeGroupKey() == kWiFiOK;
 		IOSleep(kGroupKeyRestMs);       /* a frame that was on its way through the chip */
 	}
 	/* on the work loop, as the interrupt: nothing else reads the ring meanwhile */
 	wl->runAction(startGroupNumbers, (OSObject *)(void *)this, (void *)(uintptr_t)idx, (void *)key, &start,
-	    (void *)(uintptr_t)(had && (same || !gone)));
+	    (void *)(uintptr_t)(!gone || (same && gtkSays != kGtkNamed) ? kGtkGoOn : same ? kGtkSame : kGtkAlone));
 	if (!gone)
 		LOG("the old group key did not leave the chip: the packet numbers go on");
 	return true;
+}
+
+/* The chip answered to a group key put in beside the old one. One it did not take stays closed, and the next goes the other way. */
+void Mt76Backend::openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken)
+{
+	uint64_t start = rsc ? anx_ccmp_pn_le(rsc) : 0;
+
+	if (!taken) {
+		IOSimpleLockLock(pnLock);
+		gtkSays = kGtkStrict;
+		IOSimpleLockUnlock(pnLock);
+		return;
+	}
+	IOSleep(kGroupKeyRestMs);               /* a frame of an older key with this number, on its way through the chip */
+	wl->runAction(startGroupNumbers, (OSObject *)(void *)this, (void *)(uintptr_t)idx, (void *)key, &start,
+	    (void *)(uintptr_t)kGtkBeside);
 }
 
 int Mt76Backend::removeGroupKey()
@@ -2831,6 +3104,8 @@ void Mt76Backend::setLink(uint32_t state, int reason)
 	if (linkState == state)
 		return;
 	linkState = state;
+	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
 	if (state == kLinkUp || state == kLinkDown)
@@ -2863,6 +3138,15 @@ void Mt76Backend::forgetBss(const uint8_t *bssid)
 	for (auto &b : bss)
 		if (b.valid && !memcmp(b.r.bssid, bssid, 6))
 			b.valid = false;
+}
+
+/* a leave, another join or the end of the driver came while we ask */
+bool Mt76Backend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
 }
 
 int Mt76Backend::doJoin(const WiFiJoinParams &p)
@@ -2898,8 +3182,13 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	aid = 0;
 	IOSimpleLockLock(pnLock);
 	anx_ccmp_replay_reset(&rxPtk, 0);
-	anx_ccmp_replay_reset(&rxGtk, 0);
+	anx_replay_row_anew(&row);
+	for (auto &g : rxGtk)
+		anx_ccmp_replay_reset(&g, 0);
 	gtkIdx = -1;
+	gtkSays = kGtkSilent;
+	gtkBeside = false;
+	gtkGiven = gtkOpen = 0;
 	bzero(gtk, sizeof gtk);
 	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
@@ -2917,7 +3206,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	IOLockLock(evLock);
-	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
+	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS | EV_BEACON_LOSS);
 	assocDone = false;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
@@ -2935,10 +3224,17 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		return r;
 	}
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		if (joinStayShort(nowMs(), rocSince, kJoinRocMs)) {
+			roc(false);
+			if ((r = roc(true))) {
+				doDisconnect(1, false);
+				return r;
+			}
+		}
 		uint8_t body[6] = { 0, 0, 1, 0, 0, 0 };         /* open system, first frame */
 		sendMgmt(0xb0, body, sizeof body);
-		if (waitEvents(EV_AUTH, 300) & EV_AUTH) {
+		if (waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH) {
 			IOLockLock(evLock);
 			uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
 			uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
@@ -2951,6 +3247,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("authentication timed out");
@@ -2988,9 +3289,16 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 		return r;
 	}
 	ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		if (joinStayShort(nowMs(), rocSince, kJoinRocMs)) {
+			roc(false);
+			if ((r = roc(true))) {
+				doDisconnect(1, false);
+				return r;
+			}
+		}
 		sendMgmt(0x00, body, o);
-		if (waitEvents(EV_ASSOC, 300) & EV_ASSOC) {
+		if (waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC) {
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
@@ -3002,6 +3310,11 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");
@@ -3165,6 +3478,7 @@ bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
 {
 	uint64_t start = nowMs(), nullAt = 0, emptyAt = 0;
 	unsigned nulls = 0;
+	bool again = false;
 	for (;;) {
 		uint32_t mgmt = 0, data = 0, lost = 0;
 		IOSimpleLockLock(txLock);
@@ -3197,7 +3511,13 @@ bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
 			nulls++;
 			nullAt = now;
 		}
+		now = nowMs();
 		IOSleep(2);
+		if (nowMs() - now > kStandMs && !again) {       /* the machine stood still: the reports get their time anew */
+			again = true;
+			start = nowMs();
+			nullAt = emptyAt = 0;
+		}
 	}
 }
 
@@ -3256,19 +3576,18 @@ void Mt76Backend::groupRekey()
 void Mt76Backend::ctlMain(void *arg, wait_result_t)
 {
 	((Mt76Backend *)arg)->ctlLoop();
-	((Mt76Backend *)arg)->ctlThread = nullptr;
-	thread_terminate(current_thread());
+	anaThreadOver(&((Mt76Backend *)arg)->ctlRunning);
 }
 
 void Mt76Backend::ctlLoop()
 {
 	while (!quitting) {
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
-		    EV_WOKE, 1000);
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
+		    EV_WOKE | EV_BEACON_LOSS, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
 		if ((got & EV_WOKE) && !up && !parked)
-			client->wifiFatalError(kWiFiErrIO);     /* the card is off since the sleep: start it again */
+			client->wifiFatalError(kWiFiErrSlept);  /* the card is off since the sleep: start it again */
 		if (got & EV_FW_ERROR) {
 			if (up) {
 				LOG("the firmware failed: the device is stopped");
@@ -3300,7 +3619,8 @@ void Mt76Backend::ctlLoop()
 			ctlBusy = false;
 			continue;
 		}
-		checkTx();
+		if (nowMs() - stoodUntil >= 1000)       /* right after a stand every frame looks old */
+			checkTx();
 		if (nowMs() - radioPollAt > kRadioSwitchMs)
 			pollRadioSwitch();
 		if (radioOff) {
@@ -3310,6 +3630,10 @@ void Mt76Backend::ctlLoop()
 		}
 		if ((got & EV_DEAUTH) && linkState != kLinkDown)
 			doDisconnect(deauthReason, false);
+		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
+			LOG("every frame from the access point counts as sent before: the link is made anew");
+			doDisconnect(1 /* unspecified */, true);
+		}
 		if ((got & EV_SLOT) && linkState != kLinkDown) {
 			setTiming(cur.r.channel > 14, shortSlot);
 			LOG("the access point's slot time is now %u us", shortSlot ? 9 : 20);
@@ -3321,8 +3645,10 @@ void Mt76Backend::ctlLoop()
 			doDisconnect(15, true);
 			client->wifiLinkChanged(kLinkDown, kWiFiErrTimeout);
 		}
-		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
+		if ((got & EV_BEACON_LOSS) && linkState == kLinkUp && firmwareBeaconLossIsReal())
+			doDisconnect(4 /* inactivity */, false);
+		if (linkState == kLinkUp && lastBeaconMs && silence() > kBeaconLossMs) {
+			LOG("no beacon from the access point for %llu ms: link lost", silence());
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
@@ -3334,6 +3660,7 @@ void Mt76Backend::ctlLoop()
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
 		WiFiJoinParams jp = joinReq;
+		dropSecret();
 		uint8_t jpIEs[sizeof joinIEs];
 		if (jp.extraIEs) {
 			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
@@ -3351,6 +3678,8 @@ void Mt76Backend::ctlLoop()
 				setLink(kLinkDown, e);
 			else if (e)
 				client->wifiLinkChanged(kLinkDown, e);
+			if (e)
+				anxWipe(&wpa, sizeof wpa);
 			break;
 		}
 		case REQ_DISCONNECT:
@@ -3359,6 +3688,7 @@ void Mt76Backend::ctlLoop()
 		default:
 			break;
 		}
+		anxWipe(&jp, sizeof jp);
 		ctlBusy = false;
 	}
 }

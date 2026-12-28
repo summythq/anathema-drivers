@@ -12,11 +12,14 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pci/IOPCIBridge.h>
 #include <IOKit/acpi/IOACPIPlatformExpert.h>
 #include <mach/machine.h>
+#include <kern/thread_call.h>
+#include "storm.h"
 
 void     anacpiSetRsdp(uint64_t pa);
 uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width);
 void     anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, uint64_t value, unsigned width);
 void     anacpiSetEcam(uint64_t base, unsigned startBus, unsigned endBus);
+bool     anacpiPCIReady(void);
 
 // the CMOS clock and its alarm (platform.cpp), for sleep.cpp
 long     anacpiSeconds(long year, unsigned month, unsigned day, unsigned hour, unsigned minute, unsigned second);
@@ -32,6 +35,7 @@ void     anacpiFindS3Block(void);
 bool     anacpiHasS3Block(void);       // without one there is no sleep
 uint64_t anacpiFirmwareMemory(uint64_t pa, uint64_t len);
 uint64_t anacpiWakeVector(void);
+bool anacpiNeverSlept(void);
 void     anacpiEnterLow(uint32_t pm1a, uint32_t pm1b);
 
 // ---- classes the SDK headers do not declare ----
@@ -134,7 +138,7 @@ static_assert(sizeof(IOPCIHostBridge) == 0xb8, "IOPCIHostBridge size");
 #define kAnVectors       0x200
 #define kAnIOAPICBase    0x40      // IDT vector of GSI 0
 #define kAnIOAPICMaxPins 240       // of one I/O APIC
-#define kAnIOAPICMaxGSI  0x30      // vectors 0x40..0x6f; message interrupts start at 0x70
+#define kAnIOAPICMaxGSI  0x30      // vectors 0x40..0x6f; message interrupts start at 0x70 (vectors.h)
 
 class AnathemaCPUInterruptController : public IOCPUInterruptController {
     OSDeclareDefaultStructors(AnathemaCPUInterruptController);
@@ -165,9 +169,22 @@ public:
     UInt32 nchips, count, destination;
     uint8_t flags[kAnIOAPICMaxGSI];    // bit 0 level, bit 1 active low
     uint64_t saved[8][kAnIOAPICMaxPins];
+    // An I/O APIC's register is chosen and then accessed, in two steps, and a pin's mask has to agree with the kernel's notes
+    // about it. The lock covers both. It is taken at interrupt level and inside a shared interrupt's own lock: nothing
+    // may be called with it held.
+    IOSimpleLock *lock;
+    volatile bool open[kAnIOAPICMaxGSI];    // the pin is not masked
+    bool missed[kAnIOAPICMaxGSI];           // an edge came while its client had it disabled; with the lock held
+    AnStorm storms[kAnIOAPICMaxGSI];
+    volatile bool hushed[kAnIOAPICMaxGSI];  // masked for a while, whatever `open` says: storm.h
+    bool told[kAnIOAPICMaxGSI];
+    thread_call_t again;                    // ends the pauses
+    void hush(UInt32 gsi, uint32_t ms);
+    static void reopen(thread_call_param_t me, thread_call_param_t);
     bool addChip(uint64_t pa, UInt32 gsiBase);
     bool setUp(IOService *platform, const OSSymbol *name, UInt32 lapicId);
-    void route(UInt32 gsi, bool masked);
+    void route(UInt32 gsi, bool masked);        // with the lock held
+    void lockedRoute(UInt32 gsi, bool masked);
     void save(void);                   // around S3, with interrupts off
     void restore(void);
     virtual int      getVectorType(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
@@ -175,6 +192,9 @@ public:
     virtual void     initVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     disableVectorHard(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     enableVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
+    virtual void     causeVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn enableInterrupt(IOService *nub, int source) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn disableInterrupt(IOService *nub, int source) APPLE_KEXT_OVERRIDE;
     virtual IOReturn handleInterrupt(void *refCon, IOService *nub, int source) APPLE_KEXT_OVERRIDE;
     virtual IOInterruptAction getInterruptHandlerAddress(void) APPLE_KEXT_OVERRIDE;
 };
@@ -188,7 +208,9 @@ public:
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
     const OSSymbol *ioapicName;
-    UInt32 bootLapic, nextMessagedVector;
+    UInt32 bootLapic;
+    IOLock *vectorsLock;          // for dispatch and vectorsBeyond
+    uint32_t vectorsBeyond;       // vectors.h
     UInt32 overrideGSI[16];
     uint8_t overrideFlags[16];
     uint16_t overridden;          // which of the 16 have an entry in the MADT
@@ -199,6 +221,7 @@ public:
     static void prepareEvents(void *handle, IOACPIPlatformDevice *nub);
 
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual bool terminate(IOOptionBits) APPLE_KEXT_OVERRIDE { return false; }     // kextunload: every device hangs on this
     virtual bool configure(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual const char *deleteList(void) APPLE_KEXT_OVERRIDE;
     virtual const char *excludeList(void) APPLE_KEXT_OVERRIDE;
@@ -238,7 +261,7 @@ public:
 
 private:
     bool     initACPI();
-    void     publishTables();
+    bool     publishTables();
     void     parseMADT(UInt32 *lapics, UInt32 *ncpus);
     void     startCPUs();
     void     publishNamespace();

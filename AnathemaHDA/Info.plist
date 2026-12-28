@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.2.11</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.2.11</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaHDA</key>
@@ -28,6 +28,19 @@
 			<string>AnathemaHDADevice</string>
 			<key>IOPCIClassMatch</key>
 			<string>0x04030000&amp;0xffff0000</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>AnathemaHDA700</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.hda</string>
+			<key>IOClass</key>
+			<string>AnathemaHDADevice</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x51c88086&amp;0xfff8ffff</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>
@@ -45,6 +58,8 @@
 		<key>com.apple.kpi.libkern</key>
 		<string>9.0</string>
 		<key>com.apple.kpi.mach</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.unsupported</key>
 		<string>9.0</string>
 	</dict>
 	<key>OSBundleRequired</key>

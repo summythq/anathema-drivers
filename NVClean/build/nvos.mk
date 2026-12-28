@@ -26,6 +26,10 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
   -DNV_CONTAINERS_NO_TEMPLATES -DNV_XZ_CUSTOM_MEM_HOOKS -DXZ_DEC_SINGLE \
   -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-braces -Werror=implicit-function-declaration \
   -Werror=incompatible-pointer-types -Werror=int-conversion -Wframe-larger-than=1536 -Werror=frame-larger-than= -ffile-prefix-map=$(NV)=nv -ffile-prefix-map=$(HERE)/..=nvclean
+# a monitor that is not there, for a card without one (src/nvos/testmon.h): never in what is shipped
+ifeq ($(NVC_TEST_MONITOR),1)
+CFLAGS += -DNVC_TEST_MONITOR
+endif
 
 # accel.c on this machine over a model of RM's mapping rules: the same headers and defines, without the kernel's flags
 HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -O2,$(CFLAGS)) -U__linux__ -O1 \
@@ -33,6 +37,11 @@ HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mn
 $(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(HERE)/../tools/agpu-shader.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
+
+# kms.c with monitors that come and go at bad moments
+$(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g $< -o $@ -lpthread
 
 # the driver's own GPU test over the same model
 $(OUT)/gputestcheck: $(HERE)/../tools/gputestcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(SRC)/gputest.c $(SRC)/accel.c $(SRC)/family.c $(SRC)/../mk.h $(SRC)/../accel.h $(HERE)/../tools/agpu-shader.h
@@ -44,11 +53,12 @@ $(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(HERE
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
-OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf
+OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf card
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
 .DEFAULT_GOAL := all
+$(OUT)/card.o: $(SRC)/doubt.h
 $(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h $(SRC)/../uapi/AnathemaGPU.h $(HERE)/../tools/agpu-shader.h
 	@mkdir -p $(OUT)
 	@echo CC $(notdir $<); $(CLANG) $(CFLAGS) -c $< -o $@

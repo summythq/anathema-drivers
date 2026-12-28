@@ -4,6 +4,7 @@
 #pragma once
 #include "hw.h"
 #include "AnaBusyMarks.h"
+#include "virtio_awake.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -48,7 +49,8 @@ struct VGPU {
 	IOMemoryMap *bar[6];
 	volatile uint8_t *common, *notify, *devcfg, *isr;
 	uint32_t notifyMul;
-	uint16_t notifyOff;
+	uint64_t notifyRoom;             // bytes of the BAR from notify on
+	uint32_t notifyOff;              // the control queue's doorbell, from notify (checked against notifyRoom)
 	bool edid, blob, virgl, ctxInit, indirect;
 	uint32_t scanouts;
 
@@ -73,9 +75,26 @@ struct VGPU {
 
 	volatile SInt32 nextRes;
 	uint32_t refs;                   // framebuffers sharing this device
-	bool asleep;                     // S3: the device is off until the first output wakes it
+	bool asleep;                     // S3: the device is off until the first output wakes it (written under lock too)
+	bool stopped;                    // output 0 stopped: the device is reset for good (under lock)
+	uint8_t pmcsr;                   // the power register of a device that keeps its state over a sleep (virtio_park.h), or 0
+	bool parking;                    // asleep, but on its way to rest with its state: what is sent still goes out (under lock)
+	bool parked;                     // it rests with its state: whoever has something to send waits (under lock)
+	bool keptState;                  // the last wake found the state still there
+	struct AnaPCIBack *back;         // its config space as it was while it ran (shared/pci_back.h)
+	uint8_t regBar;                  // the config register of the BAR with the common registers
+	uint64_t lookedAt;               // when its status was last looked at, and how often it was lost (under wakeLock)
+	uint32_t losses;
+	struct VHostMap { IOMemoryDescriptor *md; VHostMap *next; } *hostMaps;   // host blobs programs may have mapped (under lock)
+	bool mapsHeld;                   // their mappings are held: the device's memory is not there (under lock; virtio_park.h)
 	IOLock *wakeLock;
+	IOLock *awakeLock;               // for the two below; taken last, the kernel is called with it held
+	AwakeHold awake;                 // 3D contexts, and whether they keep the machine awake (virtio_awake.h)
+	uint64_t awakeId;                // the kernel's assertion against sleep, 0 before the first
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
+	uint64_t plugAt;                 // output 0's last look for a display change, and how many there were
+	volatile uint32_t plugGen;
+	bool plugMissed;                 // one was seen, but the question about it had no answer
 	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
 	void *scanoutOwner[16];          // the 3D connection showing its own blob on that output (direct scanout)
 
@@ -86,7 +105,7 @@ struct VGPU {
 	uint64_t nextFence;
 	uint32_t timelineFence;          // the last fence number used on the device's own timeline (no ring; vgPost)
 	bool testLostFence;              // boot-arg anfb_lostfence=1 (a test)
-	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
+	uint32_t fenceChains;            // chains on the queue for fenced submissions (fenceLimit)
 	uint32_t strandedChains;         // of those, ones whose context is closed (the host may never answer them)
 	volatile SInt32 nextCtx;
 	volatile SInt64 nextConn;        // connection ids (kept ranges are owned by id, never by a reusable pointer)
@@ -102,7 +121,8 @@ struct VGPU {
 	IOBufferMemoryDescriptor *cqmem;
 	uint8_t *cqva;
 	uint64_t cqpa;
-	uint16_t cqSize, cqSlots, cqAvail, cqUsed, cqNotifyOff, cqNext;
+	uint16_t cqSize, cqSlots, cqAvail, cqUsed, cqNext;
+	uint32_t cqNotifyOff;
 	uint32_t cqBusy;                 // slots the device has not answered yet
 	bool cqOK;
 	IOSimpleLock *cursorLock;
@@ -120,6 +140,7 @@ struct VGPU {
 	struct VHeld { IOMemoryDescriptor *md; uint64_t len; uint32_t res; VGuestAccount *account; VHeld *next; bool import; } *held;
 	IOLock *importLock;              // one program's memory is wired and looked at at a time (no other lock is held then)
 	uint64_t heldAsked;              // when it last left that question unanswered
+	uint32_t heldPause;              // seconds from then to the next question (askAgainIn)
 	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
 	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];
 	                 // onScreen: what an output shows; pendingSeq: was shown, until that flip's flush is answered
@@ -134,8 +155,11 @@ struct VGPU {
 	bool twinsOff;                   // the host refused one: none on this boot
 	AnaBusyMarks busy;               // ANVGPU_TWIN_BUSY marks (under lock)
 	const void *volatile server;     // the task that has the framebuffer open
+	IOService *marks;                // AnathemaDisplayMarks, without a 3D side
 	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
 	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
+	bool silent;                     // a command was waited for in vain: the next ones wait less (cleared by any answer)
+	uint64_t triedAt;                // when a frame was last sent into that silence
 	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
 };
 enum { SURF_BLOBS = 8 };
@@ -148,7 +172,7 @@ enum { REQ_INLINE = 768, IND_OFF = 768, IND_MAX = 80, RESP_OFF = 2048, RESP_MAX 
 // (virglrenderer's vkr_context_submit_fence refuses the ring, the render server's context loop ends), and from then
 // on every fenced request of that context stays on the queue, also after CTX_DESTROY (anvgpu-ring-test: the first
 // connection's request was still out when the second connection closed). Such chains are counted, never reused.
-enum { FENCE_MAX_CHAINS = 192, FENCE_MAX_PER_CTX = 64 };
+enum { FENCE_MAX_PER_CTX = 64 };
 enum { K_SYNC = 0, K_ASYNC = 1, K_FENCE = 2 };
 
 struct VFence {
@@ -185,6 +209,8 @@ struct VCtx {
 	bool lost, destroyed;
 	uint64_t ringDone[64];
 	uint64_t fencesDone, errors;
+	struct VGPU *g;
+	struct VGuestAccount *account;   // its program's, kept until the last fence is back
 };
 
 struct VSync {
@@ -204,9 +230,10 @@ struct VRes {
 };
 
 // queue primitives, under g->lock unless said
-VReq *vgReqGet(VGPU *g);                                                  // waits for a free page
+VReq *vgReqGet(VGPU *g);                                                  // waits for a free page; nullptr: none in 2 s
 void vgReqPut(VGPU *g, VReq *r);
 bool vgPost(VGPU *g, VReq *r);                                            // waits for free descriptors
+void vgAwake(VGPU *g);                            // waits while the device rests with its state (S3)
 bool vgWait(VGPU *g, VReq *r, uint32_t ms);                               // false: timed out (r is then orphaned)
 void vgReap(VGPU *g);
 // one command, waited for (takes the lock itself); the response is copied to out (respLen bytes). gotType: the response's
@@ -236,6 +263,8 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
 enum { TWIN_NONE, TWIN_SHOW, TWIN_STALE };
 int vgTwinLookup(VGPU *g, const VPipeFrame &f, VScanout *s);          // TWIN_*; notes that the surface is shown
 void vgTwinRefused(VGPU *g, uint32_t sid);
+void vgMarksPublish(IOService *fb, VGPU *g);                       // the service that takes busy marks where there is no 3D side
+void vgMarksUnpublish(VGPU *g);
 bool vgSurfaceBusy(VGPU *g, uint32_t sid, uint64_t *mark);          // the server's GPU still draws into it (AnathemaFBSurfaceBusy)
 IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f);
 bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq);              // the host has taken flip seq
@@ -251,3 +280,5 @@ void vg3dComplete(VGPU *g, VReq *r);                                      // a f
 void vg3dPublish(IOService *fb, VGPU *g);                                 // the user-visible service
 void vg3dUnpublish(VGPU *g);
 void vg3dDeviceLost(VGPU *g);                                             // S3: every context is gone
+void vgAwake3D(VGPU *g, int change);                                      // a 3D context comes (1) or is gone (-1): may the machine sleep?
+void vgHoldMaps(VGPU *g, bool hold);                                      // programs that touch a mapped host blob wait, over a sleep (under g->lock)

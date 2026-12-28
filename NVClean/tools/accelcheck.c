@@ -48,6 +48,10 @@ static void completion(nvc_accel_chan *ch)
     int i;
     doorbell = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(doorbell != MAP_FAILED && !ch->seq && !nvc_accel_chan_completed(ch));
+    /* given up (card.c): the job is refused, nothing is written and no doorbell rings */
+    { NvU64 was = ch->seq; NvU32 put = ch->put, pro = ch->prologueDone; model_card_gone = 1; doorbellReg = 0x5a5a5a5a;
+      CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_ENODEV && ch->seq == was && ch->put == put && ch->prologueDone == (int)pro && doorbellReg == 0x5a5a5a5a);
+      model_card_gone = 0; }
     CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_OK && s == 1);
     *sem = 1;
     CHECK(nvc_accel_chan_completed(ch) == 1);
@@ -75,6 +79,33 @@ static void completion(nvc_accel_chan *ch)
     doorbell = real;
 }
 
+/* 64-bit releases (Turing, Ampere) lie where the program's own work can write them, too: only what was pushed counts, and it never goes back */
+static void completion64(nvc_accel_chan *ch)
+{
+    static const struct { NvU64 seq, sem, want; } t[] = {
+        { 0x500000005, 0x500000003, 0x500000003 }, { 0x500000005, 0x500000006, 0x500000003 }, { 0x500000005, ~0ull, 0x500000003 },
+        { 0x500000005, 0, 0x500000003 }, { 0x500000005, 5, 0x500000003 }, { 0x500000005, 0x500000002, 0x500000003 },
+        { 0x500000005, 0x500000005, 0x500000005 }, { 0x500000006, 0x500000007, 0x500000005 } };
+    const nvc_regs *was = nvc_r;
+    nvc_regs r = *nvc_r;
+    const NvU64 seq = ch->seq, done = ch->done;
+    volatile NvU64 *sem = (volatile NvU64 *)(ch->cpu + CHAN_SEM);
+    const NvU64 word = *sem;
+    r.sem64 = 1;
+    nvc_r = &r;
+    ch->done = 0;
+    for (int i = 0; i < (int)(sizeof t / sizeof t[0]); i++) {
+        ch->seq = t[i].seq; *sem = t[i].sem;
+        const NvU64 got = nvc_accel_chan_completed(ch);
+        if (got == t[i].want && nvc_accel_chan_room(ch)) continue;
+        printf("accelcheck: 64 bit: pushed 0x%llx, the card says 0x%llx: completed 0x%llx, want 0x%llx, room %u\n", (unsigned long long)t[i].seq,
+               (unsigned long long)t[i].sem, (unsigned long long)got, (unsigned long long)t[i].want, nvc_accel_chan_room(ch));
+        fails++;
+    }
+    ch->seq = seq; ch->done = done; *sem = word;
+    nvc_r = was;
+}
+
 int main(void)
 {
     static const uint32_t cls[1] = { 0xce97 }, sub[1] = { 0 };
@@ -96,7 +127,7 @@ int main(void)
     CHECK(!mapped() && !memories() && count(0) == idle);
 
     /* a channel: its block and error notifier mapped for the kernel, itself still a user's (not privileged) */
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && ch);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && ch);
     CHECK(channelPriv == 0 && mapped() == 2);
     if (ch) {
         CHECK(!nvc_accel_chan_error(ch));
@@ -105,19 +136,19 @@ int main(void)
         nvc_accel_chan_free(c, ch);
     }
     CHECK(!mapped());
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && ch);
-    if (ch) { completion(ch); nvc_accel_chan_free(c, ch); }
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && ch);
+    if (ch) { completion(ch); completion64(ch); nvc_accel_chan_free(c, ch); }
     /* refusals of its CPU mappings reach the caller and leave nothing behind */
     idle = count(0);
     failMap = NV_ERR_NO_MEMORY;
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
     failMap = 0; failDup = NV_ERR_INVALID_ARGUMENT;
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) != AGPU_OK && !ch && !mapped() && !memories() && count(0) == idle);
     failDup = 0;
 
     /* close with a buffer and a channel alive: everything goes but the completion event's client (device, subdevice, event) */
     CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, &b) == AGPU_OK);
-    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, &ch) == AGPU_OK && mapped() == 2);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && mapped() == 2);
     nvc_accel_close(c);
     CHECK(!mapped() && !memories() && count(0) == 4 && count(NV01_EVENT_KERNEL_CALLBACK_EX) == 1);
     if (fails) return 1;

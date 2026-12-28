@@ -23,6 +23,7 @@
  * iwl_api.h.
  */
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -49,15 +50,22 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "iwl_devices.h"
 #include "bss_params.h"
 #include "rx_frame.h"
+#include "../wpa/pmf.h"
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "../mlme/tx_meter.h"
+#include "../mlme/card_back.h"
+#include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
+#include "../wpa/sae.h"
+#include "../wpa/sae_fails.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -71,16 +79,20 @@ enum {
 	kCmdQueueSize = 32,       /* TFDs in the command queue */
 	kCmdBufSize = 4096,       /* per command slot: header + payload */
 	kDataQueueSize = 256,     /* TFDs in the data queue */
+	kEmptyIrqs = 64,          /* so many interrupts in a row that brought nothing, then they are slowed down
+	                             (a firmware image comes in about 20 pieces, each with one) */
 	kWritePtrMod = 256,       /* where the device's TX write pointers wrap (22000 family) */
 	kTxBufSize = 2048,        /* per data slot: command header, TX command, MAC header, payload */
 	kMaxScan = 128,           /* scan results kept; a flat among neighbours has more than 50 access points */
 	kStaId = 0,               /* the AP station */
 	kMacId = 0, kPhyId = 0,
 	kBeaconLossMs = 8000,     /* no beacon from our AP for this long: link lost */
+	kSessionTu = 900,         /* the firmware stays on the channel for a join; renewed while the AP is asked again (join_tries.h) */
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,     /* external supplicant: time from association to setKey(pairwise) */      /* scan results older than this are not joined without a fresh scan */
 	kTxQuietMs = 100,         /* waiting for an empty queue: no report for so long, then an empty frame goes behind the last */
 	kTxStuckMs = 10000,       /* frames in the ring and no TX response for this long: the firmware hangs */
+	kSwitchLookMs = 3000,     /* the radio switch is off: look at it this often, besides its interrupt */
 	kCoolDownMs = 60000,      /* after the firmware reported a critical temperature: try again then */
 	kMaxIes = 2304,           /* a beacon's elements: as long as a management frame can be */
 	kMissedBeaconsLost = 20,  /* consecutive missed beacons the firmware reports that mean the same */
@@ -120,6 +132,9 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
+	EV_NUMBERS = 1u << 17,    /* the packet numbers are lost (replay_row.h) */
+	EV_SA_REPLY = 1u << 18,   /* the access point asks whether we are there, in a protected frame */
+	EV_SA_ASK = 1u << 19,     /* a deauthentication that anybody can have written: ask the access point */
 	EV_QUIT = 1u << 31,
 };
 
@@ -128,6 +143,8 @@ enum Req { REQ_NONE, REQ_SCAN, REQ_JOIN, REQ_DISCONNECT };
 /* the transmit FIFO of an access category, as the firmware's EDCA tables name it. ac[] goes BK, BE, VI, VO and the FIFOs
  * of these devices are 1 to 4 for them (enum iwl_gen2_tx_fifo): FIFO 0 is the command queue's */
 static inline uint8_t acFifoMask(int ac) { return (uint8_t)(2u << ac); }
+/* (enum iwl_bz_tx_fifo) on Bz the four are 0 to 3 */
+static inline uint8_t bzAcFifoMask(int ac) { return (uint8_t)(1u << ac); }
 
 static inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -208,6 +225,8 @@ public:
 	DmaBlock dataTfd{}, dataBc{}, dataBuf{};
 	uint32_t rxRead = 0;      /* ring position of the next filled RB */
 	uint32_t rxWrite = 0;     /* free RBDs handed to the device */
+	uint16_t rxGiven[kRxQueueSize] = {};    /* which buffer it was handed at each ring position */
+	uint32_t rxOdd = 0;       /* how often it gave back one that cannot be right */
 	uint32_t cmdWrite = 0;
 	int dataQueue = -1;
 	uint32_t dataWrite = 0, dataRead = 0;
@@ -223,20 +242,25 @@ public:
 	uint32_t events = 0;
 	uint16_t cmdWaitSeq = 0;
 	bool cmdWaiting = false;
-	uint8_t cmdResp[1024];
+	static constexpr uint32_t kCmdRespSize = 1024;
+	uint8_t cmdResp[kCmdRespSize];
 	uint32_t cmdRespLen = 0;
 
 	/* control thread and its requests */
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                   /* ... and the front end wants it back afterwards */
 	StartGate gate;                       /* powerOn() or powerOff() runs */
+	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
+	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
+	void dropSecret() { anxWipe(joinReq.passphrase, sizeof joinReq.passphrase); anxWipe(joinReq.pmk, sizeof joinReq.pmk); joinReq.hasPMK = 0; }
 	uint8_t joinIEs[256];               /* join()'s copy of extraIEs */
 	uint16_t discReason = 0;
 
@@ -248,6 +272,7 @@ public:
 	/* link */
 	uint8_t mac[6] = {};        /* the station address in use: the NVM's, or the one the client set */
 	uint8_t permMac[6] = {};    /* the NVM's */
+	bool macRead = false;       /* permMac is sure: it stays, whatever the card says at a later start */
 	uint8_t userMac[6] = {};
 	bool userMacSet = false;
 	uint32_t validTx = 1, validRx = 1;
@@ -258,6 +283,7 @@ public:
 	uint8_t phyChannel = 0;
 	bool macAssoc = false;                /* the MAC context says associated */
 	bool sessionOn = false;               /* session protection asked for and not ended yet */
+	uint64_t sessionSince = 0;            /* when the firmware last began to stay on the channel */
 
 	/* what the AP asks for: told to the firmware, and what its last beacon said (evLock) */
 	anx_bss_params bssTold{}, bssNow{};
@@ -274,6 +300,8 @@ public:
 	/* the channels this card may use here: the NVM's, then what the firmware answers for a country */
 	uint32_t chFlags[51] = {};
 	bool chKnown = false;
+	uint32_t nvmFlags[51] = {};             /* the same from the card's own memory: what counts while no country is known */
+	bool nvmKnown = false;
 	uint32_t skuFlags = 0;
 	bool lar = false;
 	char country[2] = { '0', '0' };       /* setCountry(): "00", nobody said */
@@ -292,21 +320,51 @@ public:
 		IOSimpleLockUnlock(txLock);
 	}
 	int blocked = 0;                      /* kRadio*: why the radio is off against our will */
-	uint64_t coolAt = 0;
+	uint64_t coolAt = 0, switchAt = 0;
 	/* are there interrupts at all? (a device without them still works, slowly, through the poll) */
 	uint32_t irqCount = 0, pollFound = 0;
-	bool irqOn = false;
+	uint32_t irqEmpty = 0;                /* interrupts in a row that brought nothing received */
+	uint32_t irqSeen = 0, pollSoon = 0;   /* pollTick(): irqCount at its last visit, short waits still to come */
+	volatile bool irqOn = false;
+	volatile bool irqHeld = false;        /* switched off by interrupt() for a moment, pollTick() switches it on again */
+	uint8_t msixAt = 0;                   /* where the PCI configuration has the MSI-X control word */
+	/* the mask over all vectors: the card then keeps its messages to itself, one waits until the mask is gone */
+	void irqMask(bool closed)
+	{
+		uint16_t c = msixAt ? pci->configRead16(msixAt + 2) : 0xffff;
+		if (c == 0xffff || !(c & 0x8000) || !!(c & 0x4000) == closed)
+			return;                 /* no card there, MSI-X off, or nothing to change */
+		pci->configWrite16(msixAt + 2, closed ? c | 0x4000 : c & ~0x4000);
+	}
 	void irqSwitch(bool on)
 	{
 		if (!irq || on == irqOn)
 			return;
 		irqOn = on;
+		__sync_synchronize();
+		irqHeld = false;
+		if (on)
+			irqMask(false);         /* also one that a sleep brought back, or a hold just before the switch */
 		if (on) irq->enable(); else irq->disable();
+	}
+	void irqRelease()
+	{
+		if (!irqHeld || !irqOn)
+			return;
+		irqHeld = false;
+		irq->enable();
+		irqMask(false);
+		__sync_synchronize();
+		if (!irqOn) {                   /* the control thread switched it off meanwhile */
+			irq->disable();
+			irqHeld = true;
+		}
 	}
 
 	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
 	uint16_t lastSeq[ANX_RX_SEQ_COUNTS];
 	bool openNet = false;                 /* joined without encryption */
+	bool saeLink = false;                 /* ... or with WPA3 */
 	volatile bool eapolProtected = false; /* the last EAPOL frame came protected: the answer goes the same way */
 	/* the keys in the firmware: the same one again is not installed a second time (pairwise, then group 0-3) */
 	struct { uint8_t key[32]; bool valid; } keyIn[5] = {};
@@ -314,6 +372,34 @@ public:
 	volatile bool ctlBusy = false;        /* the control thread is running a request */
 	volatile bool tlcSet = false;         /* TLC_MNG_CONFIG accepted: data frames use the firmware's rates */
 	struct anx_wpa wpa;
+	/* protected management frames (802.11w, wpa/pmf.h). The RX path judges the frames, the control thread starts and
+	 * ends it and sends what it has to say: all of it under evLock. Boot argument anxwifi_pmf: 0 = none, and no WPA3
+	 * either; without it for WPA3 and for WPA2 networks that require them, so that every other WPA2 join is what it
+	 * always was; 1 = for WPA2 wherever the network offers them */
+	bool saeCan = false;        /* WPA3-Personal, not with anxwifi_sae=0 */
+	bool pmfWide = false;       /* anxwifi_pmf=1 */
+	/* a network with WPA2 beside WPA3 (SaeFails): what the running attempt has come to, and what macOS has not heard yet */
+	enum SaeStep { kSaeNone, kSaeTried, kSaeDone } saeStep = kSaeNone;
+	bool pskToo = false, saeHold = false, saeHeld = false, saeTold = false;
+	int saeReason = 0;
+	SaeFails saeFails;
+	bool authAnswered = false;  /* the last join got past the authentication */
+	int joinOnce(const WiFiJoinParams &p, bool psk);
+	struct anx_sae sae;         /* a join's, wiped when its authentication is over. Control thread */
+	struct { uint16_t len; uint8_t body[ANX_SAE_FRAME_MAX]; } saeIn[4];     /* the access point's: commit and confirm may come at once. evLock */
+	uint8_t saeGot = 0;
+	bool saeWanted = false;
+	bool pmfCan = false;
+	struct anx_pmf pmf = {};
+	uint8_t saReply[4] = {}, saAsk[4] = {};
+	bool saReplyDue = false, saAskDue = false;
+	uint64_t pmfLogAt = 0;                /* RX path: forged frames come without end */
+	void pmfStart(bool on);
+	bool pmfOn() const { return pmf.on && pmf.keyed; }      /* for the control thread, which alone changes them */
+	void pmfWork();
+	int sendAction(const uint8_t *body, uint32_t len);
+	void installIgtk();
+	virtual int installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6]);
 	uint8_t mgmtFrame[512];
 	uint32_t mgmtLen = 0;
 	uint8_t eapolFrame[512];
@@ -330,6 +416,7 @@ public:
 	 * a few instructions, with nothing called under it) */
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
+	struct anx_replay_row row = {};       /* pnLock */
 	struct anx_ccmp_replay rxGtk[4] = {};
 
 	WiFiStats stats{};
@@ -348,9 +435,15 @@ public:
 	bool rxGateWarned = false, scanThreadWarned = false;
 
 	/* helpers */
+#if defined(ANX_IWL_FAKE_REGS)                  /* host tests with a chip that answers every access */
+	uint32_t rd(uint32_t r) const { return fakeRd(r); }
+	void wr(uint32_t r, uint32_t v) { fakeWr(r, v); }
+	void wr8(uint32_t r, uint8_t v) { fakeWr8(r, v); }
+#else
 	uint32_t rd(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
 	void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
 	void wr8(uint32_t r, uint8_t v) { *(volatile uint8_t *)(regs + r) = v; }
+#endif
 	void setBit(uint32_t r, uint32_t m) { wr(r, rd(r) | m); }
 	bool poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us);
 	bool grabNic();
@@ -372,24 +465,47 @@ public:
 	virtual bool allocRings();
 	bool noFiles = false;                 /* this start ends for want of the firmware files: another one follows */
 	void freeDma(DmaBlock &b);
+	/* blocks of a derived class, whose destructor runs while the card may still be on the bus: ~IwlBackend() frees them */
+	void leave(DmaBlock &b) { if (b.va) { left[nLeft++] = b; b = {}; } }
+	DmaBlock left[40]{};
+	unsigned nLeft = 0;
+	bool ran = false;               /* the card was told where our memory is */
+	bool loose = false;             /* and may go on writing there after we left */
+	uint32_t kept = 0;              /* KB left to it */
 
 	virtual bool transInit();
 	virtual void transStop();
 	bool loadFirmware();
 	/* where the device may fill to: inside the ring, in steps of 8 (iwl_pcie_rxq_inc_wr_ptr, iwm, iwx) */
 	uint32_t rxWidx() const { return rxWrite & (kRxQueueSize - 1) & ~7u; }
+	void rxKick()
+	{
+		if (bz)
+			wr(HBUS_TARG_WRPTR, rxWidx() | HBUS_TARG_WRPTR_RX_Q0);
+		else
+			wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+	}
+	uint32_t fwErrCauses() const
+	{
+		return MSIX_HW_INT_CAUSES_REG_HW_ERR | (bz ? MSIX_HW_INT_CAUSES_REG_SW_ERR_BZ |
+		    MSIX_HW_INT_CAUSES_REG_TOP_FATAL_ERR : MSIX_HW_INT_CAUSES_REG_SW_ERR);
+	}
+	bool bzPowerLost() const;
 	void rxRestock();
 	void rxHandle();
 	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
-	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
+	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel, uint32_t status = 0);
+	bool mgmtBelieved(const uint8_t *&f, uint32_t &len, uint32_t status);
 	virtual void handleTxResp(const uint8_t *p, uint32_t len);
 	void interrupt(IOInterruptEventSource *, int);
 	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
+	bool causesWait() const;
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
+	void ctlEnd();
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
 	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	virtual int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
@@ -399,11 +515,13 @@ public:
 	    bool tlcRate = false);
 	/* hooks for a generation whose firmware does these differently (gen1/IwlGen1.inc) */
 	virtual int protectSession();
+	void stayOnChannel();
 	virtual void removePairwiseKey();
 	int finishScan(uint64_t scanStart);
 
 	virtual int fwInit();
 	virtual int doScan(const WiFiScanRequest &r);
+	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
 	virtual int addContexts(const Bss &b);
@@ -413,12 +531,13 @@ public:
 	void removeDataQueue();
 	virtual int addStation(bool assoc);
 	virtual int macContext(uint32_t action, bool assoc);
-	virtual uint8_t txFifoMask(int ac) const { return acFifoMask(ac); }
+	virtual uint8_t txFifoMask(int ac) const { return bz ? bzAcFifoMask(ac) : acFifoMask(ac); }
 	virtual void setAssociated();
 	/* called by the control thread while the device is up, after every event and at least every tickMs */
 	virtual void periodic();
 	uint32_t tickMs = 1000;
 	virtual int movePhyContext(uint8_t channel);
+	uint8_t phyCtxtVer() const { return iwl_phy_context_version(iwl_fw_cmd_version(&fw, LONG_GROUP, PHY_CONTEXT_CMD, 4)); }
 	int sendRlc();
 	virtual void flushStation();
 	virtual void unprotectSession();
@@ -428,9 +547,18 @@ public:
 	void ownBeacon(const uint8_t *f, uint32_t len, uint8_t channel);
 	void announceSwitch(const anx_bss_params &p);
 	void setChannelMap(const uint32_t *flags, uint32_t n);
+	void keepChannelMap();
+	void ownChannelMap();
 	bool channelOk(uint8_t ch) const;
 	virtual int updateCountry(uint16_t mcc, uint8_t source);
 	void readMac();
+	static bool macOk(const uint8_t *m)     /* neither a group's, nor empty, nor the one that stands for "none" */
+	{
+		static const uint8_t reserved[6] = { 0x02, 0xcc, 0xaa, 0xff, 0xee, 0x00 }, zero[6] = {};
+		return !(m[0] & 1) && memcmp(m, zero, 6) && memcmp(m, reserved, 6);
+	}
+	bool macFrom(uint32_t r0, uint32_t r1, uint8_t *m);
+	void keepMac(const uint8_t *m, bool sure);
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
 	void watchErrors();
 	uint32_t hwErrOn = 0;                 /* the hardware causes that count as a firmware error now */
@@ -449,6 +577,8 @@ public:
 	void askCountry();
 	virtual int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendAuth();
+	int saeAuth();
+	void protectAgain();
 	int sendAssoc(const WiFiJoinParams &p);
 	bool txDrained(uint32_t ms);
 	int sendNull();
@@ -477,6 +607,8 @@ public:
 	/* gen3 { the AX210 generation: its state and its methods, which are in gen3/IwlGen3.inc. The inline helpers
 	 * pick the ring and register formats; with gen3 false they are the 22000 family's, as before. */
 	bool gen3;
+	bool bz = false;                        /* gen3 with the Bz transport; known once CSR_HW_REV is read */
+	void bzStep();
 	uint32_t cmdQueueSize;                /* TFDs: 32, gen3 at least 128 (ax210.c min_txq_size) */
 	DmaBlock prphScratch{}, prphInfo{}, iml{}, pnvmBuf{}, pnvmDesc{}, pnvmSeg[IWL_PNVM_MAX_SEGS]{};
 	char pnvmName[48] = {};
@@ -488,7 +620,10 @@ public:
 	uint32_t wrPtr(uint32_t count) const { return count & (gen3 ? 0xffff : kWritePtrMod - 1); }
 	void wrUmacPrph(uint32_t a, uint32_t v) { wrPrph(a + (gen3 ? IWL_GEN3_UMAC_PRPH_OFFSET : 0), v); }
 	void rxPut(uint32_t slot, uint32_t vid);
+	void rxFill();
 	uint32_t rxVid(uint32_t slot) const;
+	bool rxFilled(uint32_t vid) const { return le32(rxBufs.va + (size_t)(vid - 1) * kRbSize) != FH_RSCSR_FRAME_INVALID; }
+	uint32_t rxTake(uint32_t slot);
 	bool gen3RxSkip(uint32_t slot, uint32_t off);
 	bool rxJoined = false;                /* the last buffer's packet goes on in the next one */
 	uint32_t crfRfId();
@@ -519,6 +654,7 @@ IwlBackend::IwlBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c, const
 	memset(&fw, 0, sizeof fw);
 	memset(bss, 0, sizeof bss);
 	memset(&wpa, 0, sizeof wpa);
+	memset(&sae, 0, sizeof sae);
 }
 
 bool IwlBackend::poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
@@ -534,13 +670,19 @@ bool IwlBackend::poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
 /* peripheral registers need the MAC awake (iwl_trans_pcie_grab_nic_access) */
 bool IwlBackend::grabNic()
 {
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ);
+		IODelay(2);
+		return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, 15000);
+	}
 	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
 	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 15000);
 }
 
 void IwlBackend::releaseNic()
 {
-	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~(bz ? CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ :
+	    CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ));
 }
 
 void IwlBackend::wrPrph(uint32_t a, uint32_t v)
@@ -575,6 +717,12 @@ bool IwlBackend::wakeMac()
 {
 	if (dev->bisr_workaround)
 		IOSleep(2);                     /* AX200: let the TOP FSM leave the reset */
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ | CSR_GP_CNTRL_REG_FLAG_MAC_INIT);
+		/* a card that is gone reads all ones, the ready bit among them */
+		return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, CSR_GP_CNTRL_REG_FLAG_MAC_STATUS, 25000) &&
+		    rd(CSR_GP_CNTRL) != 0xffffffff;
+	}
 	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	return poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000);
 }
@@ -587,8 +735,14 @@ void IwlBackend::swReset()
 	inReset = true;
 	if (wl && target)
 		wl->runAction([](OSObject *, void *, void *, void *, void *) -> IOReturn { return kIOReturnSuccess; }, target);
-	setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
-	IOSleep(6);
+	if (bz) {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BZ_SW_RESET);
+		IOSleep(20);
+	} else {
+		setBit(CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+		IOSleep(6);
+	}
+	irqEmpty = 0;                           /* the vector is set up anew */
 	inReset = false;
 }
 
@@ -656,6 +810,15 @@ void IwlBackend::stopRxDma()
 /* iwl_pcie_apm_stop_master */
 void IwlBackend::stopMaster()
 {
+	if (bz) {
+		/* (Linux waits 100 us and iwx 5 ms for the answer, both then 10 to 20 ms more) */
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ);
+		if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS,
+		    CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS, 5000))
+			LOG("the bus master did not stop");
+		IOSleep(20);
+		return;
+	}
 	setBit(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
 	if (!poll(CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, CSR_RESET_REG_FLAG_MASTER_DISABLED, 100))
 		LOG("the bus master did not stop");
@@ -673,11 +836,13 @@ bool IwlBackend::readRfId()
 		    150000))
 			LOG("NIC not ready at probe (HW_IF_CONFIG 0x%08x): RF id read anyway", rd(CSR_HW_IF_CONFIG_REG));
 	}
-	if (dev->bisr_workaround)
-		IOSleep(2);
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
-	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000))
+	if (!wakeMac()) {
 		LOG("MAC clock not ready at probe (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
+		if (bz)
+			return false;           /* its step is behind the MAC, and without that no firmware */
+	}
+	if (bz)
+		bzStep();
 	rfId = rd(CSR_HW_RF_ID);
 	if (!IWL_HW_RFID_TYPE(rfId))
 		rfId = crfRfId();               /* a blank OTP: the radio module says what it is */
@@ -762,6 +927,11 @@ bool IwlBackend::allocDma(DmaBlock &b, size_t len)
 
 void IwlBackend::freeDma(DmaBlock &b)
 {
+	if (loose) {
+		kept += b.va ? (uint32_t)(b.len >> 10) : 0;
+		b = {};
+		return;
+	}
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md && noFiles && b.va && b.len >= kKeepFrom && keepMem(b.md))
 		b.md = nullptr;
@@ -783,7 +953,7 @@ bool IwlBackend::allocRings()
 {
 	return allocRx() && allocDma(cmdTfd, cmdQueueSize * sizeof(iwl_tfh_tfd)) &&
 	    allocDma(cmdBuf, (size_t)cmdQueueSize * kCmdBufSize) &&
-	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, 4096) &&
+	    allocDma(dataTfd, kDataQueueSize * sizeof(iwl_tfh_tfd)) && allocDma(dataBc, bz ? 4096 * 2 : 4096) &&
 	    allocDma(dataBuf, (size_t)kDataQueueSize * kTxBufSize);
 }
 
@@ -807,6 +977,12 @@ bool IwlBackend::attach()
 	evLock = IOLockAlloc();
 	txLock = IOSimpleLockAlloc();
 	pnLock = IOSimpleLockAlloc();
+	uint32_t arg = 0;
+	bool said = PE_parse_boot_argn("anxwifi_pmf", &arg, sizeof arg);
+	pmfCan = !said || arg;
+	pmfWide = said && arg;
+	arg = 0;
+	saeCan = pmfCan && (!PE_parse_boot_argn("anxwifi_sae", &arg, sizeof arg) || arg);
 	if (!cmdLock || !evLock || !txLock || !pnLock)
 		return false;
 
@@ -819,6 +995,7 @@ bool IwlBackend::attach()
 	}
 	regs = (volatile uint8_t *)map->getVirtualAddress();
 	hwRev = rd(CSR_HW_REV);
+	bz = gen3 && iwl_mac_is_bz(IWL_HW_REV_TYPE(hwRev));
 	subdev = pci->configRead16(kIOPCIConfigSubSystemID);
 	if (!readRfId())
 		return false;
@@ -875,6 +1052,8 @@ bool IwlBackend::attach()
 	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then */
 	stopMaster();
 	swReset();
+	if (irqIndex >= 0 && !pci->findPCICapability(kIOPCIMSIXCapability, &msixAt))
+		msixAt = 0;
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
 		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, 0); },
@@ -893,8 +1072,12 @@ bool IwlBackend::attach()
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
 
-	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and wake: the card will not work after a sleep");
@@ -940,23 +1123,30 @@ IOReturn IwlBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, v
 	return kIOReturnSuccess;
 }
 
-IwlBackend::~IwlBackend()
+/* The control thread ends. The first thing every destructor does: the thread uses what a subclass owns, and its functions */
+void IwlBackend::ctlEnd()
 {
-	if (sleepWake)
+	if (sleepWake) {
 		sleepWake->remove();
+		sleepWake = nullptr;
+	}
 	asleep = true;
+	quitting = true;
 	__sync_synchronize();
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: Intel");
 	}
+}
+
+IwlBackend::~IwlBackend()
+{
+	ctlEnd();
 	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	loose = !anaPCIOff(pci) && ran;
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
@@ -970,6 +1160,10 @@ IwlBackend::~IwlBackend()
 		freeDma(*b);
 	for (auto &b : pnvmSeg)
 		freeDma(b);
+	for (auto &b : left)
+		freeDma(b);
+	if (kept)
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
@@ -1023,11 +1217,7 @@ bool IwlBackend::transInit()
 		LOG("no memory for the rings");
 		return false;
 	}
-	bzero(rxUsed.va, rxUsed.len);
-	bzero(rxStatus.va, rxStatus.len);
-	rxRead = rxWrite = 0;
-	for (uint32_t i = 0; i < kRxQueueSize; i++)
-		rxPut(i, i + 1);                /* vid 1..N */
+	rxFill();
 	/* the command queue: TFDs and one buffer per slot */
 	bzero(cmdTfd.va, cmdTfd.len);
 	cmdWrite = 0;
@@ -1043,6 +1233,7 @@ bool IwlBackend::transInit()
  * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
+	ran = true;
 	anaPCIMaster(pci, !gate.late());
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
@@ -1050,11 +1241,11 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 	for (int i = 0; i < 48; i++)
 		wr8(CSR_MSIX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
-	if ((hw & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR)) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
+	if ((hw & fwErrCauses()) || (fh & MSIX_FH_INT_CAUSES_FH_ERR))
 		LOG("causes from before the reset: hw 0x%08x, fh 0x%08x", hw, fh);
 	wr(CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_FH_ERR);
-	wr(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
-	hwErrOn = hwOn & (MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	wr(CSR_MSIX_HW_INT_CAUSES_AD, fwErrCauses());
+	hwErrOn = hwOn & fwErrCauses();
 	wr(CSR_MSIX_FH_INT_MASK_AD, ~fhOn);
 	wr(CSR_MSIX_HW_INT_MASK_AD, ~hwOn);
 }
@@ -1063,20 +1254,49 @@ void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
  * (iwl_enable_fw_load_int_ctx_info) and the rest after it */
 void IwlBackend::watchErrors()
 {
-	hwErrOn = MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR;
+	hwErrOn = fwErrCauses();
 	wr(CSR_MSIX_HW_INT_MASK_AD, rd(CSR_MSIX_HW_INT_MASK_AD) & ~hwErrOn);
 }
 
 /* the card's address: CSR strap, else OTP (iwl_set_hw_address_from_csr); bytes 3..0 in the first word */
 void IwlBackend::readMac()
 {
-	uint32_t a0 = rd(CSR_MAC_ADDR0_STRAP), a1 = rd(CSR_MAC_ADDR1_STRAP);
-	if ((!a0 && !a1) || (a0 == 0xffffffff)) {
-		a0 = rd(CSR_MAC_ADDR0_OTP);
-		a1 = rd(CSR_MAC_ADDR1_OTP);
+	const uint32_t at = bz ? CSR_MAC_ADDR_BASE_BZ - CSR_MAC_ADDR0_OTP : 0;
+	uint8_t m[6];
+	/* (Bz has the second strap word where CSR_GIO_REG is, and apmInit() sets a bit there: a strap without its first four
+	 * bytes is an empty one) */
+	bool sure = macFrom(CSR_MAC_ADDR0_STRAP + at, CSR_MAC_ADDR1_STRAP + at, m) && (!bz || m[0] || m[1] || m[2] || m[3]);
+	if (!sure)
+		sure = macFrom(CSR_MAC_ADDR0_OTP + at, CSR_MAC_ADDR1_OTP + at, m);
+	keepMac(m, sure);
+}
+
+/* an address out of two registers, bytes 3..0 in the first word. Only what is read twice in a row counts: one odd answer and
+ * the card would have another address than the interface, and nobody would hear from it until the next start */
+bool IwlBackend::macFrom(uint32_t r0, uint32_t r1, uint8_t *m)
+{
+	uint32_t a0 = rd(r0), a1 = rd(r1) & 0xffff;
+	bool same = false;
+	for (int i = 0; i < 10 && !same; i++) {
+		uint32_t b0 = rd(r0), b1 = rd(r1) & 0xffff;
+		same = a0 == b0 && a1 == b1;
+		a0 = b0;
+		a1 = b1;
 	}
-	permMac[0] = a0 >> 24; permMac[1] = a0 >> 16; permMac[2] = a0 >> 8; permMac[3] = a0; permMac[4] = a1 >> 8;
-	permMac[5] = a1;
+	m[0] = a0 >> 24; m[1] = a0 >> 16; m[2] = a0 >> 8; m[3] = a0; m[4] = a1 >> 8; m[5] = a1;
+	return same && macOk(m);
+}
+
+/* the address of the first good start stays: the interface was made with it */
+void IwlBackend::keepMac(const uint8_t *m, bool sure)
+{
+	if (!macRead) {
+		memcpy(permMac, m, 6);
+		macRead = sure;
+	} else if (memcmp(permMac, m, 6)) {
+		LOG("the card gives another address (%02x:%02x:%02x:%02x:%02x:%02x): the first one stays", m[0], m[1], m[2], m[3],
+		    m[4], m[5]);
+	}
 	memcpy(mac, userMacSet ? userMac : permMac, 6);
 }
 
@@ -1116,7 +1336,7 @@ bool IwlBackend::loadFirmware()
 	wrPrph(UREG_CPU_INIT_RUN, 1);
 	/* hand the device its free RBs (the write index must be a multiple of 8 on the 22000 family) */
 	rxWrite = kRxQueueSize - 8;
-	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+	rxKick();
 	return true;
 }
 
@@ -1136,7 +1356,7 @@ void IwlBackend::transStop()
 	releaseNic();
 	stopMaster();
 	swReset();
-	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~(bz ? CSR_GP_CNTRL_REG_FLAG_MAC_INIT : CSR_GP_CNTRL_REG_FLAG_INIT_DONE));
 	anaPCIQuiet(pci);
 	alive = false;
 	IOSimpleLockLock(txLock);
@@ -1166,11 +1386,7 @@ void IwlBackend::rxHandle()
 	uint32_t n = 0;
 	while (rxRead != closed && n < kRxQueueSize) {
 		uint32_t slot = rxRead & (kRxQueueSize - 1);
-		uint32_t vid = rxVid(slot);
-		if (vid == 0 || vid > kRxQueueSize) {
-			LOG("rx: bad vid %u in slot %u", vid, slot);
-			vid = slot + 1;
-		}
+		uint32_t vid = rxTake(slot);
 		const uint8_t *rb = rxBufs.va + (size_t)(vid - 1) * kRbSize;
 		uint32_t off = 0;
 		while (off + 8 <= kRbSize && !(gen3 && gen3RxSkip(slot, off))) {
@@ -1189,7 +1405,7 @@ void IwlBackend::rxHandle()
 	}
 	if (n) {
 		__sync_synchronize();
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());
+		rxKick();
 	}
 }
 
@@ -1218,7 +1434,7 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 		imlDone = true;
 	fhCauses(fh);
 	if (hw & MSIX_HW_INT_CAUSES_REG_ALIVE)
-		wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWidx());   /* the RFH is configured now: restock (rx.c) */
+		rxKick();                       /* the RFH is configured now: restock (rx.c) */
 	if ((hw & hwErrOn) || (fh & MSIX_FH_INT_CAUSES_FH_ERR)) {
 		LOG("firmware error (hw causes 0x%08x, fh causes 0x%08x)", hw, fh);
 		fwDead = true;
@@ -1228,8 +1444,23 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 		post(EV_RF_KILL);
 	if (hw & MSIX_HW_INT_CAUSES_REG_CT_KILL)
 		post(EV_CT_KILL);
+	uint32_t before = rxRead;
 	rxHandle();
-	/* MSI-X auto-masks the vector after it fires: unmask vector 0 */
+	/* MSI-X auto-masks the vector after it fires: unmask vector 0. But not at once if nothing came of it time and
+	 * again: a card whose causes read as zero, or as some old value, never gets them taken back, sends the next message
+	 * the moment the vector opens, and a processor does nothing else any more. pollTick() opens it then. A card that
+	 * sends messages whether its vector is closed or not (20000 in a second kept 1.3 processors busy) has all
+	 * its messages masked in the PCI configuration until then. To stop listening alone saves nothing: measured, the
+	 * delivery costs a whole processor */
+	irqEmpty = rxRead != before ? 0 : irqEmpty + 1;
+	if (irq && irqEmpty >= kEmptyIrqs) {
+		if (irqOn && !irqHeld) {
+			irqHeld = true;
+			irq->disable();
+			irqMask(true);
+		}
+		return;
+	}
 	wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
 }
 
@@ -1242,12 +1473,37 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 	} else if (!irq) {
 		interrupt(nullptr, 0);          /* nobody else reads the causes */
 	} else {
-		uint32_t before = rxRead;
-		rxHandle();
+		/* a message that got lost is the last one: the card masks its vector with each, until interrupt() opens it
+		 * again. So look at the causes too, not at the receive ring alone. Once is seldom: come back soon */
+		uint32_t before = rxRead, n = irqCount;
+		bool closed = irqEmpty >= kEmptyIrqs && irqOn && !fwDead, cause = irqOn && !fwDead && causesWait();
+		if (closed)
+			irqEmpty = kEmptyIrqs - 2;      /* one more try, until something is received again */
+		if (cause) {
+			interrupt(nullptr, 0);
+			irqCount = n;                   /* (it counts the card's own) */
+		} else {
+			rxHandle();
+			if (closed)
+				wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
+		}
 		if (rxRead != before)
 			pollFound++;
+		if (closed || ((cause || rxRead != before) && n == irqSeen))
+			pollSoon = 200;
+		else if (pollSoon)
+			pollSoon--;
+		irqSeen = n;
+		irqRelease();
 	}
-	t->setTimeoutMS(irq ? 100 : 5);
+	t->setTimeoutMS(irq && !pollSoon ? 100 : 5);
+}
+
+/* does the card wait for somebody to see to a cause that is switched on? */
+bool IwlBackend::causesWait() const
+{
+	return (rd(CSR_MSIX_FH_INT_CAUSES_AD) & ~rd(CSR_MSIX_FH_INT_MASK_AD)) ||
+	    (rd(CSR_MSIX_HW_INT_CAUSES_AD) & ~rd(CSR_MSIX_HW_INT_MASK_AD));
 }
 
 /* ---- commands --------------------------------------------------------------------------------------------- */
@@ -1265,13 +1521,13 @@ uint32_t IwlBackend::waitEvents(uint32_t mask, uint32_t ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask)) {
+	while (!(events & mask) && !givesUp()) {
 		if (fwDead && !(mask & EV_FW_ERROR))
 			break;                          /* nothing will come any more */
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
 	}
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -1299,7 +1555,7 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	uint32_t hdr = group ? sizeof(iwl_cmd_header_wide) : sizeof(iwl_cmd_header);
 	if (hdr + len > kCmdBufSize)
 		return kWiFiErrInval;
-	if (fwDead)
+	if (fwDead || givesUp())
 		return kWiFiErrIO;
 	IOLockLock(cmdLock);
 	uint32_t idx = cmdWrite & (cmdQueueSize - 1);
@@ -1335,9 +1591,11 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
-		LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
-		ret = fwDead ? kWiFiErrIO : kWiFiErrTimeout;
-		if (!fwDead)
+		bool cut = givesUp();                   /* says nothing about the firmware */
+		if (!cut)
+			LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
+		ret = fwDead || cut ? kWiFiErrIO : kWiFiErrTimeout;
+		if (!fwDead && !cut)
 			fwFailed("command timeout");
 	} else if (resp && respLen) {
 		uint32_t n = cmdRespLen < *respLen ? cmdRespLen : *respLen;
@@ -1538,7 +1796,7 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 	}
 	switch (f[0] & 0x0c) {
 	case 0x00:
-		handleMgmt(f, mpduLen, rssi, chan);
+		handleMgmt(f, mpduLen, rssi, chan, status);
 		break;
 	case 0x08:
 		if (linkState != kLinkDown && !memcmp(f + 10, cur.r.bssid, 6)) {
@@ -1578,7 +1836,74 @@ static uint32_t parseSecurity(const uint8_t *ies, uint32_t n, uint16_t cap)
 	return sec;
 }
 
-void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel)
+/* a deauthentication, disassociation or action frame in our access point's name, to us or to everybody: may it be acted
+ * on? A protected one loses its CCMP header, a group addressed one the element with its MIC */
+bool IwlBackend::mgmtBelieved(const uint8_t *&f, uint32_t &len, uint32_t status)
+{
+	const bool group = f[4] & 1, sealed = f[1] & 0x40;
+	bool opened = false;
+	IOLockLock(evLock);
+	const bool on = pmf.on && pmf.keyed;
+	IOLockUnlock(evLock);
+	if (!on)                                        /* ... nor has anybody a key to protect it with */
+		return !group && !sealed;
+	if (sealed) {
+		/* a whole frame, under the pairwise key (number 0), that the card has decrypted and checked */
+		if (group || len < 24 + 8 || len > sizeof rxPad || (f[1] & 0x84) || (f[22] & 0x0f) || f[24 + 3] >> 6 ||
+		    !(status & IWL_RX_MPDU_STATUS_DECRYPTED) || !(status & IWL_RX_MPDU_STATUS_MIC_OK)) {
+			stats.rxErrors++;
+			return false;
+		}
+		IOSimpleLockLock(pnLock);
+		int fresh = anx_ccmp_replay_check(&rxPtk, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(f + 24));
+		IOSimpleLockUnlock(pnLock);
+		if (!fresh) {
+			stats.rxDropped++;
+			stats.dropReplayed++;
+			return false;
+		}
+		if (f != rxPad)
+			memcpy(rxPad, f, 24);
+		memmove(rxPad + 24, f + 32, len - 32);
+		f = rxPad;
+		len -= 8;
+		opened = true;
+	}
+	size_t n = len;
+	uint8_t out[4];
+	uint16_t trid;
+	read_random(&trid, sizeof trid);
+	const uint64_t now = nowMs();
+	IOLockLock(evLock);
+	enum anx_pmf_verdict v = anx_pmf_rx(&pmf, f, &n, opened, now, trid, out);
+	if (v == ANX_PMF_REPLY) {
+		memcpy(saReply, out, 4);
+		saReplyDue = true;
+		events |= EV_SA_REPLY;
+	} else if (v == ANX_PMF_ASK) {
+		memcpy(saAsk, out, 4);
+		saAskDue = true;
+		events |= EV_SA_ASK;
+	}
+	if (v == ANX_PMF_REPLY || v == ANX_PMF_ASK)
+		IOLockWakeup(evLock, &events, false);
+	const uint32_t clear = pmf.clear, forged = pmf.forged, replayed = pmf.replayed;
+	IOLockUnlock(evLock);
+	len = (uint32_t)n;
+	if (v == ANX_PMF_ASK) {
+		LOG("%s in clear in the access point's name: not believed, asking it", (f[0] & 0xf0) == 0xc0 ? "a deauthentication" : "a disassociation");
+	} else if (v == ANX_PMF_DROP && !opened) {
+		stats.rxDropped++;
+		if (!pmfLogAt || now - pmfLogAt >= 10000) {
+			pmfLogAt = now;
+			LOG("a management frame (0x%02x) that the access point did not protect: ignored (so far %u in clear, %u with a wrong check, %u old)",
+			    f[0], clear, forged, replayed);
+		}
+	}
+	return v == ANX_PMF_PASS;
+}
+
+void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel, uint32_t status)
 {
 	uint8_t sub = f[0] & 0xf0;
 	if (len < 24)
@@ -1646,10 +1971,26 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		return;
 	}
 	/* frames from the AP we are joining */
-	if (memcmp(f + 4, mac, 6) || memcmp(f + 16, cur.r.bssid, 6))
+	if (memcmp(f + 16, cur.r.bssid, 6))
 		return;
+	if (sub == 0xc0 || sub == 0xa0 || sub == 0xd0) {
+		if (linkState == kLinkDown || (memcmp(f + 4, mac, 6) && !(f[4] & 1)) || !mgmtBelieved(f, len, status))
+			return;
+	} else if (memcmp(f + 4, mac, 6)) {
+		return;
+	}
 	if (sub == 0xb0 || sub == 0x10 || sub == 0x30) {   /* authentication, (re)association response */
 		IOLockLock(evLock);
+		if (saeWanted && sub == 0xb0) {         /* several frames, and which of them counts sae.c says */
+			if (saeGot < 4 && len > 24 && len - 24 <= sizeof saeIn[0].body) {
+				saeIn[saeGot].len = (uint16_t)(len - 24);
+				memcpy(saeIn[saeGot++].body, f + 24, len - 24);
+				events |= EV_AUTH;
+				IOLockWakeup(evLock, &events, false);
+			}
+			IOLockUnlock(evLock);
+			return;
+		}
 		if (answerWanted != (sub == 0x30 ? 0x10 : sub)) {
 			IOLockUnlock(evLock);
 			return;
@@ -1760,12 +2101,25 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			return;
 		}
 		const uint8_t *ch = f + hl;
+		/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+		if (!(f[4] & 1) && ch[3] >> 6) {
+			stats.rxDropped++;
+			return;
+		}
 		/* per key (a rekeyed group key starts again from its RSC) and, within a key, per TID: PNs of different
 		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
 		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
 		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
+		int ctr = anx_ccmp_replay_counter(f, len);
+		uint64_t pn = anx_ccmp_hdr_pn(ch), now = nowMs();
+		int fresh = anx_ccmp_replay_check(rc, ctr, pn), lost = 0;
+		if (fresh)
+			anx_replay_row_note(&row, rc, f[4] & 1, ctr, pn, 1);
+		else
+			lost = anx_replay_row_refused(&row, rc, f[4] & 1, ctr, pn, now);
 		IOSimpleLockUnlock(pnLock);
+		if (lost)
+			post(EV_NUMBERS);
 		if (!fresh) {
 			stats.rxDropped++;
 			stats.dropReplayed++;
@@ -2017,6 +2371,7 @@ int IwlBackend::fwInit()
 	skuFlags = nvm.mac_sku_flags;
 	lar = nvm.lar_enabled != 0;
 	setChannelMap(nvm.channel_profile, nvm.n_channels);
+	keepChannelMap();
 
 	if (userMacSet) {
 		LOG("station address %02x:%02x:%02x:%02x:%02x:%02x (set by the client)", mac[0], mac[1], mac[2], mac[3],
@@ -2097,6 +2452,21 @@ void IwlBackend::askCountry()
 		    (1u << (IWL_UCODE_TLV_API_WIFI_MCC_UPDATE % 32))) ? MCC_SOURCE_GET_CURRENT : MCC_SOURCE_OLD_FW);
 }
 
+/* the list just set is the card's own */
+void IwlBackend::keepChannelMap()
+{
+	memcpy(nvmFlags, chFlags, sizeof nvmFlags);
+	nvmKnown = chKnown;
+}
+
+/* no usable answer about a country: the card's own list again, not that of the country before (the firmware keeps to its own
+ * rules in any case). Without a line: whoever calls this has said why */
+void IwlBackend::ownChannelMap()
+{
+	memcpy(chFlags, nvmFlags, sizeof chFlags);
+	chKnown = nvmKnown;
+}
+
 /* tell the firmware the country; its answer is the list of channels with what is allowed on them */
 int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
 {
@@ -2104,19 +2474,21 @@ int IwlBackend::updateCountry(uint16_t mcc, uint8_t source)
 	bzero(&mc, sizeof mc);
 	mc.mcc = mcc;
 	mc.source_id = source;
-	uint8_t rsp[sizeof(iwl_mcc_update_resp_v4) + 4 * 110];
+	uint8_t rsp[kCmdRespSize];              /* all that arrived: 110 channels on an AX210, 115 on a BE200, we use the first 51 */
 	uint32_t n = sizeof rsp;
+	const uint8_t ver = iwl_fw_notif_version(&fw, LONG_GROUP, MCC_UPDATE_CMD, 4);
+	iwl_mcc_answer a;
 	int rc = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
-	if (rc || n < sizeof(iwl_mcc_update_resp_v4)) {
-		LOG("LAR: country \"%c%c\" failed (%d, %u bytes): scans may stay passive", mcc >> 8, mcc & 0xff, rc, n);
+	/* (no channels at all would read as "nothing known, all allowed") */
+	if (rc || !iwl_mcc_parse(ver, rsp, n, &a) || !a.n_channels) {
+		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, version %u): the card's own channels, scans may stay passive", mcc >> 8,
+		    mcc & 0xff, rc, n, ver);
+		ownChannelMap();
 		return rc ? rc : kWiFiErrIO;
 	}
-	const iwl_mcc_update_resp_v4 *mr = (const iwl_mcc_update_resp_v4 *)rsp;
-	uint32_t have = (n - (uint32_t)sizeof *mr) / 4;
-	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", mr->mcc >> 8, mr->mcc & 0xff,
-	    mr->status, mr->source_id, mr->n_channels);
-	if (mr->n_channels <= have)
-		setChannelMap((const uint32_t *)(rsp + sizeof *mr), mr->n_channels);
+	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", a.mcc >> 8, a.mcc & 0xff,
+	    a.status, a.source_id, a.n_channels);
+	setChannelMap((const uint32_t *)(rsp + a.channels), a.n_channels);
 	return kWiFiOK;
 }
 
@@ -2176,7 +2548,7 @@ int IwlBackend::setCountry(const char cc[2])
 
 int IwlBackend::powerOn()
 {
-	return gate.run(asleep, slept, [this] { return start(); }, [this] { stopCard(); });
+	return gate.run(asleep, slept, [this] { return back.start(pci, [this] { return start(); }); }, [this] { stopCard(); });
 }
 
 int IwlBackend::start()
@@ -2203,11 +2575,20 @@ int IwlBackend::start()
 		return kWiFiErrIO;
 	}
 	int r = fwInit();
+	/* the last commands of the set-up may be refused, but not because the firmware died under them */
+	if (!r && fwDead) {
+		LOG("the firmware died during its set-up");
+		r = kWiFiErrIO;
+	}
 	if (r) {
 		transStop();
 		return r;
 	}
 	up = true;
+	/* if it died just now, the control thread may have had the news while nothing was up, and thrown it away */
+	__sync_synchronize();
+	if (fwDead)
+		post(EV_FW_ERROR);
 	return kWiFiOK;
 }
 
@@ -2254,8 +2635,8 @@ void IwlBackend::getCapabilities(WiFiCapabilities *c) const
 	memcpy(c->mac, mac, 6);
 	c->bands = (!skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED) ? 1 << kWiFiBand2GHz : 0) |
 	    (!skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED) ? 1 << kWiFiBand5GHz : 0);
-	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
-	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
+	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK | (saeCan ? kWiFiSecWPA3SAE : 0);
+	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant | (pmfCan ? kCapProtectedMgmt : 0);
 	c->maxScanSSIDs = 1;
 	strlcpy(c->chip, chipName, sizeof c->chip);
 	snprintf(c->firmware, sizeof c->firmware, "%s", fw.name);
@@ -2367,15 +2748,17 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 uint32_t IwlBackend::waitScan(uint32_t mask, uint32_t ms)
 {
 	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
-	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
-	if (!(got & EV_EAPOL))
+	/* an access point waits 200 ms for a key message's answer, and a second for "still there", then it forgets us */
+	const uint32_t urgent = keys ? EV_EAPOL | EV_SA_REPLY : 0;
+	uint32_t got = waitEvents(mask | urgent, ms);
+	if (!(got & urgent))
 		return got;
 	if (!(got & mask)) {
-		LOG("a key message from the access point: the scan ends early");
+		LOG("%s from the access point: the scan ends early", got & EV_EAPOL ? "a key message" : "a question");
 		abortScan();
 		got |= waitEvents(mask, 1000);
 	}
-	post(EV_EAPOL);
+	post(got & urgent);
 	return got & mask;
 }
 
@@ -2423,7 +2806,7 @@ int IwlBackend::addPhyContext(uint8_t channel)
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
 	phy.lmac_id = 0;                        /* the only one, but for CDB parts (AX411), which we do not drive */
-	if ((r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy))) return r;
+	if ((r = sendCmd(PHY_CONTEXT_CMD, phyCtxtVer(), &phy, sizeof phy))) return r;
 	phyAdded = true;
 	phyChannel = channel;
 	return sendRlc();
@@ -2452,7 +2835,7 @@ void IwlBackend::removePhyContext()
 	phy.ci.band = phyChannel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	sendCmd(PHY_CONTEXT_CMD, phyCtxtVer(), &phy, sizeof phy);
 	phyAdded = false;
 }
 
@@ -2468,7 +2851,7 @@ int IwlBackend::movePhyContext(uint8_t channel)
 	phy.ci.band = channel <= 14 ? PHY_BAND_24 : PHY_BAND_5;
 	phy.ci.width = IWL_PHY_CHANNEL_MODE20;
 	phy.ci.ctrl_pos = IWL_PHY_CTRL_POS_ABOVE;
-	int r = sendCmd(PHY_CONTEXT_CMD, 4, &phy, sizeof phy);
+	int r = sendCmd(PHY_CONTEXT_CMD, phyCtxtVer(), &phy, sizeof phy);
 	if (r) return r;
 	phyChannel = channel;
 	return sendRlc();
@@ -2700,7 +3083,7 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	k.action = FW_CTXT_ACTION_ADD;
 	k.u.add.sta_mask = 1u << kStaId;
 	k.u.add.key_id = idx;
-	k.u.add.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | (pairwise ? 0 : IWL_SEC_KEY_FLAG_MCAST_KEY);
+	k.u.add.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | (!pairwise ? IWL_SEC_KEY_FLAG_MCAST_KEY : pmf.on ? IWL_SEC_KEY_FLAG_MFP : 0);
 	memcpy(k.u.add.key, key, len > 32 ? 32 : len);
 	if (rsc)
 		memcpy(&k.u.add.rx_seq, rsc, 6);
@@ -2718,6 +3101,81 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	return r;
 }
 
+/* the key under which the access point signs group addressed management frames. The check that counts is ours
+ * (anx_pmf_rx): what the firmware does with such a frame differs between them */
+int IwlBackend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6])
+{
+	iwl_sec_key_cmd k;
+	bzero(&k, sizeof k);
+	k.action = FW_CTXT_ACTION_ADD;
+	k.u.add.sta_mask = 1u << kStaId;
+	k.u.add.key_id = idx;
+	k.u.add.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | IWL_SEC_KEY_FLAG_MCAST_KEY | IWL_SEC_KEY_FLAG_MFP;
+	memcpy(k.u.add.key, key, 16);
+	memcpy(&k.u.add.rx_seq, ipn, 6);
+	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
+	anxWipe(&k, sizeof k);
+	return r;
+}
+
+/* what the access point sent with its group key */
+void IwlBackend::installIgtk()
+{
+	IOLockLock(evLock);
+	int n = anx_pmf_set_igtk(&pmf, (unsigned)wpa.igtk_id, wpa.igtk_ipn, wpa.igtk, sizeof wpa.igtk);
+	IOLockUnlock(evLock);
+	if (n < 0)
+		return;
+	int r = n ? installMgmtKey((uint8_t)wpa.igtk_id, wpa.igtk, wpa.igtk_ipn) : 0;
+	LOG("key %d for the access point's management frames (%s)", wpa.igtk_id, !n ? "in use already" : r ? "checked here only, the firmware refused it" : "installed");
+}
+
+/* a new association begins, or the old one is over: nothing of it is left */
+void IwlBackend::pmfStart(bool on)
+{
+	IOLockLock(evLock);
+	anx_pmf_start(&pmf, mac, cur.r.bssid, on);
+	saReplyDue = saAskDue = false;
+	events &= ~(EV_SA_REPLY | EV_SA_ASK);
+	IOLockUnlock(evLock);
+}
+
+/* a protected action frame to the access point */
+int IwlBackend::sendAction(const uint8_t *body, uint32_t len)
+{
+	uint8_t hdr[24] = { 0xd0, 0x40 };
+	memcpy(hdr + 4, cur.r.bssid, 6);
+	memcpy(hdr + 10, mac, 6);
+	memcpy(hdr + 16, cur.r.bssid, 6);
+	return sendFrame(hdr, sizeof hdr, body, len, true, true);
+}
+
+/* what the RX path left to say, and the repeats of a question that has no answer yet */
+void IwlBackend::pmfWork()
+{
+	if (!pmfOn())
+		return;
+	uint8_t reply[4], ask[4];
+	IOLockLock(evLock);
+	const bool r = saReplyDue, a = saAskDue;
+	memcpy(reply, saReply, 4);
+	memcpy(ask, saAsk, 4);
+	saReplyDue = saAskDue = false;
+	const enum anx_pmf_tick t = a ? ANX_PMF_SEND : anx_pmf_poll(&pmf, nowMs(), ask);
+	IOLockUnlock(evLock);
+	if (r && sendAction(reply, 4) != kWiFiOK)
+		LOG("no room to tell the access point that we are here");      /* it asks again */
+	if (t == ANX_PMF_SEND && sendAction(ask, 4) != kWiFiOK) {
+		IOLockLock(evLock);
+		pmf.asked--;                            /* what was never sent has no answer */
+		IOLockUnlock(evLock);
+	}
+	if (t == ANX_PMF_LOST) {
+		LOG("the access point does not answer: it has forgotten us");
+		doDisconnect(2 /* the authentication is no longer valid */, true);
+	}
+}
+
 int IwlBackend::sendAuth()
 {
 	uint8_t hdr[24] = {}, body[6];
@@ -2730,6 +3188,108 @@ int IwlBackend::sendAuth()
 	wle16(body + 2, 1);                      /* transaction 1 */
 	wle16(body + 4, 0);
 	return sendFrame(hdr, 24, body, 6, false, true);
+}
+
+/* stay on the channel for longer: the time the firmware gave us may be over */
+void IwlBackend::protectAgain()
+{
+	unprotectSession();
+	IOLockLock(evLock);
+	events &= ~EV_SESSION_START;
+	IOLockUnlock(evLock);
+	sessionOn = true;
+	if (protectSession() || !(waitEvents(EV_SESSION_START, 1000) & EV_SESSION_START))
+		LOG("join: no session protection start, going on");
+	sessionSince = nowMs();
+}
+
+/*
+ * WPA3's authentication (802.11 12.4), the password element being ready in sae. Every wait has an end: a commit goes out
+ * three times at most (and once more for each token the access point asks back, two at most), a confirm three times, and
+ * all of it has five seconds. Frames that make no sense are passed over, not answered: anybody can write one.
+ * A refusal that has nothing to do with the password is returned as its 802.11 status (> 0): macOS asks for the password
+ * again after kWiFiErrAuth, and the right one would be typed in vain.
+ */
+int IwlBackend::saeAuth()
+{
+	uint8_t hdr[24] = {}, body[ANX_SAE_FRAME_MAX], in[ANX_SAE_FRAME_MAX], rnd[64];
+	const uint64_t deadline = nowMs() + 5000;
+	uint64_t protectedAt = nowMs();
+	int commits = 0, confirms = 0, r = -1;
+	bool wrong = false;
+
+	for (int i = 0; i < 8 && r; i++) {
+		read_random(rnd, sizeof rnd);
+		r = anx_sae_commit(&sae, rnd);
+	}
+	anxWipe(rnd, sizeof rnd);
+	if (r)
+		return kWiFiErrIO;
+	wle16(hdr, 0x00b0);
+	wle16(hdr + 2, 0);
+	memcpy(hdr + 4, cur.r.bssid, 6);
+	memcpy(hdr + 10, mac, 6);
+	memcpy(hdr + 16, cur.r.bssid, 6);
+	while (nowMs() < deadline && !joinCancelled()) {       /* also when powerOff() waits for us: seen after 0.7 s at most */
+		const bool first = sae.state == ANX_SAE_COMMITTED;
+		if (first ? commits >= 3 + (int)sae.tokens : confirms >= 3)
+			break;
+		if (nowMs() - protectedAt > 400) {
+			protectAgain();
+			protectedAt = nowMs();
+		}
+		(first ? commits : confirms)++;
+		const uint32_t n = (uint32_t)(first ? anx_sae_commit_body(&sae, body) : anx_sae_confirm_body(&sae, body));
+		if (!n || sendFrame(hdr, 24, body, n, false, true) != kWiFiOK)
+			LOG("no room for an authentication frame");    /* the next round sends it again */
+		const uint64_t until = nowMs() + (first ? 700 : 400);
+		for (bool send = false; !send && nowMs() < until;) {
+			const uint32_t got = waitEvents(EV_AUTH | EV_DEAUTH | EV_QUIT, (uint32_t)(until - nowMs()) + 1);
+			if (got & (EV_DEAUTH | EV_QUIT))
+				return got & EV_QUIT ? kWiFiErrNotUp : confirms ? kWiFiErrAuth : 16;
+			if (!(got & EV_AUTH))
+				break;
+			for (;;) {
+				uint32_t len = 0;
+				IOLockLock(evLock);
+				if (saeGot && send) {
+					events |= EV_AUTH;      /* its confirm came along: ours has to go out first */
+				} else if (saeGot) {
+					len = saeIn[0].len;
+					memcpy(in, saeIn[0].body, len);
+					memmove(&saeIn[0], &saeIn[1], --saeGot * sizeof saeIn[0]);
+				}
+				IOLockUnlock(evLock);
+				if (!len)
+					break;
+				switch (anx_sae_input(&sae, in, len)) {
+				case ANX_SAE_DONE:
+					memcpy(wpa.pmk, sae.pmk, sizeof wpa.pmk);
+					protectAgain();         /* for the association */
+					return kWiFiOK;
+				case ANX_SAE_REFUSED:
+					LOG("authentication refused (SAE, status %u%s)", sae.status, sae.status == 15 ? ": wrong password?" :
+					    sae.status == 76 ? ": it asks for a token again and again" :
+					    sae.status == 77 ? ": it does not take our group, 19" : "");
+					return sae.status == 15 || sae.status == 1 ? (int)kWiFiErrAuth : sae.status;
+				case ANX_SAE_SEND_COMMIT:
+				case ANX_SAE_SEND_CONFIRM:
+					send = true;
+					break;
+				case ANX_SAE_IGNORED:
+					wrong |= sae.state == ANX_SAE_CONFIRMED && len >= 40 && in[2] == 2;
+					break;
+				}
+			}
+		}
+	}
+	if (wrong) {
+		LOG("the access point's proof does not fit: wrong password?");
+		return kWiFiErrAuth;
+	}
+	LOG("authentication timed out (SAE, %d commits, %d confirms sent)", commits, confirms);
+	/* silence before the password played a part is only silence; after our confirm it may mean that it was wrong */
+	return confirms ? kWiFiErrTimeout : 16;
 }
 
 int IwlBackend::sendAssoc(const WiFiJoinParams &p)
@@ -2754,7 +3314,7 @@ int IwlBackend::sendAssoc(const WiFiJoinParams &p)
 		static const uint8_t rates[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
 		memcpy(body + o, rates, sizeof rates); o += sizeof rates;
 	}
-	if (p.security == kWiFiSecWPA2PSK && !(p.flags & kJoinExternalSupplicant)) {
+	if (p.security != kWiFiSecOpen && !(p.flags & kJoinExternalSupplicant)) {
 		memcpy(body + o, wpa.ie, wpa.ie_len); o += wpa.ie_len;
 	}
 	if (p.extraIEs && p.extraIEsLen && o + p.extraIEsLen <= sizeof body) {
@@ -2831,12 +3391,42 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
+	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
+	if (state == kLinkDown)
+		anxWipe(&sae, sizeof sae);
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	txGateFor(state, openNet, keysSet);
+	if (state == kLinkDown && saeHold && saeStep != kSaeNone && !saeTold) { /* doJoin() may try again, and says it if that fails too */
+		if (!saeHeld)
+			saeReason = reason;
+		saeHeld = true;
+		return;
+	}
+	if (state == kLinkKeying || state == kLinkUp) {
+		saeTold = true;
+		saeHeld = false;
+	}
 	client->wifiLinkChanged(state, reason);
+}
+
+/* before each try: a new stay when the running one ends within it. An answer that comes in between is kept (EV_AUTH, EV_ASSOC) */
+void IwlBackend::stayOnChannel()
+{
+	if (!joinStayShort(nowMs(), sessionSince, kSessionTu * 1024 / 1000))
+		return;
+	unprotectSession();
+	IOLockLock(evLock);
+	events &= ~EV_SESSION_START;
+	IOLockUnlock(evLock);
+	sessionOn = true;
+	int r = protectSession();
+	if (r || !(waitEvents(EV_SESSION_START, kJoinAnswerMs) & EV_SESSION_START))
+		LOG("join: the stay on the channel was not renewed (%d), going on", r);
+	sessionSince = nowMs();
 }
 
 int IwlBackend::protectSession()
@@ -2846,12 +3436,76 @@ int IwlBackend::protectSession()
 	sp.id_and_color = kMacId;
 	sp.action = FW_CTXT_ACTION_ADD;
 	sp.conf_id = SESSION_PROTECT_CONF_ASSOC;
-	sp.duration_tu = 900;
+	sp.duration_tu = kSessionTu;
 	return sendCmd(WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD), 1, &sp, sizeof sp);
 }
 
+/* a leave, another join or the end of the driver came while we ask */
+bool IwlBackend::joinCancelled()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN || req == REQ_DISCONNECT;
+	IOLockUnlock(evLock);
+	return r || !up;
+}
+
+/*
+ * A join. On a network that offers WPA2 beside WPA3 (same password) WPA3 is tried first, twice; when it fails for another
+ * reason than the password, or has done so lately (sae_fails.h), the join goes on with WPA2: a router whose WPA3 does not work
+ * with us must not cost the network. That is no less than such a network gave before we could do WPA3, but somebody who
+ * disturbs the exchange can bring it about. A network with WPA3 alone is never joined in another way.
+ */
 int IwlBackend::doJoin(const WiFiJoinParams &p)
 {
+	if (p.security != kWiFiSecWPA3SAE)
+		return joinOnce(p, false);
+	const uint64_t t0 = nowMs();
+	int r = 0, first = 0;
+	const SaeFails before = saeFails;
+	bool psk = saeFails.tired(p.ssid, p.ssidLen, t0);
+	saeHeld = saeTold = false;
+	for (int attempt = 0;; attempt++) {
+		saeHold = true;
+		if (!psk)
+			saeStep = kSaeNone;
+		pskToo = false;
+		r = joinOnce(p, psk);
+		saeHold = false;
+		if (!r) {
+			if (!psk && saeStep == kSaeDone)
+				saeFails.good();
+			return r;
+		}
+		if (!first || saeTold)
+			first = r;
+		if (psk && attempt && !authAnswered)
+			saeFails = before;              /* silent to WPA2 as well: it is gone or starting anew, not bad at WPA3 */
+		if (psk || saeStep == kSaeNone || r == kWiFiErrNotUp || joinCancelled() || fwDead)
+			break;                          /* WPA3 had no part in it */
+		const bool password = saeStep == kSaeTried && r == kWiFiErrAuth;
+		saeFails.failed(p.ssid, p.ssidLen, nowMs(), password ? 2 : saeStep == kSaeDone ? SaeFails::kEnough : 3);
+		const bool tired = saeFails.tired(p.ssid, p.ssidLen, nowMs());
+		/* macOS allows a join 15 s; what comes too late here is made good by the next request */
+		if ((password && !tired) || !pskToo || saeTold || nowMs() - t0 > kSaeLastMs)
+			break;
+		psk = tired || attempt || nowMs() - t0 > kSaeTwiceMs;
+		for (auto &s : bss)                     /* silence made it forgotten; its beacon was heard a moment ago: no new search */
+			if (s.r.ssidLen == p.ssidLen && !memcmp(s.r.bssid, cur.r.bssid, 6)) {
+				s.valid = true;
+				s.seenAt = nowMs();
+			}
+		LOG("WPA3 failed (%d) on a network that offers WPA2 as well: again with %s", r, psk ? "WPA2" : "WPA3");
+	}
+	if (saeHeld) {
+		saeHeld = false;
+		client->wifiLinkChanged(kLinkDown, saeReason);
+	}
+	return first;
+}
+
+int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
+{
+	authAnswered = false;
 	if (linkState != kLinkDown)
 		doDisconnect(3 /* leaving */, true);
 	const Bss *b = findBss(p);
@@ -2869,17 +3523,54 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
-	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
+	bool wpa3 = p.security == kWiFiSecWPA3SAE;
+	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK && !(wpa3 && saeCan && !p.hasPMK && !(p.flags & kJoinExternalSupplicant)))
 		return kWiFiErrUnsupported;
+	int protect = 0, h2e = 0, must = 0;
+	if (p.security != kWiFiSecOpen) {
+		const uint8_t *rsn = nullptr;
+		uint32_t n = b->r.iesLen;
+		for (uint32_t i = 0; !rsn && i + 2 <= n && i + 2 + b->ies[i + 1] <= n; i += 2 + b->ies[i + 1])
+			if (b->ies[i] == 48)
+				rsn = b->ies + i;
+		const size_t rsnLen = rsn ? 2u + rsn[1] : 0;
+		if (wpa3) {
+			const size_t pw = strnlen(p.passphrase, sizeof p.passphrase);
+			pskToo = anx_sae_offered(rsn, rsnLen, &must) && anx_rsn_offers_psk(rsn, rsnLen) && pw >= 8 && pw <= 63;
+			/* WPA3 without protected management frames is none: such a router can only be joined with WPA2 */
+			if (pskToo && (psk || anx_pmf_negotiate(rsn, rsnLen, pmfCan, 1) < 0)) {
+				LOG("join: this network's WPA2 is taken, not its WPA3 (%s)", psk ? "that failed before" : "without protected management frames");
+				wpa3 = false;
+			}
+		}
+		/* the front end's own supplicant would have to know the management key */
+		protect = anx_pmf_negotiate(rsn, rsnLen, pmfCan && !(p.flags & kJoinExternalSupplicant), wpa3);
+		if (protect > 0 && !wpa3 && !pmfWide && !anx_pmf_required(rsn, rsnLen))
+			protect = 0;
+		if (protect < 0) {
+			LOG("join: the network requires protected management frames, which %s: refused", pmfCan ? "we cannot agree on" : "are switched off here");
+			return kWiFiErrUnsupported;
+		}
+		if (wpa3) {
+			if (!anx_sae_offered(rsn, rsnLen, &must)) {
+				LOG("join: the access point does not offer WPA3: refused");
+				return kWiFiErrUnsupported;
+			}
+			int only;
+			h2e = anx_sae_offers_h2e(b->ies, n, &only) || only;
+		}
+	}
 	cur = *b;
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	openNet = p.security == kWiFiSecOpen;
+	saeLink = wpa3;
 	keysSet = false;
 	bzero(keyIn, sizeof keyIn);
 	eapolProtected = false;
 	for (auto &q : lastSeq)
 		q = 0xffff;
+	pmfStart(protect > 0);
 	anx_bss_params_parse(&bssTold, cur.ies, cur.r.iesLen, cur.r.capability, cur.r.channel);
 	IOLockLock(evLock);
 	bssNow = bssTold;
@@ -2891,21 +3582,33 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	anx_ccmp_replay_reset(&rxPtk, 0);
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
+	anx_replay_row_anew(&row);
 	IOSimpleLockUnlock(pnLock);
-	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
+	if (p.security != kWiFiSecOpen && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
-		if (p.hasPMK) {
+		if (wpa3) {
+			/* now, not when the access point waits: it takes a few milliseconds */
+			if (anx_sae_start(&sae, h2e, mac, cur.r.bssid, cur.r.ssid, cur.r.ssidLen, p.passphrase, strnlen(p.passphrase, sizeof p.passphrase))) {
+				LOG("join: no usable password");
+				return kWiFiErrInval;
+			}
+		} else if (p.hasPMK) {
 			memcpy(wpa.pmk, p.pmk, 32);
 		} else if (anx_wpa_pmk_from_passphrase(wpa.pmk, p.passphrase, p.ssid, p.ssidLen)) {
 			LOG("join: the passphrase must be 8 to 63 characters");
 			return kWiFiErrInval;
 		}
 		read_random(wpa.snonce, sizeof wpa.snonce);
-		anx_wpa_default_ie(&wpa);
+		if (wpa3)
+			anx_wpa_sae_ie(&wpa, must, h2e);
+		else if (protect > 0)
+			anx_wpa_pmf_ie(&wpa);
+		else
+			anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
 	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
-	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	    p.security == kWiFiSecOpen ? "open" : wpa3 ? (h2e ? "WPA3, hash-to-element" : "WPA3, hunting and pecking") : protect > 0 ? "WPA2-PSK, protected management frames" : "WPA2-PSK");
 	setLink(kLinkAssociating, 0);
 
 	int r;
@@ -2916,21 +3619,47 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	/* stay on the channel for the exchange (iwl_mvm_protect_assoc / session protection) */
 	IOLockLock(evLock);
-	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
+	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS);
 	assocDone = false;
-	answerWanted = 0xb0;
+	answerWanted = wpa3 ? 0 : 0xb0;
+	saeWanted = wpa3;
+	saeGot = 0;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
 	sessionOn = true;
 	if ((r = protectSession()) ||
 	    !(waitEvents(EV_SESSION_START, 1000) & EV_SESSION_START))
 		LOG("join: no session protection start (%d), going on", r);
+	sessionSince = nowMs();
 
-	/* authentication: open system */
 	bool ok = false;
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	if (wpa3) {
+		saeStep = kSaeTried;
+		r = saeAuth();
+		if (!r)
+			saeStep = kSaeDone;
+		IOLockLock(evLock);
+		saeWanted = false;
+		IOLockUnlock(evLock);
+		anxWipe(&sae, sizeof sae);
+		if (r && joinCancelled()) {
+			LOG("join: called off");
+			doDisconnect(1, false);
+			return up ? kWiFiErrTimeout : kWiFiErrNotUp;
+		}
+		if (r) {
+			if (r == kWiFiErrTimeout || r == 16)
+				forgetBss(cur.r.bssid);
+			doDisconnect(r > 0 ? (uint16_t)r : 1, false);   /* this one the front end hears, not what we return */
+			return r;
+		}
+		ok = true;
+	}
+	/* authentication: open system */
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		stayOnChannel();
 		sendAuth();
-		if (waitEvents(EV_AUTH, 300) & EV_AUTH) {
+		if (waitEvents(EV_AUTH, kJoinAnswerMs) & EV_AUTH) {
 			IOLockLock(evLock);
 			uint16_t alg = mgmtLen >= 30 ? le16(mgmtFrame + 24) : 0xffff;
 			uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
@@ -2945,6 +3674,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 			}
 		}
 	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
+	}
 	if (!ok) {
 		LOG("authentication timed out");
 		forgetBss(cur.r.bssid);
@@ -2952,17 +3686,40 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		return kWiFiErrTimeout;
 	}
 	LOG("authenticated");
+	authAnswered = true;
 	ok = false;
 	IOLockLock(evLock);
 	answerWanted = 0x10;
 	IOLockUnlock(evLock);
-	for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+	int comebacks = 0;
+	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
+		stayOnChannel();
 		sendAssoc(p);
-		if (waitEvents(EV_ASSOC, 300) & EV_ASSOC) {
+		if (waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC) {
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
+			uint32_t later = st == 30 && mgmtLen > 30 ? anx_pmf_comeback_ms(mgmtFrame + 30, mgmtLen - 30) : 0;
 			IOLockUnlock(evLock);
+			if (later && protect > 0 && comebacks < 2) {
+				/* it still has us from before (we slept, or went without a word) and asks that station first
+				 * whether it lives; when no answer comes it takes us */
+				if (later > 2000)
+					later = 2000;
+				LOG("the access point still holds our last association: again in %u ms", later);
+				comebacks++;
+				attempt = -1;
+				if ((waitEvents(EV_QUIT, later) & EV_QUIT) || !up) {
+					doDisconnect(3, false);
+					return kWiFiErrNotUp;
+				}
+				IOLockLock(evLock);
+				events &= ~EV_ASSOC;
+				answerWanted = 0x10;
+				IOLockUnlock(evLock);
+				protectAgain();
+				continue;
+			}
 			if (st != 0) {
 				LOG("association refused (status %u)", st);
 				doDisconnect(1, false);
@@ -2970,6 +3727,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 			}
 			ok = true;
 		}
+	}
+	if (!ok && joinCancelled()) {
+		LOG("join: called off");
+		doDisconnect(1, false);
+		return kWiFiErrTimeout;
 	}
 	if (!ok) {
 		LOG("association timed out");
@@ -3023,6 +3785,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	uint64_t deadline = nowMs() + 5000;
 	while (nowMs() < deadline && !wpa.done) {
 		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_QUIT, 500);
+		if (!up) {                              /* powerOff() waits, and not for ever */
+			doDisconnect(3 /* leaving */, true);
+			return kWiFiErrNotUp;
+		}
 		if (got & (EV_DEAUTH | EV_QUIT)) {
 			doDisconnect(deauthReason, false);
 			return kWiFiErrAuth;
@@ -3052,7 +3818,12 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {
 			IOSleep(5);   /* let message 4 leave unencrypted before the key is in place */
 			installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
+			IOLockLock(evLock);
+			anx_pmf_keyed(&pmf);
+			IOLockUnlock(evLock);
 		}
+		if (ev & ANX_WPA_EV_INSTALL_IGTK)
+			installIgtk();
 		if (ev & ANX_WPA_EV_INSTALL_GTK)
 			installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
 	}
@@ -3063,7 +3834,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	keysSet = true;
 	setLink(kLinkUp, 0);
-	LOG("link up (WPA2-PSK, CCMP keys in the firmware)");
+	LOG("link up (%s, CCMP keys in the firmware%s)", wpa3 ? "WPA3" : "WPA2-PSK", pmfOn() ? ", protected management frames" : "");
 	return kWiFiOK;
 }
 
@@ -3096,15 +3867,21 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 	answerWanted = 0;
 	IOLockUnlock(evLock);
 	if (sendDeauth && dataQueue >= 0 && linkState != kLinkDown) {
+		const bool sealed = pmfOn();            /* in clear the access point would not believe it either */
 		uint8_t hdr[24] = {}, body[2];
-		wle16(hdr, 0x00c0);
+		wle16(hdr, sealed ? 0x40c0 : 0x00c0);
 		wle16(hdr + 2, 0);
 		memcpy(hdr + 4, cur.r.bssid, 6);
 		memcpy(hdr + 10, mac, 6);
 		memcpy(hdr + 16, cur.r.bssid, 6);
 		wle16(body, reason);
-		sendFrame(hdr, 24, body, 2, false, true);
-		IOSleep(10);
+		if (sealed)
+			closeTx(true);                  /* it goes behind what waits, and it needs the key that goes next */
+		sendFrame(hdr, 24, body, 2, sealed, true);
+		if (sealed)
+			txDrained(200);
+		else
+			IOSleep(10);
 	}
 	LOG("leaving: %u interrupts so far (%u receive passes only the poll found)", irqCount, pollFound);
 	IOLockLock(evLock);
@@ -3123,6 +3900,7 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 		macContext(FW_CTXT_ACTION_MODIFY, false);       /* iwx_run_stop: the firmware stops following the AP */
 	unprotectSession();
 	removeContexts();
+	pmfStart(false);
 	keysSet = false;
 	tlcSet = false;
 	setLink(kLinkDown, reason);
@@ -3236,7 +4014,7 @@ void IwlBackend::removePairwiseKey()
 	k.action = FW_CTXT_ACTION_REMOVE;
 	k.u.remove.sta_mask = 1u << kStaId;
 	k.u.remove.key_id = 0;
-	k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP;
+	k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | (pmf.on ? IWL_SEC_KEY_FLAG_MFP : 0);
 	sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 }
 
@@ -3340,6 +4118,8 @@ void IwlBackend::groupRekey()
 		int r = installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
 		LOG("group key %d from the AP (%s)", wpa.gtk_idx, r ? "not installed" : "installed");
 	}
+	if (ev & ANX_WPA_EV_INSTALL_IGTK)
+		installIgtk();
 }
 
 /* the firmware's own account of an assert, before the device is reset (fw/dump.c iwl_fwrt_dump_lmac_error_log
@@ -3372,8 +4152,7 @@ void IwlBackend::dumpFwError()
 void IwlBackend::ctlMain(void *arg, wait_result_t)
 {
 	((IwlBackend *)arg)->ctlLoop();
-	((IwlBackend *)arg)->ctlThread = nullptr;
-	thread_terminate(current_thread());
+	anaThreadOver(&((IwlBackend *)arg)->ctlRunning);
 }
 
 /* the TX watchdog (iwx_watchdog): frames wait and the firmware answers none */
@@ -3390,19 +4169,23 @@ void IwlBackend::periodic()
 
 void IwlBackend::ctlLoop()
 {
+	uint64_t heard = 0, still = 0;  /* the last beacon seen here, and how long the machine has stood still since */
 	while (!quitting) {
 		uint32_t wait = tickMs;
 		uint64_t sw = csaAt, now = nowMs();
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
-		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
+		if (pmf.query && wait > 50)
+			wait = 50;
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
+		    EV_CT_KILL | EV_COUNTRY | EV_WOKE | EV_SA_REPLY | EV_SA_ASK, wait);
+		const uint64_t took = nowMs() - now;
 		if (quitting || (got & EV_QUIT))
 			break;
 		if (got & EV_WOKE) {
 			if (!up && !blocked) {
 				LOG("the machine is awake again: the card starts anew");
-				client->wifiFatalError(kWiFiErrIO);
+				client->wifiFatalError(kWiFiErrSlept);
 			}
 			continue;
 		}
@@ -3429,6 +4212,14 @@ void IwlBackend::ctlLoop()
 			if (!up)
 				continue;
 		}
+		/* "off" may have been one wrong read, or the switch moved while the card could not say so: no interrupt comes then,
+		 * and the radio stayed off until the user switched Wi-Fi off and on */
+		if (blocked == kRadioSwitchedOff && !up && !asleep && nowMs() >= switchAt) {
+			switchAt = nowMs() + kSwitchLookMs;
+			if (!radioOff())
+				radioSwitch();
+			continue;
+		}
 		if (blocked == kRadioTooHot && nowMs() >= coolAt) {
 			blocked = 0;
 			LOG("cooled down: the radio may be used again");
@@ -3445,8 +4236,13 @@ void IwlBackend::ctlLoop()
 		if ((got & EV_DEAUTH) && linkState != kLinkDown) {
 			doDisconnect(deauthReason, false);
 		}
+		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
+			LOG("every frame from the access point counts as sent before: the link is made anew");
+			doDisconnect(1 /* unspecified */, true);
+		}
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			groupRekey();
+		pmfWork();
 		if (got & EV_BSS_CHANGED)
 			followBeacon();
 		if (csaAt && nowMs() >= csaAt)
@@ -3471,8 +4267,17 @@ void IwlBackend::ctlLoop()
 		}
 		/* no beacon from our AP for a while (the AP is gone or out of range): drop the link so the front end
 		 * rejoins (or the IO80211 side roams) instead of sending into the void */
-		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
+		if (heard != lastBeaconMs) {
+			heard = lastBeaconMs;
+			still = 0;
+		}
+		/* a wait that took much longer than asked for: the whole machine stood still (a paused VM, a firmware that kept the
+		 * processors). Beacons of that time may still lie in the ring, so it is not the access point's silence */
+		if (took > wait + 500)
+			still += took - wait;
+		const uint64_t silent = nowMs() - heard;        /* (read after heard: a beacon may come at any time) */
+		if (linkState == kLinkUp && heard && silent > kBeaconLossMs + still) {
+			LOG("no beacon from the access point for %llu ms: link lost", silent);
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
@@ -3484,6 +4289,7 @@ void IwlBackend::ctlLoop()
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
 		WiFiJoinParams jp = joinReq;
+		dropSecret();
 		uint8_t jpIEs[sizeof joinIEs];
 		if (jp.extraIEs) {
 			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
@@ -3501,6 +4307,8 @@ void IwlBackend::ctlLoop()
 				setLink(kLinkDown, e);
 			else if (e)
 				client->wifiLinkChanged(kLinkDown, e);
+			if (e)
+				anxWipe(&wpa, sizeof wpa);
 			break;
 		}
 		case REQ_DISCONNECT:
@@ -3509,6 +4317,7 @@ void IwlBackend::ctlLoop()
 		default:
 			break;
 		}
+		anxWipe(&jp, sizeof jp);
 		ctlBusy = false;
 	}
 }
@@ -3522,11 +4331,13 @@ void IwlBackend::dropDevice(int reason)
 	if (linkState != kLinkDown)
 		setLink(kLinkDown, reason);
 	transStop();
+	pmfStart(false);
 	staAdded = macAdded = phyAdded = bound = keysSet = macAssoc = sessionOn = false;
 	tlcSet = false;
 	scanning = false;
 	IOLockLock(evLock);
 	req = REQ_NONE;                         /* a request nobody took would keep the next ones out (Busy) */
+	dropSecret();
 	IOLockUnlock(evLock);
 }
 
@@ -3655,6 +4466,7 @@ void IwlBackend::getLinkInfo(WiFiLinkInfo *i) const
 	i->band = cur.r.band;
 	i->rssi = cur.r.rssi;
 	i->aid = aid;
+	i->security = openNet ? kWiFiSecOpen : saeLink ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK;
 	i->txRateKbps = i->rxRateKbps = cur.r.channel <= 14 ? 1000 : 6000;
 }
 
@@ -3682,6 +4494,14 @@ anxwifi::WiFiBackend *anxwifi_intel_create(IOService *owner, void *pciv, anxwifi
 		/* other transport generations have their own backends; none is wired here */
 		IOLog("AnathemaWiFi: 8086:%04x needs the gen%u transport, not in this backend\n", id, d->gen);
 		return nullptr;
+	}
+	if (d->flags & IWL_DEV_BZ) {
+		/* host tests only so far: without the argument the card is left alone, not even its registers are read */
+		uint32_t on = 0;
+		if (!PE_parse_boot_argn("anxwifi7", &on, sizeof on) || !on) {
+			IOLog("AnathemaWiFi: 8086:%04x is a Wi-Fi 7 card, untested so far: boot with anxwifi7=1 to try it\n", id);
+			return nullptr;
+		}
 	}
 	IwlBackend *b = d->gen == IWL_GEN1 ? new IwlGen1Backend(owner, pci, client, d) :
 	    new IwlBackend(owner, pci, client, d);

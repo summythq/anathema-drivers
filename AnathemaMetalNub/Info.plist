@@ -11,9 +11,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.0.1</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaMetalNub</key>
@@ -39,6 +39,9 @@
 		<key>com.apple.kpi.mach</key>
 		<string>9.0</string>
 	</dict>
+	<!-- an unload by hand is refused before anything is torn down: WindowServer, framebuffers and timers use this kext -->
+	<key>OSBundleAllowUserTerminate</key>
+	<false/>
 	<key>OSBundleRequired</key>
 	<string>Root</string>
 </dict>

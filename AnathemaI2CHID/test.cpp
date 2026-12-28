@@ -13,16 +13,24 @@ struct Fake {
     std::deque<uint8_t> rx;
     uint8_t next = 0;
     int nak = 0;
+    bool stuck = false;             // a device holds the clock line: nothing moves, and it can't be switched off
+    uint32_t crawl = 0, from = 0;   // a device that holds the clock line for so many us at every byte
+    uint32_t spun = 0, slept = 0;   // what the driver waited, in us
 };
 static uint32_t rd(void *c, uint32_t r) {
     Fake *f = (Fake *)c;
     switch (r) {
     case DW_COMP_TYPE: return DW_MAGIC;
     case DW_COMP_PARAM: return 7u << 16 | 7u << 8;          // 8 deep fifos
-    case DW_ENABLE_STATUS: return f->reg[DW_ENABLE / 4];
-    case DW_RXFLR: return (uint32_t)f->rx.size();
-    case DW_TXFLR: case DW_STATUS: return 0;
-    case DW_DATA_CMD: { assert(!f->rx.empty()); uint8_t v = f->rx.front(); f->rx.pop_front(); return v; }
+    case DW_ENABLE_STATUS: return f->stuck && !f->commands.empty() ? 1 : f->reg[DW_ENABLE / 4];
+    case DW_RXFLR: {
+        const uint32_t us = f->spun + f->slept;
+        if (f->rx.empty()) f->from = us;
+        return f->crawl ? !f->rx.empty() && us - f->from >= f->crawl : (uint32_t)f->rx.size();
+    }
+    case DW_TXFLR: return f->stuck ? (uint32_t)f->commands.size() : 0;
+    case DW_STATUS: return f->stuck && !f->commands.empty();
+    case DW_DATA_CMD: { assert(!f->rx.empty()); uint8_t v = f->rx.front(); f->rx.pop_front(); f->from = f->spun + f->slept; return v; }
     case DW_TX_ABRT_SOURCE: return (uint32_t)f->nak;
     default: return f->reg[r / 4];
     }
@@ -31,9 +39,59 @@ static void wr(void *c, uint32_t r, uint32_t v) {
     Fake *f = (Fake *)c;
     if (r != DW_DATA_CMD) { f->reg[r / 4] = v; return; }
     f->commands.push_back(v);
-    if (v & DW_CMD_READ) { assert(f->rx.size() < 8); f->rx.push_back(f->next++); }
+    if (v & DW_CMD_READ && !f->stuck) { assert(f->rx.size() < 8); f->rx.push_back(f->next++); }
 }
-static void dl(void *, uint32_t) {}
+static void dl(void *c, uint32_t us) { (us < DW_NAP_US ? ((Fake *)c)->spun : ((Fake *)c)->slept) += us; }
+
+/* a bus that runs out of time, a pad that refuses and one that answers nonsense: how long the driver keeps a processor
+ * busy, how often it asks, how much it says */
+static void checkPause() {
+    Fake f;
+    DWBus b = {rd, wr, dl, &f};
+    const uint8_t w[2] = {3, 0};
+    uint8_t r[30];
+    f.stuck = true;
+    assert(dw_init(&b, 0x15) && !dw_transfer(&b, w, 2, r, 30) && b.stuck);
+    assert(f.spun <= 2000 && f.spun + f.slept >= DW_TRANSFER_LIMIT_US && f.spun + f.slept <= DW_TRANSFER_LIMIT_US + 1000);
+    f.spun = f.slept = 0;
+    assert(!dw_init(&b, 0x15) && b.stuck && f.spun <= 2000 && f.slept >= 10000);     // still held: not even switched off
+    f.spun = f.slept = 0; f.stuck = false; f.commands.clear();
+    assert(dw_init(&b, 0x15) && dw_transfer(&b, w, 2, r, 30) && !b.stuck && !f.spun && !f.slept);
+    f.crawl = 20000; f.spun = f.slept = 0; f.commands.clear();                      // each byte in time, all of them 0.6 s
+    assert(!dw_transfer(&b, w, 2, r, 30) && b.stuck && f.spun + f.slept < 2 * DW_TRANSFER_LIMIT_US);
+    f.crawl = 0; f.rx.clear();
+    assert(dw_init(&b, 0x15) && dw_transfer(&b, w, 2, r, 30) && !b.stuck);
+    f.nak = 1;
+    assert(!dw_transfer(&b, w, 2, r, 30) && !b.stuck);                              // a refusal is no time-out
+
+    struct { BusAnswer answer; uint32_t cost, most, reads; int setUps; } bus[] = {
+        {kBusStuck, 100, kPauseStuckMs, 36, 0}, {kBusRefuses, 1, kPauseMs, 930, 0}, {kBusNonsense, 1, kPauseMs, 930, 15}};
+    for (auto &k : bus) {
+        BusPause p = {};
+        int said = 0, setUps = 0;
+        uint32_t reads = 0, last = 0;
+        for (uint32_t ms = 0; ms < 60000; reads++) {                                // a minute of it
+            int what = pause_read(&p, k.answer);
+            said += what & kPauseSay; setUps += !!(what & kPauseSetUp);
+            assert(p.ms >= last && p.ms <= k.most && (reads >= 2 || !p.ms));        // the first tries come at the usual pace
+            last = p.ms;
+            ms += k.cost + (p.ms > 8 ? p.ms : 8);
+        }
+        assert(said == 1 && reads <= k.reads && p.ms == k.most && setUps == k.setUps && p.failed == reads);
+        assert(pause_read(&p, kBusAnswers) == (kPauseSay | (k.answer == kBusRefuses ? 0 : kPauseSetUp)));
+        assert(!p.ms && !p.run && !pause_read(&p, kBusAnswers));                    // the usual pace at once
+        // it goes and comes for ever: a line for each of the first four, then the counts alone
+        for (int i = 0; i < 1000; i++) {
+            for (int n = 0; n < 4; n++) said += pause_read(&p, k.answer) & kPauseSay;
+            said += pause_read(&p, kBusAnswers) & kPauseSay;
+        }
+        assert(said == 1 + 3 * 2 && p.silences == 1001);
+    }
+    // a dozing pad refuses once and wakes up: nothing to say, nothing slower
+    BusPause p = {};
+    for (int i = 0; i < 1000; i++) { assert(!pause_read(&p, kBusRefuses) && !p.ms && !pause_read(&p, kBusAnswers)); }
+    assert(!p.silences && p.failed == 1000);
+}
 
 /* a PCI function's configuration space: in D3 at first, and with its header lost on the way out if `forgets` */
 struct FakePCI { uint32_t cfg[64] = {}; bool forgets = false; int writes = 0; };
@@ -158,6 +216,17 @@ static void checkRest() {
     fast.repeats = true;
     fast.run(60000);
     assert(fast.passed <= fast.made + kRepeatDoubt);
+    // the same beside an interrupt that works: nothing moves, and the interrupt keeps its good name
+    Pad late;
+    late.stroke();
+    late.run(3000);
+    assert(late.r.honest && late.w.proven);
+    late.repeats = true;
+    late.report(0, 5, 60000);
+    assert(late.passed == late.made && !late.gaveUp);
+    late.repeats = false;
+    late.stroke();
+    assert(late.passed == late.made);
     // a senseless length is no "nothing to report"
     InputRepeat r = {};
     const uint8_t report[4] = {2, 0, 3, 0};
@@ -166,9 +235,28 @@ static void checkRest() {
     assert(!input_read(&r, nullptr, report, 4, kInputClock, 8000) && r.dropped == 1);
 }
 
+// a pad with room for 32 reports, read by the clock alone for a minute: every tick comes late by so much
+static unsigned lostByClock(unsigned every_ms, unsigned late_ms) {
+    unsigned waiting = 0, lost = 0, look = 0;
+    for (unsigned ms = 0; ms < 60000; ms++) {
+        if (ms % every_ms == 0) { if (waiting == 32) lost++; else waiting++; }
+        if (ms < look) continue;
+        int reads = 0;
+        bool data;
+        do {
+            data = waiting;
+            waiting -= data;
+        } while (poll_on(data, ++reads));
+        look = ms + kPollMs + late_ms;
+    }
+    return lost;
+}
+
 int main() {
     checkWake();
+    assert(!lostByClock(7, 0) && !lostByClock(10, 3) && !lostByClock(7, 40));
     checkRest();
+    checkPause();
     Fake f;
     DWBus b = {rd, wr, dl, &f};
     assert(dw_init(&b, 0x2c) && f.reg[DW_TAR / 4] == 0x2c && f.reg[DW_ENABLE / 4] == 1 && f.reg[DW_FS_HCNT / 4]);
@@ -271,5 +359,34 @@ int main() {
     // without a mouse collection the descriptor stays as it is
     uint8_t only[] = {0x05,0x0d,0x09,0x05,0xa1,0x01,0xc0};
     assert(hid_mouse_only(only, sizeof(only)) == sizeof(only));
+    // the mice of a descriptor: a digitizer is none, a report counts once, one without an id is 0
+    uint8_t ids[4] = {9, 9, 9, 9};
+    assert(hid_mice(only, sizeof(only), ids, 4) == 0);
+    const uint8_t noId[] = {0x05,1,0x09,2,0xa1,1,0x75,8,0x81,6,0xc0}, tablet[] = {0x05,1,0x09,2,0xa1,1,0x85,3,0x75,1,0x81,2,0x75,16,0x81,2,0x75,8,0x81,6,0xc0};
+    assert(hid_mice(noId, sizeof(noId), ids, 4) == 1 && ids[0] == 0);
+    assert(hid_mice(tablet, sizeof(tablet), ids, 4) == 0);      // buttons, a place, a wheel
+    const uint8_t two[] = {0x05,0x0d,0x09,0x05,0xa1,1,0x85,4,0x81,2,0xc0, 0x05,1,0x09,2,0xa1,1,0x85,2,0x09,1,0xa1,0,0x81,2,0x81,6,0xc0,0xc0,
+                           0x05,1,0x09,6,0xa1,1,0x85,5,0x81,2,0xc0, 0x05,1,0x09,2,0xa1,1,0x85,7,0xb1,2,0x81,6,0xc0};
+    assert(hid_mice(two, sizeof(two), ids, 4) == 2 && ids[0] == 2 && ids[1] == 7);
+    assert(hid_mice(two, sizeof(two), ids, 1) == 1);
+    for (size_t n = 0; n < sizeof(two); n++) hid_mice(std::vector<uint8_t>(two, two + n).data(), n, ids, 4);
+    // another try for an interrupt: the pauses, and what counts as working
+    InputRetry retry = {};
+    for (uint32_t ms = 30000; ms <= 960000; ms *= 2) assert(retry_lost(&retry, 0) == ms);
+    assert(!retry_lost(&retry, 0) && !retry_lost(&retry, kRetryLong - 1) && retry_lost(&retry, kRetryLong) == 30000);
+    auto run = [&](int good, int late) {        // of every good + late reports; what it says, and after how many
+        retry_start(&retry);
+        for (int i = 0;; i++) {
+            const RetrySays s = retry_look(&retry, i % (good + late) < good ? kInputInterrupt : kInputClock, true);
+            retry_look(&retry, kInputClock, false);
+            if (s != kRetryGoesOn) return s == kRetryWorks ? i + 1 : -(i + 1);
+        }
+    };
+    assert(run(1, 0) == 64 && run(1, 1) == 64 && run(1, 3) == -64 && run(0, 1) == -16);
+    retry_start(&retry);
+    for (int i = 1; i < 200; i++) assert(retry_look(&retry, kInputInterrupt, false) == kRetryGoesOn);
+    assert(retry_look(&retry, kInputInterrupt, false) == kRetryFails);
+    retry_start(&retry);
+    for (int i = 1; i < 390; i++) assert(retry_look(&retry, kInputInterrupt, i == 195) == kRetryGoesOn);
     puts("i2chid: ok");
 }
