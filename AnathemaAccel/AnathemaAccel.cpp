@@ -32,10 +32,12 @@ bool AnathemaAccel::start(IOService *provider)
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
 #include "AGDC.h"
 #include "AnaScanout.h"
+#include "metal_policy.h"
 #include <IOKit/graphics/IOFramebuffer.h>
 // AnathemaGA.cpp
 bool anathemaDisplayPipesOn(IOService *pci);
 bool anathemaNouveauCard(IOService *pci, uint32_t waitMs);
+bool anathemaOwnScreen(IOService *pci, uint32_t waitMs);
 bool anathemaScanoutTiming(IOService *fb, AnaScanoutTiming *t);
 
 class AnathemaAGDC : public AppleGraphicsDeviceControl {
@@ -56,6 +58,15 @@ bool AnathemaAGDC::start(IOService *provider)
 	if (pci && pci->configRead16(kIOPCIConfigVendorID) == 0x10de && !anathemaNouveauCard(provider, 60000)) {
 		IOLog("anathema-agdc: NVIDIA card on %s is not AnathemaNouveau's: no AGDC from us\n", provider->getName());
 		return false;
+	}
+	// Intel (the personality matches AnathemaGen9's mark only): as its accelerator, only with AnathemaFB on the screen
+	if (pci && pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {
+		uint32_t off = 0;
+		const bool given = PE_parse_boot_argn("anametal", &off, sizeof off);
+		if (!anaGen9Takes(true, anathemaOwnScreen(provider, 3000), given, off)) {
+			IOLog("anathema-agdc: Intel device on %s: no screen of AnathemaFB's or anametal=0: no AGDC from us\n", provider->getName());
+			return false;
+		}
 	}
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
