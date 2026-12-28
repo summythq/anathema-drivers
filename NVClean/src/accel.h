@@ -64,6 +64,8 @@ int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size);
 int nvc_accel_mapped(nvc_accel_conn *c, uint64_t va, uint64_t size);    /* 1: one mapping of c covers the range */
 /* memory that another connection has mapped at [va, va + size), as a memory object of c: *off is where va lies in it */
 int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *off);
+/* 1: the card stopped answering and may still reach the memory: its pages must never go back to the system */
+int nvc_accel_bo_keep(nvc_accel_bo *bo);
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *bo);   /* after every binding of it is gone */
 
 /* GPU VA: map a BO range at a fixed address of the connection's VA space, unmap, sparse ranges. */

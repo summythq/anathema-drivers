@@ -241,6 +241,8 @@ static bool boMapped(Bo *b) { return b->buf && b->buf->getRetainCount() > b->ref
 // they also stay in the account: else "allocate, map, close" would get round every limit.
 static void boFree(nvc_accel_conn *conn, Bo *b)
 {
+    // a backend whose chip no longer answers may not know that it has let go: one reference more keeps the pages wired and in the account for good
+    if (b->buf && nvc_accel_bo_keep(b->nv)) b->buf->retain();
     nvc_accel_bo_free(conn, b->nv);
     b->nv = nullptr;
     if (!boMapped(b)) { boGone(b); return; }

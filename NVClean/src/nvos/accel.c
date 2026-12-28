@@ -729,6 +729,9 @@ int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_
     return AGPU_EINVAL;
 }
 
+/* nothing is kept for an NVIDIA card, as before */
+int nvc_accel_bo_keep(nvc_accel_bo *b) { (void)b; return 0; }
+
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *b)
 {
     if (!b) return;
