@@ -509,7 +509,9 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
 {
     switch (p) {
     case AGPU_PARAM_ABI_VERSION: *v = AGPU_ABI_VERSION; return kIOReturnSuccess;
-    case AGPU_PARAM_DRIVER: *v = AGPU_DRIVER_NVCLEAN; return kIOReturnSuccess;
+    case AGPU_PARAM_DRIVER:     // a backend that is not NVIDIA's says which it is; one that says nothing is NVClean's
+        if (nvc_accel_getparam(conn, p, v)) *v = AGPU_DRIVER_NVCLEAN;
+        return kIOReturnSuccess;
     case AGPU_PARAM_EXEC_PUSH_MAX: *v = kPushMax; return kIOReturnSuccess;
     case AGPU_PARAM_SYNC_MAX: *v = kSyncMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_OPS_MAX: *v = kBindOpsMax; return kIOReturnSuccess;
