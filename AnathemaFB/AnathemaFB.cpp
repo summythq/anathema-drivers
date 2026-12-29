@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // AnathemaFB: Anathema's own IOFramebuffer for real PCs, replacing IONDRVFramebuffer's firmware framebuffer.
 // QEMU's virtio-gpu: taken by default, anfb=0 turns it off. Any other display only with boot-arg `anfb` bit 0: then
 // this driver outbids IONDRV on the display's PCI device (probe_policy.h).
@@ -22,6 +23,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
 #include "probe_policy.h"
+#include "navi31.h"
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 #include "../shared/screen_rights.h"
 
@@ -153,11 +155,42 @@ OSDefineMetaClassAndStructors(AnathemaFB, IOFramebuffer)
 
 static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
 
+// Logging never decides whether the driver should try this display.
+static void logConsoleGeometry(IOPCIDevice *pci, uint16_t vendor, uint16_t device)
+{
+	const DiagGPU gpu = diagGPU(vendor, device);
+	if (gpu == DiagGPU::Other) return;
+	uint32_t navi = 0, all = 0;
+	if (!PE_parse_boot_argn("annavi31", &navi, sizeof(navi))) navi = 0;
+	if (!PE_parse_boot_argn("angpudiag", &all, sizeof(all))) all = 0;
+	if (!diagEnabled(gpu, navi, all)) return;
+	unsigned slot = diagBAR(gpu);
+	const char *name = gpu == DiagGPU::Navi31 ? "Navi31" :
+	    gpu == DiagGPU::Integrated ? "Radeon-13c0" : "RTX5070";
+	IODeviceMemory *mem = pci->getDeviceMemoryWithRegister((UInt8)(kIOPCIConfigBaseAddress0 + 4 * slot));
+	PE_Video v = {};
+	if (!mem || pci->getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) {
+		FB_LOG("%s: %04x:%04x missing BAR%u or console info", name, vendor, device, slot);
+		return;
+	}
+	const uint64_t base = (uint64_t)v.v_baseAddr & ~1ULL;
+	IOByteCount span = 0;
+	const uint64_t bar = mem->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+	const uint64_t size = mem->getLength();
+	const char *result = span < size ? "incomplete physical segment" :
+	    n31Check(bar, size, base, v.v_width, v.v_height, v.v_rowBytes, v.v_depth);
+	FB_LOG("%s: %04x:%04x %lux%lu depth %lu pitch %lu BAR%u %llu bytes: %s",
+	       name, vendor, device, (unsigned long)v.v_width, (unsigned long)v.v_height,
+	       (unsigned long)v.v_depth, (unsigned long)v.v_rowBytes, slot,
+	       (unsigned long long)size, result);
+}
+
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
 	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID), device = pci->configRead16(kIOPCIConfigDeviceID);
+	logConsoleGeometry(pci, vendor, device);
 	uint32_t flags = 0;
 	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
 	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
