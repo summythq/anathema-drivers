@@ -3,6 +3,10 @@
 27 ships no AppleHDA (not in the 25G342, 26B131 or 26C5056a KDKs), so this is our own driver for Intel High
 Definition Audio controllers (PCI class 0403). It sits on 27's x86 `IOAudioFamily`.
 
+Laptops often have the controller as class 0401, with an audio DSP next to it. Of those, only 8086:51ca (Raptor Lake) is
+matched, by its id: its clock gating is off during the reset, and the DSP is switched off, so that streams go to the codec.
+Microphones that hang on the DSP don't work that way.
+
 - `azalia/`: the codec side, from OpenBSD's `azalia(4)` (two-clause BSD, see `THIRD_PARTY.md`): the widgets, which DAC
   goes with which jack, pin set-up (direction, microphone bias, EAPD), amplifiers, quirks, unsolicited events. Kept as
   close to OpenBSD's files as a kext allows, so that its fixes can be taken over.

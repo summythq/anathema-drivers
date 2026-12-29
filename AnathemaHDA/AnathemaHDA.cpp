@@ -80,6 +80,28 @@ void AnathemaHDADevice::freeDMA(IOBufferMemoryDescriptor *&m)
 	}
 }
 
+// Intel's laptop chips have an audio DSP next to the HD Audio controller. While it is switched on, streams go through it
+// and not to the codec. Off is the reset value, but the firmware may have used it. The capability list starts at 0x14.
+void AnathemaHDADevice::dspOff()
+{
+	const UInt32 kListHead = 0x14, kDspCapability = 3, kDspControl = 4, kDspOn = 1u << 30, kDspInterrupt = 1u << 31;
+	UInt32 at = r16(kListHead);
+
+	for (int i = 0; i < 10 && at >= 0x100 && at + 8 <= map->getLength() && !(at & 3); i++) {
+		UInt32 head = r32(at);
+		if (head == 0xffffffff)
+			return;
+		if (((head >> 16) & 0xfff) == kDspCapability) {
+			UInt32 v = r32(at + kDspControl);
+			LOG("DSP control %08x", v);
+			if (v & (kDspOn | kDspInterrupt))
+				w32(at + kDspControl, v & ~(kDspOn | kDspInterrupt));
+			return;
+		}
+		at = head & 0xffff;
+	}
+}
+
 bool AnathemaHDADevice::resetController()
 {
 	w32(HDA_GCTL, r32(HDA_GCTL) & ~HDA_GCTL_CRST);
@@ -662,6 +684,16 @@ bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
 
 void AnathemaHDADevice::setUpPCI()
 {
+	// firmware that never used the device may have left it asleep
+	UInt8 pm = 0;
+	if (pci->findPCICapability(kIOPCIPowerManagementCapability, &pm) && pm) {
+		UInt16 v = pci->configRead16(pm + 4);
+		if (v & 3) {
+			LOG("waking the controller from D%d", v & 3);
+			pci->configWrite16(pm + 4, (UInt16)(v & ~(3 | kPCIPMCSPMEStatus)));
+			IOSleep(10);
+		}
+	}
 	pci->setMemoryEnable(true);
 	pci->setBusMasterEnable(true);
 	if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {
@@ -696,10 +728,20 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		return false;
 	regs = (volatile UInt8 *)map->getVirtualAddress();
 
-	if (!resetController()) {
+	// the 0401 ones of Intel's miss codecs if their clock gating is on during the reset (bit 6 of 0x48)
+	bool mobile = pci->configRead32(kIOPCIConfigVendorID) == 0x51ca8086;
+	UInt32 gating = mobile ? pci->configRead32(0x48) : 0;
+	if (mobile)
+		pci->configWrite32(0x48, gating & ~0x40u);
+	bool up = resetController();
+	if (mobile)
+		pci->configWrite32(0x48, gating);
+	if (!up) {
 		LOG("controller reset failed");
 		return false;
 	}
+	if (mobile)
+		dspOff();
 	gcap = r16(HDA_GCAP);
 	w32(HDA_INTCTL, 0);
 	if (!HDA_GCAP_OSS(gcap) || !setupRings() || !openCodec()) {

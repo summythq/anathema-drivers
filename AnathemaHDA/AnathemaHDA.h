@@ -67,6 +67,7 @@ private:
 
 	void setUpPCI();
 	bool resetController();
+	void dspOff();
 	bool setupRings();
 	bool pollRing(UInt32 *resp);
 	bool openCodec();
