@@ -2,8 +2,13 @@
 
 A display driver for NVIDIA Turing GPUs (built and meant for the GTX 1650, TU116), and
 Blackwell GB20x (RTX 50, RTX PRO Blackwell), on macOS 27.3 x86_64 under Anathema. It takes the card, starts the GSP firmware with NVIDIA's open resource manager, lights the monitor's native
-mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. WindowServer composites in software: there is
-no accelerator yet.
+mode with NVIDIA's modesetting core, and publishes an `IOFramebuffer`. Up to Anathema 0.1.5 WindowServer draws the desktop on the processor by default. With 0.2.0, as it is
+planned, the card draws it by itself on GA104, GA107 and RTX 50, and on Turing when `nvc_accel=1` is in the boot line.
+
+**The card can draw the whole desktop, through Metal and Vulkan. That is experimental.** Up to 0.1.5 it is off unless `nvc_pipe=1` and more are
+set, needs a prepared disk ([below](#a-disk-for-the-desktop-on-the-card-experimental-nvc_pipe1)), and is not in the download. The results below are from that way;
+the 0.2.0 way has run once on a real GTX 1650, on 30 December, for a few minutes: the card drew the desktop, without a fallback. That was a build of our own from the 0.2.0 branch, with the GTX 16 firmware added.
+On Turing cards it also needs code that is not in this repository yet: [pull request 474](https://github.com/summythq/anathema/pull/474).
 
 ## Authors
 
@@ -13,11 +18,25 @@ no accelerator yet.
 
 ## Status
 
-**Status: several native boots to the desktop on one GTX 1650 at 1920x1080, 144 Hz (December 2026). Both of the driver's own
-GPU tests have passed on it, one boot each: channels, copies, a compute program, a 3D clear, a full ring and recovery from a fault.
-A normal program has used it too: `agpu-smoke` passed `basics`, `limits` and `speed` through the user client (22 December, two boots) and `race` (one boot; `fault` not run), and NVK, Mesa's Vulkan driver, passed its small tests
-down to a draw. The last of these boots was of the code with `main` merged in, build `e8c5e9b21160`.** See
-[HANDOFF.md](HANDOFF.md) for what is tested, what is not, and how to continue.
+**On one GTX 1650 (TU116), native, 1920x1080 at 144 Hz, December 2026:**
+
+| What | Result | In this repository |
+|---|---|---|
+| Display, desktop drawn by the processor | works, many boots | yes |
+| Vulkan for programs (NVK, Mesa's driver) | 33 of 33 checks on each of two builds ([docs/VULKAN-TU116.md](docs/VULKAN-TU116.md)) | yes |
+| Metal for single programs | 150 of 150 checks, one boot ([docs/METAL-TU116.md](docs/METAL-TU116.md)) | yes |
+| **Desktop drawn by the card**, macOS 27.3 (26C62, a 0.1.3 test image), build `cd80567ed904` | works, several boots on 27 December: a window moved by a program at 137.8 frames a second; 459,373 short Metal jobs, none wrong. Safari, Firefox and Discord were used on it | not yet; the driver side is pull request 474 |
+
+Known on that desktop: without two fixes that are not in this repository, screenshots come out empty or are not saved. With both,
+Cmd-Shift-3 and an area capture gave complete pictures on 28 December, one boot. One of the two relaxes a security check: `tccd`, which
+decides about privacy permissions, then accepts the permissions of the Apple platform program that is responsible for the request. It is
+off unless `ansb_resp_ents=1` is in the boot line. With `serial=3` in the boot line
+a PC with a real serial port stutters; leave it out. Not tested: sleep, HDMI, more than one display, 60 Hz, games, other Turing cards.
+
+The driver's own GPU tests passed there too: channels, copies, a compute program, a 3D clear, a full ring and recovery from a fault, one boot each.
+Through the user client, `agpu-smoke` passed `basics`, `limits`, `speed` and `race`; its `fault` part has not run on this card. See
+[HANDOFF.md](HANDOFF.md) for the details and how to continue.
+
 On Blackwell only an RTX 5060 Ti in a VM has run it: GSP starts, the GPU user client's smoke test passes, and the display was lit at 2560x1440, 60 Hz over
 DisplayPort ([docs/VFIO-TESTPLAN.md](docs/VFIO-TESTPLAN.md); 19 December, and later rounds there).
 
@@ -27,7 +46,7 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 
 | Family | Cards | Firmware | Status |
 |---|---|---|---|
-| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: several boots on one GTX 1650; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38 and Vulkan through NVK, two boots; race 40/40, one boot; fault not run |
+| Turing TU10x/TU11x | GTX 16, RTX 20 (device 10de:1e00-21ff) | `gsp_tu10x`, `ucodes_tu10x`, in the kext | display: many boots on one GTX 1650; desktop drawn by the card: on the same GTX 1650, with pull request 474; channels, copies, compute, 3D clear, fault: by the driver's own tests, one boot each; GPU user client: `agpu-smoke` basics 46/46, limits 44/44, speed 38/38 and Vulkan through NVK, two boots; race 40/40, one boot; fault not run |
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
 | Ampere GA107 | RTX 3050 Ti Laptop (`10de:25a0`) | as Blackwell | in a VM (22 December 2026), a card without outputs: GPU work, Vulkan and Metal run (below); no native boot |
 | other Ampere GA10x, Ada | RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
@@ -84,7 +103,7 @@ limits, and have the faults listed below: **none of them may be handed out**). T
   - A buffer's map handle was its handle, so an unmap that came after the close took the mapping of the next buffer under that
     handle (IOKit unmaps any mapping of the memory it is given, at any address): a fault in the program, not freed memory. Found on
     the 5060 Ti by agpu-smoke --race (land5-race); map handles are now never reused.
-- A program can keep the GPU busy or hang its own channel. The picture is drawn by the CPU, so it should stay; not tried.
+- A program can keep the GPU busy or hang its own channel. With the desktop drawn by the CPU (the default) the picture should stay; not tried.
 - It cannot, by the design: name physical addresses (its channels have user privilege, so the copy engine refuses them), reach another connection's memory (each has an
   address space of its own), map video memory into the CPU, or ring the doorbell itself. Its own channel's ring and completion value are in its address space, so it can
   break its own channel and its own fences, and the fences it shared with others.
@@ -144,7 +163,8 @@ them the driver logs which file is missing and keeps the boot screen. `NVC_EMBED
 
 ### A disk for the desktop on the card (experimental, `nvc_pipe=1`)
 
-What the system drive needs besides macOS 27.3, for WindowServer to draw through Metal, Vulkan and this driver:
+It has run on a GTX 1650 with [pull request 474](https://github.com/summythq/anathema/pull/474), whose `tools/desktop` holds the installer
+for that card and the way back. What the system drive needs besides macOS 27.3, for WindowServer to draw through Metal, Vulkan and this driver:
 
 | What | Where, owner and mode |
 |---|---|
