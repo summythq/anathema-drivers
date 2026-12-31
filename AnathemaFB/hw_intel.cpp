@@ -14,7 +14,7 @@ namespace {
 
 // ---- pipes and transcoders
 enum { TRANS_EDP = 3 };
-inline uint32_t transOff(int t) { return t == TRANS_EDP ? 0xF000 : (uint32_t)t * 0x1000; }
+inline uint32_t transOff(FBHW *h, int t) { return (t == TRANS_EDP && h->kind != kFBIntelGen12) ? 0xF000 : (uint32_t)t * 0x1000; }
 inline uint32_t pipeOff(int p) { return (uint32_t)p * 0x1000; }
 
 const uint32_t HTOTAL = 0x60000, HBLANK = 0x60004, HSYNC = 0x60008;
@@ -267,6 +267,8 @@ FBKind intelKind(uint16_t did)
 	uint16_t hi = did & 0xff00;
 	if (hi == 0x0400 || hi == 0x0a00 || hi == 0x0c00 || hi == 0x0d00) return kFBIntelHSW;
 	if (hi == 0x1900 || hi == 0x5900 || hi == 0x3e00 || hi == 0x9b00 || hi == 0x8700) return kFBIntelGen9;
+	// Gen12 (Xe-LP): Tiger Lake 9a40.., Alder Lake 46xx, Raptor Lake a7xx. Rocket Lake (4c) needs more display support.
+	if (hi == 0x9a00 || hi == 0x4600 || hi == 0xa700) return kFBIntelGen12;
 	return kFBNone;
 }
 
@@ -284,27 +286,33 @@ bool intelProbe(FBHW *h)
 
 	// the first running transcoder; eDP is checked first (laptop panel)
 	static const int order[4] = {TRANS_EDP, 0, 1, 2};
+	static const int order12[4] = {0, 1, 2, 3};   // Gen12 has no EDP transcoder: the panel is on transcoder A
 	h->pipe = h->trans = -1;
 	for (int i = 0; i < 4; i++) {
-		int t = order[i];
-		uint32_t func = rd32(h, DDI_FUNC_CTL + transOff(t));
-		uint32_t conf = rd32(h, TRANSCONF + transOff(t));
+		int t = h->kind == kFBIntelGen12 ? order12[i] : order[i];
+		uint32_t func = rd32(h, DDI_FUNC_CTL + transOff(h, t));
+		uint32_t conf = rd32(h, TRANSCONF + transOff(h, t));
 		if (func == 0xffffffff || !(func & ENABLE) || !(conf & ENABLE)) continue;
 		int p = t;
-		if (t == TRANS_EDP) {
+		if (t == TRANS_EDP && h->kind != kFBIntelGen12) {
 			uint32_t sel = (func >> 12) & 7;
 			p = sel == 5 ? 1 : sel == 6 ? 2 : 0;
 		}
 		if (!(rd32(h, PLANE_CTL + pipeOff(p)) & ENABLE)) continue;
 		h->pipe = p;
 		h->trans = t;
-		h->ddi = t == TRANS_EDP ? 0 : (int)((func >> 28) & 7);
+		if (h->kind == kFBIntelGen12) {
+			uint32_t sel = (func >> 27) & 0xf;     // 1 = DDI A, 2 = B, 3 = C, 4.. = the Type-C ports
+			h->ddi = sel ? (int)sel - 1 : 0;
+		} else {
+			h->ddi = t == TRANS_EDP ? 0 : (int)((func >> 28) & 7);
+		}
 		h->ddiMode = (int)((func >> 24) & 7);
 		break;
 	}
 	if (h->pipe < 0) { FB_LOG("intel: the firmware left no pipe running"); return false; }
 
-	uint32_t to = transOff(h->trans), po = pipeOff(h->pipe);
+	uint32_t to = transOff(h, h->trans), po = pipeOff(h->pipe);
 	uint32_t ht = rd32(h, HTOTAL + to), hb = rd32(h, HBLANK + to), hs = rd32(h, HSYNC + to);
 	uint32_t vt = rd32(h, VTOTAL + to), vb = rd32(h, VBLANK + to), vs = rd32(h, VSYNC + to);
 	(void)hb; (void)vb;
@@ -352,7 +360,7 @@ bool intelProbe(FBHW *h)
 	h->surfMax = (uint64_t)h->stride * m.srcH;
 	h->native = m;
 	FB_LOG("intel: %s %04x, pipe %c transcoder %d ddi %c mode %d, timing %ux%u (total %ux%u), source %ux%u, "
-	       "surface 0x%llx stride %u", h->kind == kFBIntelHSW ? "haswell" : "gen9", h->deviceID, 'A' + h->pipe,
+	       "surface 0x%llx stride %u", h->kind == kFBIntelHSW ? "haswell" : h->kind == kFBIntelGen12 ? "gen12" : "gen9", h->deviceID, 'A' + h->pipe,
 	       h->trans, 'A' + h->ddi, h->ddiMode, m.hActive, m.vActive, m.hActive + m.hBlank, m.vActive + m.vBlank,
 	       m.srcW, m.srcH, h->surfOffset, h->stride);
 	return true;
@@ -450,6 +458,150 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	h->curVisible = visible;
 }
 
+// ---- page flip: the display engine reads the display pipe's surfaces where they are, so no frame is copied ------------
+namespace {
+const uint32_t PLANE_SURFLIVE = 0x701AC;
+const uint64_t kFlipGGTT = 0x40000000;          // far above the firmware surface, the aperture and AnathemaXe's window
+const int kFlipSlots = 8;
+const uint32_t kFlipSlotPages = 4096, kFlipGuard = 8;
+struct FlipSlot { IOMemoryDescriptor *md; OSObject *surface; IOMemoryMap *map; uint64_t off, bytes, pa0, used; uint32_t pages; };
+FlipSlot gFlip[kFlipSlots];
+uint64_t gFlipEmptyPTE, gFlipClock, gFlipSeqNo, gFlipDeadline;
+uint32_t gFlipAddr, gFwSurf, gFwStride;
+bool gFlipEmptyKnown, gFlipped;
+
+void flipPTE(FBHW *h, uint32_t page, uint64_t pte)
+{
+	uint32_t off = (uint32_t)(h->mmioLen / 2) + (uint32_t)((kFlipGGTT >> 12) + page) * 8;
+	wr32(h, off, (uint32_t)pte);
+	wr32(h, off + 4, (uint32_t)(pte >> 32));
+}
+
+void flipDrop(FBHW *h, int n)
+{
+	FlipSlot &s = gFlip[n];
+	if (!s.md) return;
+	for (uint32_t i = 0; i < s.pages + kFlipGuard; i++) flipPTE(h, n * kFlipSlotPages + i, gFlipEmptyPTE);
+	wr32(h, GFX_FLSH_CNTL, 1);
+	OSSafeReleaseNULL(s.map);
+	s.md->complete();
+	s.md->release();
+	if (s.surface) s.surface->release();
+	bzero(&s, sizeof s);
+}
+}
+
+IOReturn intelFlip(FBHW *h, IOMemoryDescriptor *md, OSObject *surface, uint64_t off, uint32_t w, uint32_t rows,
+                   uint32_t stride, uint64_t *seq)
+{
+	uint32_t anflip = 1;
+	PE_parse_boot_argn("anflip", &anflip, sizeof anflip);
+	const FBMode &m = h->modes[h->curMode];
+	if (!anflip || h->kind != kFBIntelGen12) return kIOReturnUnsupported;
+	if (!md || !seq || w != m.srcW || rows != m.srcH || (stride & 63) || (off & 4095)) return kIOReturnNotAligned;
+	const uint64_t bytes = (uint64_t)stride * rows;
+	const uint32_t pages = (uint32_t)((bytes + 4095) / 4096);
+	if (!pages || pages + kFlipGuard > kFlipSlotPages || off + bytes > md->getLength()) return kIOReturnNoSpace;
+	const uint32_t po = pipeOff(h->pipe);
+
+	IOByteCount seg = 0;
+	int n = -1;
+	for (int i = 0; i < kFlipSlots; i++)
+		if (gFlip[i].md == md && gFlip[i].off == off && gFlip[i].bytes == bytes &&
+		    md->getPhysicalSegment(off, &seg, kIOMemoryMapperNone) == gFlip[i].pa0) { n = i; break; }
+	if (n < 0) {
+		const uint32_t live = rd32(h, PLANE_SURFLIVE + po) & ~0xfffu;
+		for (int i = 0; i < kFlipSlots; i++) {
+			if (!gFlip[i].md) { n = i; break; }
+			const uint32_t at = (uint32_t)(kFlipGGTT + (uint64_t)i * kFlipSlotPages * 4096);
+			if (at != live && (!gFlipped || at != gFlipAddr) && (n < 0 || gFlip[i].used < gFlip[n].used)) n = i;
+		}
+		if (n < 0) return kIOReturnNoResources;
+		flipDrop(h, n);
+		if (md->prepare() != kIOReturnSuccess) return kIOReturnVMError;
+		IOMemoryMap *map = md->map();
+		if (!map) { md->complete(); return kIOReturnNoMemory; }
+		if (!gFlipEmptyKnown) {
+			uint32_t o = (uint32_t)(h->mmioLen / 2) + (uint32_t)(kFlipGGTT >> 12) * 8;
+			gFlipEmptyPTE = rd32(h, o) | ((uint64_t)rd32(h, o + 4) << 32);
+			gFlipEmptyKnown = true;
+		}
+		uint64_t pa = 0, first = 0;
+		for (uint32_t i = 0; i < pages; i++) {
+			pa = md->getPhysicalSegment(off + (uint64_t)i * 4096, &seg, kIOMemoryMapperNone);
+			if (!pa) {
+				for (uint32_t j = 0; j < i; j++) flipPTE(h, n * kFlipSlotPages + j, gFlipEmptyPTE);
+				map->release();
+				md->complete();
+				return kIOReturnVMError;
+			}
+			if (!i) first = pa;
+			flipPTE(h, n * kFlipSlotPages + i, (pa & 0x7FFFFFF000ULL) | 1);
+		}
+		// the display engine reads a little past the end
+		for (uint32_t i = 0; i < kFlipGuard; i++) flipPTE(h, n * kFlipSlotPages + pages + i, (pa & 0x7FFFFFF000ULL) | 1);
+		wr32(h, GFX_FLSH_CNTL, 1);
+		// the entries must really be there: a plane pointed at an unbound address shows nothing at all
+		const uint32_t lo0 = rd32(h, (uint32_t)(h->mmioLen / 2) + (uint32_t)((kFlipGGTT >> 12) + n * kFlipSlotPages) * 8);
+		const uint32_t lo1 = rd32(h, (uint32_t)(h->mmioLen / 2) + (uint32_t)((kFlipGGTT >> 12) + n * kFlipSlotPages + pages - 1) * 8);
+		if (lo0 != (uint32_t)((first & 0x7FFFFFF000ULL) | 1) || lo1 != (uint32_t)((pa & 0x7FFFFFF000ULL) | 1)) {
+			for (uint32_t i = 0; i < pages + kFlipGuard; i++) flipPTE(h, n * kFlipSlotPages + i, gFlipEmptyPTE);
+			wr32(h, GFX_FLSH_CNTL, 1);
+			map->release();
+			md->complete();
+			return kIOReturnIOError;
+		}
+		md->retain();
+		if (surface) surface->retain();
+		gFlip[n] = {md, surface, map, off, bytes, first, 0, pages};
+	}
+	FlipSlot &s = gFlip[n];
+	s.used = ++gFlipClock;
+
+	// the display engine does not look into the CPU caches, where the GPU's last writes may still sit
+	const uint8_t *va = (const uint8_t *)s.map->getVirtualAddress() + off;
+	__asm__ volatile("mfence" ::: "memory");
+	for (uint64_t o = 0; o < bytes; o += 64) __asm__ volatile("clflushopt %0" :: "m"(va[o]));
+	__asm__ volatile("sfence" ::: "memory");
+
+	if (!gFlipped) {
+		gFwSurf = rd32(h, PLANE_SURF + po);
+		gFwStride = rd32(h, PLANE_STRIDE + po);
+	}
+	gFlipAddr = (uint32_t)(kFlipGGTT + (uint64_t)n * kFlipSlotPages * 4096);
+	clock_interval_to_deadline(100, kMillisecondScale, &gFlipDeadline);
+	*seq = ++gFlipSeqNo;
+	gFlipped = true;
+	wr32(h, PLANE_STRIDE + po, stride / 64);
+	wr32(h, PLANE_SURF + po, gFlipAddr);             // arms both: they change together at the next vertical blank
+	(void)rd32(h, PLANE_SURF + po);
+	return kIOReturnSuccess;
+}
+
+bool intelFlipDone(FBHW *h, uint64_t seq)
+{
+	if (!gFlipped || seq != gFlipSeqNo) return true;
+	if ((rd32(h, PLANE_SURFLIVE + pipeOff(h->pipe)) & ~0xfffu) == gFlipAddr) return true;
+	return mach_absolute_time() >= gFlipDeadline;    // never leave a frame pending for good
+}
+
+void intelFlipRestore(FBHW *h)
+{
+	if (!gFlipped) return;
+	const uint32_t po = pipeOff(h->pipe);
+	wr32(h, PLANE_STRIDE + po, gFwStride);
+	wr32(h, PLANE_SURF + po, gFwSurf);
+	(void)rd32(h, PLANE_SURF + po);
+	gFlipped = false;
+}
+
+void intelFlipRelease(FBHW *h)
+{
+	intelFlipRestore(h);
+	IOSleep(40);                                     // two frames: the display engine has left the surfaces
+	for (int i = 0; i < kFlipSlots; i++) flipDrop(h, i);
+}
+
 void intelStop(FBHW *h)
 {
 	if (h->hwCursor) {
@@ -458,4 +610,37 @@ void intelStop(FBHW *h)
 		h->hwCursor = false;
 	}
 	OSSafeReleaseNULL(h->curBuf);
+}
+
+// ---- panel backlight: the PWM unit of the PCH (BXT style): CTL1 bit 31 enables it, FREQ is the period, DUTY the on time
+// (observed on the HP laptop with a Raptor Lake: ctl 0x80000000, period 0x4b00, duty 0xf00). Only Gen12 for now.
+namespace { const uint32_t BLC_PWM_CTL1 = 0xC8250, BLC_PWM_FREQ = 0xC8254, BLC_PWM_DUTY = 0xC8258; }
+
+bool intelBacklightProbe(FBHW *h)
+{
+	if (h->kind != kFBIntelGen12) return false;
+	uint32_t ctl = rd32(h, BLC_PWM_CTL1), freq = rd32(h, BLC_PWM_FREQ), duty = rd32(h, BLC_PWM_DUTY);
+	if (!(ctl & ENABLE) || !freq || freq == 0xffffffff || duty > freq) return false;
+	h->blPeriod = freq;
+	h->blDuty = duty;
+	h->hasBacklight = true;
+	FB_LOG("backlight: PWM period %u duty %u (%u%%)", freq, duty, (uint32_t)((uint64_t)duty * 100 / freq));
+	return true;
+}
+
+void intelBacklightSet(FBHW *h, uint32_t level, uint32_t maxLevel)
+{
+	if (!h->hasBacklight || !maxLevel) return;
+	if (level > maxLevel) level = maxLevel;
+	uint32_t duty = (uint32_t)((uint64_t)h->blPeriod * level / maxLevel);
+	uint32_t floor = h->blPeriod / 50;                 // never fully dark: 2%
+	if (duty < floor) duty = floor;
+	wr32(h, BLC_PWM_DUTY, duty);
+	h->blDuty = duty;
+}
+
+uint32_t intelBacklightGet(FBHW *h, uint32_t maxLevel)
+{
+	if (!h->hasBacklight || !h->blPeriod) return maxLevel;
+	return (uint32_t)((uint64_t)h->blDuty * maxLevel / h->blPeriod);
 }

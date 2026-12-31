@@ -21,6 +21,7 @@
 #include "metal_policy.h"
 #include "AnaScanout.h"
 #include "../shared/screen_rights.h"
+#include "../shared/xe_chips.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
 FAMILY_VT(vt_IOGraphicsAccelerator2, "__ZTV22IOGraphicsAccelerator2")
@@ -330,9 +331,15 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		IOLog("anathema-ga: NVIDIA %08x is not an AnathemaNouveau card: no accelerator from us\n", pciID);
 		return false;
 	}
-	const bool path = virtio || nouveau;
+	// Intel Xe-LP (AnathemaXe drives the GPU), experimental: only with anametal, the chips of shared/xe_chips.h
+	const bool intelXe = xeChip((uint16_t)pciID, (uint16_t)(pciID >> 16));
+	const bool path = virtio || nouveau || intelXe;
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
+	if (intelXe && !anametal) {
+		IOLog("anathema-ga: Intel %08x without anametal: no accelerator from us\n", pciID);
+		return false;
+	}
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
 	// on virtio-gpu AnathemaFB publishes the 3D side unless anvgpu3d=0 (or anfb=0, which costs this wait)
 	const bool has3DArg = PE_parse_boot_argn("anvgpu3d", &anvgpu3d, sizeof anvgpu3d);
@@ -349,8 +356,9 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 	st.pciID = pciID;
 	st.nouveau = nouveau;
 	st.metal = metal;
-	// virtio-gpu: per metal_policy.h (anaiop=0 off); an AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	// virtio-gpu: per metal_policy.h (anaiop=0 off); the pipes of an AnathemaNouveau card and of Intel Xe stay opt-in
+	// (anaiop non-zero)
+	st.pipes = anaPipesOn(metal, virtio, hasIop, anaiop) || (metal && (nouveau || intelXe) && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",
@@ -1287,8 +1295,8 @@ static void dp_show(void *self, uintptr_t tx)
 // half-drawn or old picture on the screen. The transaction stays live meanwhile, so the family sends no other on this
 // pipe. The poll shows it as soon as it may go, and the family's isTransactionComplete if it asks first: an extra round
 // trip through the family before the flip cost time, and an interrupt signalled before any flip was sometimes lost
-// (300 ms completions, the family's watchdog). Only AnathemaFB on virtio-gpu answers the function; other framebuffers
-// are never busy (their Metal waits for the GPU before it says "scheduled").
+// (300 ms completions, the family's watchdog). Only AnathemaFB answers the function, on virtio-gpu and with AnathemaXe; other
+// framebuffers are never busy (their Metal waits for the GPU before it says "scheduled").
 static const uintptr_t kShowing = 1;
 static const uint64_t kHoldMaxNs = 250000000ull;
 static const OSSymbol *gBusySym;

@@ -32,6 +32,7 @@ bool AnathemaAccel::start(IOService *provider)
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
 #include "AGDC.h"
 #include "AnaScanout.h"
+#include "../shared/xe_chips.h"
 #include <IOKit/graphics/IOFramebuffer.h>
 // AnathemaGA.cpp
 bool anathemaDisplayPipesOn(IOService *pci);
@@ -57,6 +58,10 @@ bool AnathemaAGDC::start(IOService *provider)
 		IOLog("anathema-agdc: NVIDIA card on %s is not AnathemaNouveau's: no AGDC from us\n", provider->getName());
 		return false;
 	}
+	// Intel Xe (AnathemaXe), experimental: only with anametal, as its accelerator
+	uint32_t anametal = 0;
+	if (pci && xeChip(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID)) &&
+	    !(PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal)) return false;
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
 	return ok;
