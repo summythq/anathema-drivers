@@ -12,6 +12,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pci/IOPCIBridge.h>
 #include <IOKit/acpi/IOACPIPlatformExpert.h>
 #include <mach/machine.h>
+#include "usb_power.h"
 
 void     anacpiSetRsdp(uint64_t pa);
 uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width);
@@ -184,6 +185,7 @@ class AnathemaPlatform : public IOACPIPlatformExpert {
 public:
     void startNVRAM(void);        // nvram.cpp
     void startSleep(void);        // sleep.cpp
+    void inspectUsbResources(void *ec);
     void sleepMachine(void);      // S3 and back, on the boot CPU
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
@@ -262,7 +264,11 @@ class AnathemaPCIRoot : public IOPCIHostBridge {
     OSDeclareDefaultStructors(AnathemaPCIRoot);
     IODeviceMemory *ioSpace;
     UInt8 firstBus, lastBus;
+    unsigned lynxGPUState;
+    UsbPower::Trace xhci, txhc;
+    UInt32 traceUSB(unsigned bus, unsigned dev, unsigned fn, unsigned reg, bool write, UInt32 data);
 public:
+    bool serializeProperties(OSSerialize *) const override;
     virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     virtual bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual bool       configure(IOService *provider) APPLE_KEXT_OVERRIDE;

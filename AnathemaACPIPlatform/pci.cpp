@@ -1,6 +1,8 @@
 // PCI configuration access and the PCI root bridge. Copyright Anathema.
 #include "anacpi.h"
 #include "ranges.h"
+#include "lynx_gpu.h"
+#include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -145,6 +147,12 @@ bool AnathemaPCIRoot::start(IOService *provider) {
     UInt32 bbn = 0;
     if (nub->evaluateInteger("_BBN", &bbn) != kIOReturnSuccess) bbn = 0;
     firstBus = bbn; lastBus = 0xff;
+    int opt = 0;
+    lynxGPUState = LynxGPU::Normal;
+    if (bbn == 0 && PE_parse_boot_argn("lynx_nodgpu", &opt, sizeof(opt)) && opt == 1) {
+        lynxGPUState = LynxGPU::Check;
+        kprintf("AnathemaPCIRoot: lynx_nodgpu=1 checking 01:00.0 during PCI enumeration\n");
+    }
     ioSpace = (IODeviceMemory *)AnathemaIOSpace::create();
     if (!ioSpace) return false;
     if (!super::start(provider)) { kprintf("AnathemaPCIRoot: start failed\n"); return false; }
@@ -359,6 +367,11 @@ bool AnathemaPCIRoot::configure(IOService *provider) {
     findAssigned(b);
     addWindows(this, b);
     IODelete(b, Board, 1);
+    int trace = 0;
+    if (!firstBus && PE_parse_boot_argn("anusbtrace", &trace, sizeof(trace)) && trace == 1) {
+        xhci.offset = UsbPower::pmcsr(0x14, anacpiConfigRead);
+        txhc.offset = UsbPower::pmcsr(0x0d, anacpiConfigRead);
+    }
     return super::configure(provider);
 }
 
@@ -374,10 +387,56 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
     return space;
 }
 
+static void reportLynxGPU(bool excluded) {
+    kprintf("AnathemaPCIRoot: lynx_nodgpu 01:00.0 %s\n",
+            excluded ? "excluded 10de:28b9 (Intel VGA active)" : "kept (identity or display state mismatch)");
+}
+
+UInt32 AnathemaPCIRoot::traceUSB(unsigned bus, unsigned dev, unsigned fn, unsigned reg, bool write, UInt32 data) {
+    if (!bus && !fn) {
+        if (dev == 0x14) xhci.record(reg, write, data);
+        if (dev == 0x0d) txhc.record(reg, write, data);
+    }
+    return data;
+}
+
+// Registry inspection must not wake a controller or touch PCI space.
+bool AnathemaPCIRoot::serializeProperties(OSSerialize *s) const {
+    auto show = [this](const char *name, const UsbPower::Trace &trace) {
+        if (!trace.offset) return;
+        uint64_t history = trace.snapshot();
+        char text[96];
+        snprintf(text, sizeof(text), "PMCSR 0x%x changes %u history %08x", trace.offset,
+                 (unsigned)(history >> 32), (unsigned)history);
+        const_cast<AnathemaPCIRoot *>(this)->setProperty(name, text);
+    };
+    show("Anathema PCI XHCI", xhci);
+    show("Anathema PCI TXHC", txhc);
+    return super::serializeProperties(s);
+}
+
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
-UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfc), 32); }
-UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfe), 16); }
-UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return anacpiConfigRead(ADDR(s, o), 8); }
-void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32); }
-void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16); }
-void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { anacpiConfigWrite(ADDR(s, o), d, 8); }
+UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) {
+    UInt32 data = LynxGPU::configRead(lynxGPUState, ADDR(s, o & 0xfc), 32, anacpiConfigRead, reportLynxGPU);
+    return traceUSB(ADDR(s, o & 0xfc), false, data);
+}
+UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) {
+    UInt32 data = LynxGPU::configRead(lynxGPUState, ADDR(s, o & 0xfe), 16, anacpiConfigRead, reportLynxGPU);
+    return traceUSB(ADDR(s, o & 0xfe), false, data);
+}
+UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  {
+    UInt32 data = LynxGPU::configRead(lynxGPUState, ADDR(s, o), 8, anacpiConfigRead, reportLynxGPU);
+    return traceUSB(ADDR(s, o), false, data);
+}
+void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) {
+    anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32);
+    traceUSB(ADDR(s, o & 0xfc), true, d);
+}
+void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) {
+    anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16);
+    traceUSB(ADDR(s, o & 0xfe), true, d);
+}
+void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d) {
+    anacpiConfigWrite(ADDR(s, o), d, 8);
+    traceUSB(ADDR(s, o), true, d);
+}

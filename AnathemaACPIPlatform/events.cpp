@@ -35,12 +35,20 @@ static bool wanted(void) {
 }
 
 static void nubData(ACPI_HANDLE, void *) {}
+static bool gNotifyIncomplete;
 
 // As Apple's IOACPITypes.h says: kIOACPIMessageDeviceNotification, the code behind the argument. Drivers get it in
 // message(), others by registerInterest(gIOGeneralInterest) on the nub.
 static void notified(ACPI_HANDLE handle, UINT32 code, void *) {
     void *nub = NULL;
     if (ACPI_FAILURE(AcpiGetData(handle, nubData, &nub)) || !nub) return;
+    // GPE 23 is shared on the P1. Attribute Device Wake to the nub
+    // selected by AML, never infer the device from a pending GPE.
+    if (code == ACPI_NOTIFY_DEVICE_WAKE) {
+        static volatile UInt32 sequence;
+        UInt32 event = __sync_add_and_fetch(&sequence, 1);
+        ((IOACPIPlatformDevice *)nub)->setProperty("Anathema device wake sequence", event, 32);
+    }
     UInt32 value = code;
     ((IOACPIPlatformDevice *)nub)->messageClients(kIOACPIMessageDeviceNotification, &value, sizeof(value));
 }
@@ -70,7 +78,7 @@ static void markWakeGPE(ACPI_HANDLE handle) {
 // For each nub as it is made. It is attached to its namespace node, so that a notification finds its way back.
 void AnathemaPlatform::prepareEvents(void *handle, IOACPIPlatformDevice *nub) {
     if (!wanted()) return;
-    AcpiAttachData((ACPI_HANDLE)handle, nubData, nub);
+    if (ACPI_FAILURE(AcpiAttachData((ACPI_HANDLE)handle, nubData, nub))) gNotifyIncomplete = true;
     markWakeGPE((ACPI_HANDLE)handle);
 }
 
@@ -105,10 +113,14 @@ void AnathemaPlatform::startEvents() {
         IOLog("AnathemaACPI: the SCI (GSI %u) did not register\n", (unsigned)gsi);
         return;
     }
-    sci->enable();
-    AcpiInstallNotifyHandler(ACPI_ROOT_OBJECT, ACPI_ALL_NOTIFY, notified, NULL);
-    ACPI_STATUS s = AcpiUpdateAllGpes();
-    setProperty("AnathemaACPIEvents", true);             // drivers that find it need not poll
+    ACPI_STATUS s = AcpiInstallNotifyHandler(ACPI_ROOT_OBJECT, ACPI_ALL_NOTIFY, notified, NULL);
+    if (ACPI_SUCCESS(s)) {
+        sci->enable();
+        s = AcpiUpdateAllGpes();
+    }
+    // Keep polling if we cannot deliver notifications to every nub.
+    if (ACPI_SUCCESS(s) && !gNotifyIncomplete) setProperty("AnathemaACPIEvents", true);
+    if (gNotifyIncomplete) IOLog("AnathemaACPI: incomplete Notify registration, retaining polling\n");
     IOLog("AnathemaACPI: events on GSI %u (%s, active %s): %s\n", (unsigned)gsi, flags & 1 ? "level" : "edge",
           flags & 2 ? "low" : "high", AcpiFormatException(s));
 }

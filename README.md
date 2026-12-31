@@ -53,6 +53,34 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
 
+# ThinkPad P1 Gen 7 wired Ethernet and boot display
+
+- `AnathemaURE` drives the RTL8153 USB adapter (0bda:8153, configuration 1, interface 0) in vendor mode.
+  On the P1, revision 0x5c20 negotiated 1000 Mbit/s full duplex. The driver's child interface carried
+  live traffic. Opt in with
+  `M27_NET=1 M27_NET_URE_DRIVER=1` in the portable step 70. `M27_NET_URE=1` separately selects the
+  Apple patcher and CDC support. This was tested with both options enabled. Keep a recovery path when
+  changing the driver for the only wired interface. The driver targets the original RTL8153 revision
+  family. It refuses revisions outside 0x5c00, 0x5c10, 0x5c20 and 0x5c30.
+- `AnathemaFBMem` adds the boot console memory to the Intel display provider on the 3840 × 2400
+  P1. Portable step 70 builds it with `M27_FBMEM=1`. It checks the console and PCI identity before
+  adding a range. Test `AnathemaFBMem/test.cpp` on the host and check the published byte count
+  with `ioreg -r -c AnathemaFBMem -l` after boot.
+
+# AnathemaHWP: Intel's hardware P-states
+
+The loader shows Intel processors that 27's kernel does not know to it as a Haswell, which has no HWP, so nothing asks the
+newer ones for more than their base clock. This kext turns HWP on and gives each processor its own full range.
+It does nothing without the boot argument. `anxhwp=1` logs the registers and `anxhwp=2` turns HWP on.
+
+On a ThinkPad P1 Gen 7 with a Core Ultra 7 165H, 16 of 16 active processors accepted the request.
+Efficiency-core throughput increased under load. The test inferred clock speed from throughput.
+Check `ioreg -r -c AnathemaHWP -l` for the boot CPU count, matching request readbacks and resume count.
+After waking, check that the resume count advanced before interpreting the readback count. A processor absent
+from that pass counts as a missing readback. Clock speed and battery life need separate measurements.
+
+Build: `build.sh`. Test: `test.cpp`, runs on any computer.
+
 # AnathemaEM: Intel gigabit Ethernet (em(4) port)
 
 A port of OpenBSD's em(4) (its shared code compiled as it is, apart from three marked fixes): the I210/I211,

@@ -624,6 +624,8 @@ IOReturn AnathemaPlatform::registerAddressSpaceHandler(IOACPIPlatformDevice *dev
         IODelete(h, SpaceHandler, 1);
         return kIOReturnError;
     }
+    // Only sample the P1 hub after ACPICA has connected the EC region.
+    if (space == ACPI_ADR_SPACE_EC) inspectUsbResources(node);
     return kIOReturnSuccess;
 }
 void AnathemaPlatform::unregisterAddressSpaceHandler(IOACPIPlatformDevice *device, IOACPIAddressSpaceID space,
