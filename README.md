@@ -53,6 +53,22 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
 
+# AnathemaURE: Realtek RTL8153 USB Ethernet, the vendor's interface
+
+A driver for the original RTL8153 (0bda:8153, revisions 0x5c00, 0x5c10, 0x5c20 and 0x5c30; any other is refused), derived from
+OpenBSD's ure(4). These adapters also have a CDC configuration, which Apple's drivers run. **That stays the default.** In a
+collection with this kext the adapter goes to AnathemaURE only with the boot argument `anxure=1`; without it, or with any other
+value, the kext matches nothing. Keep another way into the computer when you change the driver of its only network interface.
+
+- Unplugging: the driver stops its queue, takes every transfer back and ends. Plugged in again, the adapter is a new device.
+- Sleep: traffic stops first. Waking brings the chip up as at attach, whether its port kept its power or not. An adapter that does
+  not answer yet is tried again for about two minutes; after that, unplug it or take the interface down and up.
+- `ioreg -r -c AnathemaURE -l` shows the transfers, power downs, resumes, restores, errors and losses (the chip stopped answering).
+- No jumbo frames, no VLAN tagging in hardware, no wake on LAN.
+
+Build: `build.sh`. Tests, on any computer: `test.cpp` (power states) and `tests/run.sh` (the driver's own source on a made-up
+adapter that is unplugged at every request, loses its power asleep, or stalls; `--mutate` takes the protections out one by one).
+
 # AnathemaEM: Intel gigabit Ethernet (em(4) port)
 
 A port of OpenBSD's em(4) (its shared code compiled as it is, apart from three marked fixes): the I210/I211,
