@@ -18,6 +18,72 @@ typedef void (*acpi_sleep_callback)(void *refcon);
 void acpi_sleep_kernel(acpi_sleep_callback func, void *refcon);
 }
 
+#include "wake_route.h"
+
+// Inspect only the P1 firmware we have checked. These calls do not set up
+// GPEs, change wake masks, switch power resources or invoke _DSW/_PSW.
+static bool p1Firmware() {
+    ACPI_TABLE_HEADER *table = nullptr;
+    if (!(AcpiGbl_FADT.Flags & ACPI_FADT_LOW_POWER_S0) ||
+        ACPI_FAILURE(AcpiGetTable((char *)"LPIT", 1, &table))) return false;
+    bool match = table->Length >= sizeof(*table) && !memcmp(table->OemId, "LENOVO", 6) &&
+                 !memcmp(table->OemTableId, "TP-N48  ", 8);
+    AcpiPutTable(table);
+    return match;
+}
+
+static UINT64 integerValue(ACPI_HANDLE dev, const char *method) {
+    ACPI_OBJECT result;
+    ACPI_BUFFER out = {sizeof(result), &result};
+    return ACPI_SUCCESS(AcpiEvaluateObjectTyped(dev, (char *)method, nullptr, &out, ACPI_TYPE_INTEGER)) ?
+           result.Integer.Value : ACPI_UINT64_MAX;
+}
+
+static void inspectRoute(AnathemaPlatform *platform, const char *key, const char *path, UINT32 adr) {
+    ACPI_HANDLE dev, method;
+    bool lid = !adr;
+    if (ACPI_FAILURE(AcpiGetHandle(nullptr, (char *)path, &dev)) ||
+        (lid ? ACPI_FAILURE(AcpiGetHandle(dev, (char *)"_LID", &method)) : integerValue(dev, "_ADR") != adr)) {
+        platform->setProperty(key, "device unavailable");
+        return;
+    }
+    ACPI_BUFFER out = {ACPI_ALLOCATE_BUFFER, nullptr};
+    ACPI_STATUS status = AcpiEvaluateObjectTyped(dev, (char *)"_PRW", nullptr, &out, ACPI_TYPE_PACKAGE);
+    if (ACPI_FAILURE(status)) {
+        platform->setProperty(key, AcpiFormatException(status));
+        return;
+    }
+    AnWakeRoute route;
+    bool valid = anWakeRoute((ACPI_OBJECT *)out.Pointer, route);
+    AcpiOsFree(out.Pointer);
+    if (!valid) {
+        platform->setProperty(key, "unsupported _PRW");
+        return;
+    }
+    // The host controller at 14.0 depends on a named EC resource even
+    // when the PCI function supports wake from D3.
+    ACPI_HANDLE pubs = nullptr;
+    bool usesPubs = route.resource &&
+        ACPI_SUCCESS(AcpiGetHandle(nullptr, (char *)"\\_SB.PC00.LPCB.EC.PUBS", &pubs)) && route.resource == pubs;
+    bool psw = ACPI_SUCCESS(AcpiGetHandle(dev, (char *)"_PSW", &method));
+    bool dsw = ACPI_SUCCESS(AcpiGetHandle(dev, (char *)"_DSW", &method));
+    ACPI_EVENT_STATUS flags = 0;
+    bool sampled = ACPI_SUCCESS(AcpiGetGpeStatus(nullptr, route.gpe, &flags));
+    bool events = platform->getProperty("AnathemaACPIEvents") == kOSBooleanTrue;
+    // The TCSS controller can expose D3cold and a shared _PR3 resource.
+    // Preserve the distinction without running either controller's _PS3.
+    UINT64 s0w = lid ? 0 : integerValue(dev, "_S0W");
+    bool pr3 = ACPI_SUCCESS(AcpiGetHandle(dev, (char *)"_PR3", &method));
+    char text[192];
+    snprintf(text, sizeof(text), "GPE %u S%u resource %s PSW %u DSW %u S0W %s PR3 %u flags %s0x%x events %u runtime %u",
+             (unsigned)route.gpe, (unsigned)route.deepest, usesPubs ? "PUBS" : route.resource ? "other" : "none",
+             (unsigned)psw, (unsigned)dsw, lid ? "n/a" : s0w == 3 ? "3" : s0w == 4 ? "4" : "unknown",
+             (unsigned)pr3,
+             sampled ? "" : "unavailable/", (unsigned)flags, (unsigned)events,
+             (unsigned)(sampled && anRuntimeGpe(events, flags)));
+    platform->setProperty(key, text);
+}
+
 // ---- wake sources: the devices with a _PRW that can end S3 ----
 
 struct WakeDevice {
@@ -190,8 +256,28 @@ void AnathemaPlatform::startSleep(void) {
     UINT8 a, b;
     // PM1 control in memory space would need a mapping made with interrupts off (AcpiOsReadMemory): not attempted
     bool ports = AcpiGbl_FADT.XPm1aControlBlock.SpaceId == ACPI_ADR_SPACE_SYSTEM_IO || AcpiGbl_FADT.Pm1aControlBlock;
-    bool machine = !AcpiGbl_ReducedHardware && ports && AcpiGbl_FACS && ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b));
+    // An _S3 name in the AML may be inside a conditional that never ran.
+    // Keep the evaluated result available after the early kernel log rotates.
+    const char *status;
+    bool machine = false;
+    if (AcpiGbl_ReducedHardware) status = "hardware-reduced ACPI";
+    else if (!ports) status = "no PM1 control port";
+    else if (!AcpiGbl_FACS) status = "no FACS";
+    else {
+        ACPI_STATUS result = AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b);
+        machine = ACPI_SUCCESS(result);
+        status = AcpiFormatException(result);
+    }
     gCanSleep = machine && anacpiHasS3Block();
+    setProperty("AnathemaACPI S3 firmware", status);
+    setProperty("AnathemaACPI S3 prepared", gCanSleep);
+    setProperty("AnathemaACPI low power S0", (AcpiGbl_FADT.Flags & ACPI_FADT_LOW_POWER_S0) != 0);
+    IOLog("AnathemaACPI: S3 firmware %s, platform prepared %u\n", status, (unsigned)gCanSleep);
+    if (!machine && p1Firmware()) {
+        inspectRoute(this, "Anathema S0 lid", "\\_SB.LID", 0);
+        inspectRoute(this, "Anathema S0 XHCI", "\\_SB.PC00.XHCI", 0x140000);
+        inspectRoute(this, "Anathema S0 TXHC", "\\_SB.PC00.TXHC", 0x0d0000);
+    }
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
     for (unsigned i = 0; i < gWakeCount; i++)

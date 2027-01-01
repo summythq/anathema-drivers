@@ -25,6 +25,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
+#include "lid.h"
 #include "storage_trace.h"
 
 static IOACPIPlatformDevice *acpiDevice(IORegistryEntry *e) {
@@ -342,17 +343,17 @@ class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
     enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
     IOACPIPlatformDevice *device;
-    int closed;
+    LidState lid;
     bool maySleep, woke, asleep;
 
     void poll() override {
         uint64_t open = 1;
-        if (!integer(device, "_LID", &open)) return;
-        int now = open == 0;
-        bool opened = closed == 1 && !now, said = !woke && now == closed;
+        bool valid = integer(device, "_LID", &open);
+        auto change = lid.sample(valid, open, woke);
         woke = false;
-        if (said) return;
-        closed = now;
+        if (change == LidState::Invalid || change == LidState::Confirm || change == LidState::None) return;
+        bool opened = change == LidState::Opened;
+        int now = lid.stable;
         setProperty("AppleClamshellState", now ? kOSBooleanTrue : kOSBooleanFalse);
         IOPMrootDomain *root = getPMRootDomain();
         if (root && maySleep) {
@@ -376,7 +377,8 @@ public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
-        closed = -1;
+        lid = {};
+        asleep = woke = false;
         // The root domain hears of the lid and decides whether a closed one sleeps the machine, unless boot-arg
         // anlid_sleep=0 keeps it out. Where there is no S3, macOS only turns the display off until the lid opens.
         uint32_t on = 1;

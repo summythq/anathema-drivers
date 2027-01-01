@@ -1,5 +1,6 @@
 // host test for acpi_power.h: clang++ -std=gnu++17 -o /tmp/t test.cpp && /tmp/t
 #include "acpi_power.h"
+#include "lid.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -46,5 +47,26 @@ int main() {
     assert(d == 0x280 && c == 0x284);
     ec_ports(crs, 3, &d, &c);                                                       // truncated
     assert(d == 0x62 && c == 0x66);
+    LidState lid;
+    assert(lid.sample(false, 0) == LidState::Invalid && lid.stable == -1);
+    assert(lid.sample(true, 1) == LidState::Confirm);
+    assert(lid.sample(true, 1) == LidState::Initial && !lid.opens);
+    assert(lid.sample(true, 0) == LidState::Confirm);
+    assert(lid.sample(true, 1) == LidState::None && !lid.closes);
+    assert(lid.sample(true, 0) == LidState::Confirm);
+    assert(lid.sample(true, UINT64_MAX) == LidState::Invalid && lid.errors == 2);
+    assert(lid.sample(true, 0) == LidState::Confirm);
+    assert(lid.sample(true, 0) == LidState::Closed && lid.closes == 1);
+    assert(lid.sample(true, 0) == LidState::None);
+    assert(lid.sample(true, 1) == LidState::Confirm);
+    assert(lid.sample(true, 1, true) == LidState::Confirm);
+    assert(lid.sample(true, 1) == LidState::Opened && lid.opens == 1);
+    assert(lid.sample(false, 0, true) == LidState::Invalid);
+    assert(lid.sample(true, 1) == LidState::Confirm);
+    assert(lid.sample(true, 1) == LidState::Refresh && lid.opens == 1);
+    LidState bootClosed;
+    assert(bootClosed.sample(true, 0) == LidState::Confirm);
+    assert(bootClosed.sample(true, 0) == LidState::Initial && bootClosed.stable == 1);
+    assert(!bootClosed.opens && !bootClosed.closes);
     puts("acpi_power: ok");
 }
