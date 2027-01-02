@@ -13,7 +13,13 @@ static const char *card;
 
 struct Air {
 	static Air *it;
-	FakeClient cl;
+	struct : FakeClient {
+		unsigned scans = 0;
+		int status = 0;
+		void wifiScanDone(int s) override { scans++; status = s; }
+	} cl;
+	unsigned scanRequests = 0;
+	enum Scan { Empty, Refused, Timeout } scan = Empty;
 	IwlBackend *b;
 	bool forge = false, answers = false;            /* somebody else's answers before the access point's */
 	uint16_t seen = 0;
@@ -56,6 +62,11 @@ struct Air {
 			const uint8_t *c = b->cmdBuf.va + (size_t)((b->cmdWrite - 1) & (b->cmdQueueSize - 1)) * kCmdBufSize;
 			uint8_t a[16] = { c[0], c[1], c[2], c[3] };
 			uint32_t n = 8;
+			if (WIDE_ID(c[1], c[0]) == WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC)) {
+				scanRequests++;
+				if (scan == Refused) a[4] = 1;
+				if (scan == Empty) b->post(EV_SCAN_DONE);
+			}
 			if (WIDE_ID(c[1], c[0]) == WIDE_ID(LONG_GROUP, ADD_STA)) a[4] = 1;
 			if (WIDE_ID(c[1], c[0]) == WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD)) { a[4] = 1; a[6] = 1; n = 12; }
 			if (c[0] == TXPATH_FLUSH)       /* thrown away and reported, as the firmware does */
@@ -96,6 +107,28 @@ struct Air {
 	}
 };
 Air *Air::it;
+
+/* A cache miss makes the join scan first. The join finds nothing in all three cases. */
+static void joinScan(const FakeCard &c, Air::Scan scan, int want)
+{
+	Air a(c);
+	a.scan = scan;
+	a.b->ctlThread = current_thread();
+	if (a.b->dev->gen == IWL_GEN1) {
+		auto *g = (IwlGen1Backend *)a.b;
+		g->nChan = 1;
+		g->chan[0] = 6;
+	}
+	WiFiJoinParams p = {};
+	p.ssidLen = 1; p.channel = 6; p.security = kWiFiSecOpen;
+	T(a.b->doJoin(p) == kWiFiErrNotFound, "join without a result");
+	T(a.scanRequests == 1 && a.cl.scans == 1, "one scan request and one callback");
+	if (a.cl.status != want) {
+		bad++;
+		printf("FAIL %s: join scan returned %d, expected %d\n", c.name, a.cl.status, want);
+	}
+	a.b->ctlThread = nullptr;
+}
 
 static void joins(const FakeCard &c, bool forge)
 {
@@ -139,8 +172,11 @@ static void deauth(const FakeCard &c)
 int main()
 {
 	for (auto &c : kCards) {
-		if (c.device == 0x2526) continue;       /* its commands go another way; the frames take the same */
 		card = c.name;
+		joinScan(c, Air::Empty, kWiFiOK);
+		joinScan(c, Air::Refused, kWiFiErrIO);
+		joinScan(c, Air::Timeout, kWiFiErrTimeout);
+		if (c.device == 0x2526) continue;       /* its commands go another way; the frames take the same */
 		joins(c, false); joins(c, true); deauth(c);
 	}
 	printf("test_mgmt: %s\n", bad ? "FAILED" : "ok");

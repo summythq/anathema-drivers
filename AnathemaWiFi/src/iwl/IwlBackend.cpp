@@ -2866,8 +2866,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		memcpy(q.ssid, p.ssid, p.ssidLen);
 		q.ssidLen = p.ssidLen;
 		if (p.channel) { q.nChannels = 1; q.channels[0] = p.channel; }
-		doScan(q);
-		client->wifiScanDone(0);
+		client->wifiScanDone(doScan(q));
 		b = findBss(p);
 	}
 	if (!b) {
