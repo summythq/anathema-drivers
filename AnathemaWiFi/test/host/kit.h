@@ -67,7 +67,8 @@ typedef int IOInterruptState;
 static inline IOLock *IOLockAlloc() { return new IOLock{}; }
 static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
 static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
-static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; }
+inline void (*kitOnUnlock)(IOLock *);            /* another thread that had waited for it */
+static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; if (kitOnUnlock) kitOnUnlock(l); }
 enum { THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 static inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, UInt32)
 {

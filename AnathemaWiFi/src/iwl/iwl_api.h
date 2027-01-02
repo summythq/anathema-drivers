@@ -619,6 +619,7 @@ struct iwl_tx_cmd_gen2 {
 #define IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER   IWL_BIT(5)
 #define IWL_CHAN_CFG_FLAGS_BAND_POS     30
 #define IWL_SCAN_OFFLOAD_COMPLETED      1
+#define IWL_SCAN_OFFLOAD_ABORTED        2
 struct iwl_scan_general_params_v11 {
 	uint16_t flags;
 	uint8_t reserved;

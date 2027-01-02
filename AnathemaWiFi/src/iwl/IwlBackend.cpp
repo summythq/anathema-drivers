@@ -120,6 +120,7 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
+	EV_SCAN_CANCEL = 1u << 17, /* caller asks the control thread to stop its scan */
 	EV_QUIT = 1u << 31,
 };
 
@@ -244,6 +245,10 @@ public:
 	Bss bss[kMaxScan];
 	bool scanning = false;
 	uint32_t scanUid = 0;
+	struct {                         /* evLock, one UMAC scan at a time */
+		bool ended, cancel;
+		int result;
+	} scanEnd{};
 
 	/* link */
 	uint8_t mac[6] = {};        /* the station address in use: the NVM's, or the one the client set */
@@ -400,6 +405,7 @@ public:
 	/* hooks for a generation whose firmware does these differently (gen1/IwlGen1.inc) */
 	virtual int protectSession();
 	virtual void removePairwiseKey();
+	int runUmacScan(uint32_t uid, uint8_t version, const void *cmd, uint32_t len, uint64_t scanStart);
 	int finishScan(uint64_t scanStart);
 
 	virtual int fwInit();
@@ -1266,6 +1272,8 @@ uint32_t IwlBackend::waitEvents(uint32_t mask, uint32_t ms)
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
 	while (!(events & mask)) {
+		if ((mask & EV_SCAN_DONE) && (events & EV_FW_ERROR))
+			break;                          /* leave the error for the control loop */
 		if (fwDead && !(mask & EV_FW_ERROR))
 			break;                          /* nothing will come any more */
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
@@ -1427,8 +1435,16 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 	case WIDE_ID(LEGACY_GROUP, SCAN_COMPLETE_UMAC):
 		if (plen >= sizeof(iwl_umac_scan_complete)) {
 			const iwl_umac_scan_complete *c = (const iwl_umac_scan_complete *)p;
-			if (c->uid == scanUid)
-				post(EV_SCAN_DONE);
+			IOLockLock(evLock);
+			if (scanning && c->uid == scanUid && !scanEnd.ended && !scanEnd.result) {
+				scanEnd.ended = true;
+				if (c->status != IWL_SCAN_OFFLOAD_COMPLETED &&
+				    !(scanEnd.cancel && c->status == IWL_SCAN_OFFLOAD_ABORTED))
+					scanEnd.result = kWiFiErrIO;
+				events |= EV_SCAN_DONE;
+				IOLockWakeup(evLock, &events, false);
+			}
+			IOLockUnlock(evLock);
 		}
 		break;
 	case WIDE_ID(LEGACY_GROUP, REPLY_RX_MPDU_CMD):
@@ -2282,8 +2298,7 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 	const uint8_t scanVer = iwl_fw_cmd_version(&fw, LONG_GROUP, SCAN_REQ_UMAC, 15);
 	uint64_t scanStart = nowMs();
 	bzero(&s, sizeof s);
-	scanUid = (scanUid + 1) & 0xff;
-	s.uid = scanUid;
+	s.uid = (scanUid + 1) & 0xff;
 	s.ooc_priority = 2;                  /* IWL_SCAN_PRIORITY_EXT_6 */
 	/* adaptive dwell, as iwlmvm always asks for (iwl_mvm_scan_umac_dwell_v11): the firmware stays longer on a channel
 	 * where it hears access points, up to so many TU more in the whole scan. A real AX201 missed a third of them without */
@@ -2355,32 +2370,61 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 		o += sizeof rates5;
 		s.probe_params.preq.band_data[1].len = sizeof rates5;
 	}
-	scanning = true;
+	return runUmacScan(s.uid, scanVer, &s, sizeof s, scanStart);
+}
+
+/* Only the control thread submits scan commands. A caller can already be
+ * asking for a stop while the request is waiting for cmdLock. */
+int IwlBackend::runUmacScan(uint32_t uid, uint8_t version, const void *cmd, uint32_t len, uint64_t scanStart)
+{
 	IOLockLock(evLock);
-	events &= ~EV_SCAN_DONE;
+	scanUid = uid;
+	scanEnd = {};
+	events &= ~(EV_SCAN_DONE | EV_SCAN_CANCEL);
+	scanning = true;
 	IOLockUnlock(evLock);
-	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), scanVer, &s, sizeof s);
-	if (r) {
-		scanning = false;
-		return r;
-	}
-	return finishScan(scanStart);
+	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), version, cmd, len);
+	if (!r)
+		return finishScan(scanStart);
+	IOLockLock(evLock);
+	scanning = false;
+	events &= ~(EV_SCAN_DONE | EV_SCAN_CANCEL);
+	IOLockUnlock(evLock);
+	return r;
 }
 
 /* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
  * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
 uint32_t IwlBackend::waitScan(uint32_t mask, uint32_t ms)
 {
-	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
-	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
-	if (!(got & EV_EAPOL))
-		return got;
-	if (!(got & mask)) {
-		LOG("a key message from the access point: the scan ends early");
-		abortScan();
-		got |= waitEvents(mask, 1000);
+	const uint32_t urgent = linkState == kLinkUp && keysSet && !externalSupplicant ? EV_EAPOL : 0;
+	const uint64_t until = nowMs() + ms;
+	uint32_t got = waitEvents(mask | urgent | EV_SCAN_CANCEL, ms);
+	if (!(got & mask) && (got & (urgent | EV_SCAN_CANCEL))) {
+		/* The card can finish between the wakeup and our taking evLock. */
+		IOLockLock(evLock);
+		const bool stop = !scanEnd.ended && !fwDead && !(events & EV_FW_ERROR);
+		scanEnd.cancel = stop;
+		IOLockUnlock(evLock);
+		if (stop && (got & urgent))
+			LOG("a key message from the access point: the scan ends early");
+		iwl_umac_scan_abort ab = { scanUid, 0 };
+		int r = stop ? sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab) : kWiFiOK;
+		if (r) {
+			IOLockLock(evLock);
+			scanEnd.result = r;
+			IOLockUnlock(evLock);
+		} else {
+			/* Keep the original deadline for a caller, but give a key at most a second. */
+			uint64_t now = nowMs();
+			if (!(got & urgent))
+				got |= waitEvents(mask | urgent, now < until ? (uint32_t)(until - now) : 0);
+			if ((got & urgent) && !(got & mask))
+				got |= waitEvents(mask, 1000);
+		}
 	}
-	post(EV_EAPOL);
+	if (got & urgent)
+		post(got & urgent);
 	return got & mask;
 }
 
@@ -2388,10 +2432,21 @@ uint32_t IwlBackend::waitScan(uint32_t mask, uint32_t ms)
 int IwlBackend::finishScan(uint64_t scanStart)
 {
 	uint32_t got = waitScan(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
+	IOLockLock(evLock);
 	scanning = false;
+	events &= ~(EV_SCAN_DONE | EV_SCAN_CANCEL);
+	const auto end = scanEnd;
+	const bool failed = fwDead || (events & EV_FW_ERROR);
+	IOLockUnlock(evLock);
+	if (end.result)
+		return end.result;
+	if (failed)
+		return kWiFiErrIO;
 	if (!(got & EV_SCAN_DONE)) {
-		iwl_umac_scan_abort ab = { scanUid, 0 };
-		sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
+		if (!end.cancel) {
+			iwl_umac_scan_abort ab = { scanUid, 0 };
+			sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
+		}
 		return kWiFiErrTimeout;
 	}
 	/* no names or addresses here: the kernel log goes into bug reports, and these are the neighbours' */
@@ -3582,9 +3637,14 @@ int IwlBackend::startScan(const WiFiScanRequest &q)
 
 int IwlBackend::abortScan()
 {
-	if (!up || !scanning) return kWiFiOK;
-	iwl_umac_scan_abort ab = { scanUid, 0 };
-	return sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
+	/* Queue under the same lock as retirement. A stop cannot outlive its UID. */
+	IOLockLock(evLock);
+	if (up && scanning && !scanEnd.ended && !scanEnd.cancel) {
+		events |= EV_SCAN_CANCEL;
+		IOLockWakeup(evLock, &events, false);
+	}
+	IOLockUnlock(evLock);
+	return kWiFiOK;
 }
 
 /* The station address: it goes into the MAC context (added per join, removed on disconnect, so none exists

@@ -1159,8 +1159,7 @@ int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 	uint64_t scanStart = nowMs();
 	const bool directed = q.ssidLen && q.ssidLen <= 32;
 	bzero(&s, sizeof s);
-	scanUid = (scanUid + 1) & 0xff;
-	s.uid = scanUid;
+	s.uid = (scanUid + 1) & 0xff;
 	s.ooc_priority = IWL_SCAN_PRIORITY_EXT_6;
 	s.general_flags = IWL_UMAC_SCAN_GEN_FLAGS_PASS_ALL | IWL_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE |
 	    IWL_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL | (q.passive ? IWL_UMAC_SCAN_GEN_FLAGS_PASSIVE : 0) |
@@ -1222,16 +1221,7 @@ int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 	s.preq.band_data[1].len = sizeof r5;
 	memcpy(t + o, r5, sizeof r5);
 
-	scanning = true;
-	IOLockLock(evLock);
-	events &= ~EV_SCAN_DONE;
-	IOLockUnlock(evLock);
-	int r = sendCmd(WIDE_ID(LONG_GROUP, SCAN_REQ_UMAC), 8, &s, sizeof s);
-	if (r) {
-		scanning = false;
-		return r;
-	}
-	return finishScan(scanStart);
+	return runUmacScan(s.uid, 8, &s, sizeof s, scanStart);
 }
 
 /* ---- join ------------------------------------------------------------------------------------------------------- */
