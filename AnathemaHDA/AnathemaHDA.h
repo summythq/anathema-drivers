@@ -49,7 +49,7 @@ public:
 	void w32(UInt32 o, UInt32 v) { *(volatile UInt32 *)(regs + o) = v; }
 
 	void setVolume(SInt32 steps);
-	void setMute(bool m);
+	bool setMute(bool m);
 	void setInput(int index, SInt32 gain, bool mute);
 	nid_t openInput(int index);	// an ADC that now listens to that jack, 0: none is free
 	void closeInput(int index);
@@ -72,9 +72,9 @@ private:
 	bool openCodec();
 	void eapdToVerb();
 	void setUpRouting();
-	void muteAmp(nid_t nid, bool output, int index, bool mute);
-	void setOutputPin(nid_t pin, bool on);
-	void applyOutput();
+	bool muteAmp(nid_t nid, bool output, int index, bool mute);
+	bool setOutputPin(nid_t pin, bool on);
+	bool applyOutput();
 	bool routeInput(nid_t from, nid_t pin, int depth);
 	bool present(nid_t pin);
 	bool headphonesIn();
